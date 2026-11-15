@@ -147,6 +147,9 @@ mutable struct GuiMemory
     ticks_for_profile::Int32
     max_seconds_for_run_to_end::Float32
 
+    start_at_an_event::Bool
+    event_to_start_at::String
+
     rendering_dim::Int
 
     render3D_sun_color::v3f
@@ -159,6 +162,7 @@ GuiMemory() = GuiMemory(
     "0x1234567890abcdef",
     "MyScene",
     false, false, 150, 10, 1000, 10,
+    false, "",
     2,
     v3f(1, 1, 1), vnorm(v3f(1, -1, -1)), v3f(0.05, 0.05, 0.05)
 )
@@ -192,6 +196,8 @@ mutable struct GuiRunner
     algorithm_is_finished::Bool
     algorithm_last_named_event::Symbol
     algorithm_named_event_display_seconds_left::Float32
+
+    run_start_event_name::GuiText
 
     current_seed::UInt64
     current_seed_display::String
@@ -253,6 +259,8 @@ function GuiRunner(memory::GuiMemory,
 
         parsed_algo, nothing, zeros(UInt8, 1, 1), (1, 1), true,
         Symbol(), 0.0f0,
+
+        GuiText(string(memory.event_to_start_at)),
 
         # Current seed will be parsed+stringified in a moment; we just need the textbox to be set up.
         zero(UInt64), "[UNINITIALIZED]",
@@ -566,8 +574,27 @@ function reset_gui_runner_algo(runner::GuiRunner,
         end
     end
     runner.algorithm_grid_initial_size = size(runner.algorithm_grid)
+    # If requested, insta-complete the algo.
     if allow_run_to_end && runner.memory.prefers_running_to_end
         finish_gui_runner_algo(runner, Ref(false))
+    # Otherwise, if requested, run up to a target event.
+    elseif runner.memory.start_at_an_event
+        target_event = Symbol(runner.memory.event_to_start_at)
+        last_event::Symbol = Symbol()
+        #TODO: Respect the 'run to end' time cutoff
+        while last_event != target_event
+            e = markov_algo_next(runner.algorithm_channel)
+            if e isa Symbol
+                last_event = e
+                if e == TAG_ALGO_COMPLETED
+                    finalize_gui_runner_algo(runner)
+                    runner.algorithm_error_msg = "Algorithm completed without hitting\n  the target event (`$target_event`)!"
+                    break
+                end
+            elseif e isa CellGrid
+                runner.algorithm_grid = e
+            end
+        end
     end
 
     # Configure rendering.
@@ -606,12 +633,7 @@ function step_gui_runner_algo(runner::GuiRunner, n_iterations::Int)
                     if next_msg isa Int
                         break
                     elseif next_msg in (TAG_ALGO_COMPLETED, TAG_ALGO_CANCELED)
-                        # Copy the grid out, then let it and the algorithm run deallocate themselves.
-                        runner.algorithm_grid = copy(runner.algorithm_grid)
-                        if isopen(runner.algorithm_channel)
-                            put!(runner.algorithm_channel, zero(Int))
-                        end
-                        runner.algorithm_is_finished = true
+                        finalize_gui_runner_algo(runner)
                         break
                     elseif next_msg == TAG_NEW_GRID
                         runner.algorithm_grid = take!(runner.algorithm_channel)
@@ -661,6 +683,18 @@ function finish_gui_runner_algo(runner::GuiRunner, grid_has_changed::Ref{Bool})
             break
         end
     end
+
+    return nothing
+end
+function finalize_gui_runner_algo(runner::GuiRunner)
+    # Copy the grid out, then let it and the algorithm run deallocate themselves.
+    runner.algorithm_grid = copy(runner.algorithm_grid)
+
+    if isopen(runner.algorithm_channel)
+        put!(runner.algorithm_channel, zero(Int))
+    end
+
+    runner.algorithm_is_finished = true
 
     return nothing
 end
@@ -723,10 +757,13 @@ function gui_main(runner::GuiRunner, delta_seconds::Float32, cam_input::Cam3D_In
         ))
     end
 
+    DIV_HORZ_1 = 0.455
+    DIV_HORZ_2 = 0.645
+
     gui_next_window_space(
         Box2Df(
             min=v2f(0, 0),
-            max=v2f(0.45, 1)
+            max=v2f(DIV_HORZ_1, 1)
         ),
         min_pixel_size = v2i(323, -1)
     )
@@ -910,10 +947,11 @@ function gui_main(runner::GuiRunner, delta_seconds::Float32, cam_input::Cam3D_In
         end
 
         # Runner control panel, diagram below:
-        #=   C1    | C2|   C3  |     C4       |  C5|   C6
+        #=   C1    | C2|   C3  |     C4          |  C5|   C6
             [Step]                [Reset]
-            [Jump]   N  Ticks     [Profile]     500  ticks
-            [Pause]  N  Ticks     [Run to End]  45   max seconds
+            [Jump]   N  Ticks     [Profile]       500  ticks
+            [Pause]  N  Ticks     [Run to Event]        name
+                                  [Run to End]     45   max seconds
         =#
         LCIG = CImGui.LibCImGui
         CImGui.BeginTable("##RunButtons", 6, |(
@@ -1053,6 +1091,26 @@ function gui_main(runner::GuiRunner, delta_seconds::Float32, cam_input::Cam3D_In
         CImGui.TableNextColumn()
             CImGui.Dummy(0, UNITS_VPAD)
             CImGui.Text("ticks/s")
+        CImGui.TableNextColumn()
+            CImGui.SetNextItemWidth(-1)
+            new_start_at_an_event = Ref(runner.memory.start_at_an_event)
+            if gui_with_style(() -> CImGui.Button("Start at\n  Event", BUTTON_SIZE_RUN_SPECIAL),
+                              LCIG.ImGuiCol_Button,
+                              new_start_at_an_event[] ? v3f(0.3, 0.8, 0.5) : BUTTON_COLOR_RUN_SPECIAL)
+            #begin
+                new_start_at_an_event[] = !new_start_at_an_event[]
+            end
+            runner.memory.start_at_an_event = new_start_at_an_event[]
+        CImGui.TableNextColumn()
+            CImGui.Dummy(0, UNITS_VPAD)
+            CImGui.SetNextItemWidth(-1)
+            gui_text!(runner.run_start_event_name)
+            runner.memory.event_to_start_at = string(runner.run_start_event_name)
+        CImGui.TableNextColumn()
+        # Fourth row:
+        CImGui.TableNextColumn()
+        CImGui.TableNextColumn()
+        CImGui.TableNextColumn()
         CImGui.TableNextColumn()
             CImGui.SetNextItemWidth(-1)
             new_runs_to_end = Ref(runner.memory.prefers_running_to_end)
@@ -1267,8 +1325,8 @@ function gui_main(runner::GuiRunner, delta_seconds::Float32, cam_input::Cam3D_In
 
     gui_next_window_space(
         Box2Df(
-            min=v2f(0.45, 0),
-            max=v2f(0.65, 0.5)
+            min=v2f(DIV_HORZ_1, 0),
+            max=v2f(DIV_HORZ_2, 0.5)
         ),
         max_pixel_size = v2i(-1, 316)
     )
@@ -1356,8 +1414,8 @@ function gui_main(runner::GuiRunner, delta_seconds::Float32, cam_input::Cam3D_In
 
     gui_next_window_space(
         Box2Df(
-            min=v2f(0.45, 0.5),
-            max=v2f(0.65, 1.0)
+            min=v2f(DIV_HORZ_1, 0.5),
+            max=v2f(DIV_HORZ_2, 1.0)
         )
     )
     gui_window("Scenes", C_NULL, pane_flags) do
@@ -1365,9 +1423,13 @@ function gui_main(runner::GuiRunner, delta_seconds::Float32, cam_input::Cam3D_In
         CImGui.Dummy(40, 1);
 
         BUTTON_SIZE = v2f(100, 35)
+        BUTTON_SPACING = 20
+
+        CImGui.Dummy(((BUTTON_SIZE.x * 2) + BUTTON_SPACING) / 4, 0); CImGui.SameLine()
         if CImGui.Button("Refresh", BUTTON_SIZE)
             update_gui_runner_scenes!(runner)
         end
+
         gui_with_style(CImGui.LibCImGui.ImGuiCol_Button, v3f(0.2, 0.1, 0.1), unchanged=runner.current_scene_has_changes) do
          gui_with_style(CImGui.LibCImGui.ImGuiCol_ButtonHovered, v3f(0.2, 0.1, 0.1), unchanged=runner.current_scene_has_changes) do
           gui_with_style(CImGui.LibCImGui.ImGuiCol_ButtonActive, v3f(0.2, 0.1, 0.1), unchanged=runner.current_scene_has_changes) do
@@ -1403,8 +1465,9 @@ function gui_main(runner::GuiRunner, delta_seconds::Float32, cam_input::Cam3D_In
             update!(runner.next_algorithm, read(path_scene(runner.memory.current_scene_file_name), String))
         end
 
+        CImGui.Dummy(0, 30)
+
         was_new_scene_name_edited::Bool = gui_text!(runner.next_scene_name)
-        CImGui.SameLine(0, 20)
         runner.memory.new_scene_file_name = string(runner.next_scene_name)
         new_scene_file_and_extension = runner.memory.new_scene_file_name
         if !endswith(new_scene_file_and_extension, ".jl")
@@ -1421,6 +1484,7 @@ function gui_main(runner::GuiRunner, delta_seconds::Float32, cam_input::Cam3D_In
                 runner.algorithm_error_msg = "File with that name already exists!"
             end
         end
+        CImGui.Dummy(BUTTON_SIZE.x / 4, 0); CImGui.SameLine()
         if can_use_new_scene_name && !runner.current_scene_has_changes && CImGui.Button("Create scene")
             # Check if the file already exists.
             # This is a bit redundant with the above, but it's the only easy way to avoid
@@ -1447,7 +1511,7 @@ function gui_main(runner::GuiRunner, delta_seconds::Float32, cam_input::Cam3D_In
     end
 
     gui_next_window_space(Box2Df(
-        min=v2f(0.65, 0),
+        min=v2f(DIV_HORZ_2, 0),
         max=v2f(1.0, isempty(runner.algorithm_error_msg) ? 1.0 : 0.8)
     ))
     gui_window("Editor", C_NULL, pane_flags) do
