@@ -45,7 +45,13 @@ Regions at the same depth never overlap, so the expansion does at most `grid are
 const GRAMMAR_MAX_DEPTH = 1000
 const GRAMMAR_ERROR_COLOR = CELL_CODE_BY_CHAR['M']
 "A leaf's rule index meaning the region went past `GRAMMAR_MAX_DEPTH`"
-const GRAMMAR_ERROR_RULE = 0
+const GRAMMAR_ERROR_RULE_INDEX = 0
+
+"
+The most dimensions a grid can have under `@grammar`,
+  as sets of axes are stored with one bit per axis in a `UInt32`.
+"
+const GRAMMAR_MAX_DIMENSIONS = 8 * sizeof(UInt32)
 
 "Logs a problem with a `@grammar` during a run, without stopping the algorithm"
 grammar_log_error(msg...) = println(stderr, "@grammar error: ", msg...)
@@ -55,13 +61,20 @@ grammar_log_error(msg...) = println(stderr, "@grammar error: ", msg...)
 #  Rules
 
 "
+Indices into `MarkovOpGrammar.symbols` will sometimes use this sentinel
+  to represent a special underscore `_` symbol for leaf nodes which leave the grid unchanged.
+"
+const GRAMMAR_UNTOUCHED_SYMBOL_INDEX = 0
+
+"
 A child region of a `split()`, `repeat()`, or `inset()`:
   the symbol it expands into, and (except for `inset()`) its size along the axis.
 "
 struct GrammarChild
-    symbol::Int # Index into the grammar's symbols, or 0 for `_` (left untouched)
+    symbol_index::Int # Underscore symbol represented by `GRAMMAR_UNTOUCHED_SYMBOL_INDEX`
     size::CalcProgram
-    is_weight::Bool # If false, the size is in pixels
+    is_weight::Bool # If true, the 'size' is actually a relative weight for how much parent space we occupy
+                    # If false, the 'size' is a literal size in pixels
 end
 
 "Splits the region along an axis into a sequence of children"
@@ -69,15 +82,29 @@ struct GrammarSplit
     axis::CalcProgram # Negative to lay the children out in reverse
     children::Vector{GrammarChild}
 end
+"""
+How a `repeat()` uses the space left over by its copies.
+
+* `stretch`: the copies grow.
+* `spread`: the separators grow.
+* `before`, `after`, `around`: an extra child is added at the start, the end, or both.
+"""
+@bp_enum(GrammarLeftoverMode,
+    stretch,
+    spread,
+    before,
+    after,
+    around
+)
+const GRAMMAR_LEFTOVER_CHILD_MODES = (GrammarLeftoverMode.before, GrammarLeftoverMode.after,
+                                      GrammarLeftoverMode.around)
+
 "Where the space left over by a `repeat()` goes"
 struct GrammarLeftover
-    # `:stretch` (the copies grow), `:spread` (the separators grow),
-    #   or `:before`, `:after`, or `:around` (an extra child at the start, the end, or both).
-    mode::Symbol
-    symbol::Int # The extra child's symbol (or 0 for `_`), for the modes that add one
+    mode::E_GrammarLeftoverMode
+    # The extra child's symbol index (or `GRAMMAR_UNTOUCHED_SYMBOL_INDEX`), for the modes that add one.
+    symbol_index::Int
 end
-const GRAMMAR_LEFTOVER_MODES = (:stretch, :spread, :before, :after, :around)
-const GRAMMAR_LEFTOVER_CHILD_MODES = (:before, :after, :around)
 
 "Fills the region along an axis with as many copies of a child as will fit, optionally with separators"
 struct GrammarRepeat
@@ -95,7 +122,7 @@ One face of a box (an axis, negated for the face at the low end of it),
 "
 struct GrammarFace
     face::CalcProgram
-    symbol::Int
+    symbol_index::Int
 end
 
 "An `inset()` amount along one axis, which may be different on the low and high sides"
@@ -108,16 +135,16 @@ struct GrammarInset
     # Either one amount for every axis, or one amount per axis (missing axes use 0).
     amounts::Vector{GrammarInsetAmount}
     per_axis::Bool
-    shell::Int
-    core::Int
-    faces::Vector{GrammarFace} # Faces covered by something other than `shell`
+    shell_symbol_index::Int
+    core_symbol_index::Int
+    faces::Vector{GrammarFace} # Faces covered by something other than the shell symbol
 end
 
 "Places a box inside the region; the rest is split into one box per face, like `inset()`"
 struct GrammarPlace
     box::CalcBox # Relative to the region, in `GRAMMAR_CALC_BOX_ENV`
-    inner::Int
-    outer::Int
+    inner_symbol_index::Int
+    outer_symbol_index::Int
     faces::Vector{GrammarFace}
 end
 
@@ -128,14 +155,14 @@ Expands one part of the region (the low half along each axis, or the high half f
 struct GrammarMirror
     axes::Vector{CalcProgram}
     axes_is_list::Bool
-    symbol::Int
+    symbol_index::Int
     # If true, only the layout is mirrored, and the mirrored leaves run (and pick colors) independently.
     # Otherwise the source's final pixels are copied.
     layout::Bool
 end
 "Expands into a different symbol, covering the same region"
 struct GrammarRename
-    symbol::Int
+    symbol_index::Int
 end
 "Fills the region with one color"
 struct GrammarColor
@@ -188,12 +215,16 @@ const GRAMMAR_ROOT_SYMBOL = :ROOT
 #  Running
 
 "
-A region of the grid, labeled with a symbol.
-A negative symbol marks the end of a `mirror()`'s source (see `GrammarMirrorState`),
-  as everything pushed after it gets expanded before it's popped.
+A region of the grid waiting to be expanded, labeled with the index of its symbol.
+
+A negative symbol index is a marker for the end of a `mirror()`'s source.
+  `-symbol_index` is that mirror's index in `GrammarScratch.mirrors`.
+
+Since pending regions are a stack, everything pushed after the marker (the source and its descendants)
+  is fully expanded before the marker is popped, and that's when the mirror gets finished.
 "
 struct GrammarRegion{N}
-    symbol::Int
+    symbol_index::Int
     min::CellIdx{N}
     max::CellIdx{N}
     depth::Int
@@ -202,29 +233,34 @@ grammar_region_size(r::GrammarRegion) = r.max - r.min + one(Int32)
 
 "A region which finished expanding, and the rule which turned it into a leaf"
 struct GrammarLeafRegion{N}
-    symbol::Int
-    rule::Int # `GRAMMAR_ERROR_RULE` if the region went too deep, `GRAMMAR_MIRROR_RULE` for a pixel mirror
+    symbol_index::Int
+    # Index into the symbol's rules.
+    # Two values aren't real rules: `GRAMMAR_ERROR_RULE_INDEX` if the region went too deep,
+    #   and `GRAMMAR_MIRROR_RULE_INDEX` if this is a pixel mirror's copy step rather than a region to paint.
+    rule_index::Int
     min::CellIdx{N}
     max::CellIdx{N}
     # A bit per axis the leaf was mirrored along, by layout mirrors.
     # For a pixel mirror, it's instead the axes whose source is the high half.
-    flips::UInt32
+    mirror_parity_axes::UInt32
     mirror_axes::UInt32 # For a pixel mirror, a bit per axis it mirrors along
 end
-GrammarLeafRegion{N}(symbol, rule, min, max) where {N} = GrammarLeafRegion{N}(symbol, rule, min, max,
-                                                                            zero(UInt32), zero(UInt32))
+GrammarLeafRegion{N}(symbol_index, rule_index, min, max) where {N} = GrammarLeafRegion{N}(
+    symbol_index, rule_index, min, max,
+    zero(UInt32), zero(UInt32)
+)
 "A leaf's rule index meaning it copies one part of the region onto the rest, for a `mirror()`"
-const GRAMMAR_MIRROR_RULE = -1
+const GRAMMAR_MIRROR_RULE_INDEX = -1
 
 "A `mirror()` whose source part is being expanded"
 struct GrammarMirrorState{N}
-    symbol::Int
+    symbol_index::Int
     min::CellIdx{N}
     max::CellIdx{N}
     axes::UInt32 # A bit per axis
     source_high::UInt32 # A bit per axis whose source is the high half
     layout::Bool
-    first_leaf::Int # The index of the source's first leaf
+    first_leaf_index::Int # Into `GrammarScratch.leaves`; the source part starts here
 end
 
 "Temporary buffers for expanding a grammar"
@@ -234,8 +270,8 @@ struct GrammarScratch{N}
     weights::Vector{Float64}
     sizes::Vector{Float64}
     lengths::Vector{Int}
-    symbols::Vector{Int} # The symbol of each child in `sizes`, for `repeat()`
-    face_symbols::Vector{Int} # The symbol of each face (low then high side, for each axis)
+    symbol_indices::Vector{Int} # The symbol index of each child in `sizes`, for `repeat()`
+    face_symbol_indices::Vector{Int} # The symbol index of each face (low then high side, for each axis)
     mirrors::Vector{GrammarMirrorState{N}}
 end
 
@@ -250,7 +286,7 @@ struct GrammarContext{N}
 end
 
 "Evaluates a calculation for the current region; errors are logged and replaced with `fallback`"
-eval_grammar_calc(p::CalcProgram, ctx::GrammarContext, fallback::CalcValue; len::Int = 0) = calc_evaluate(
+eval_grammar_calc(p::CalcProgram, ctx::GrammarContext, fallback::CalcValue; extra_inputs...) = calc_evaluate(
     p, ctx.rng,
     e -> begin
         grammar_log_error(e.msg, "; using ", fallback)
@@ -262,7 +298,7 @@ eval_grammar_calc(p::CalcProgram, ctx::GrammarContext, fallback::CalcValue; len:
     grid_size = ctx.grid_size.data,
     ndims = length(ctx.grid_size),
     depth = ctx.region.depth,
-    len = len
+    extra_inputs...
 )
 "Evaluates a size or weight, treating negative or non-finite values as 0"
 function eval_grammar_amount(p::CalcProgram, ctx::GrammarContext; len::Int = 0)::Float64
@@ -274,7 +310,7 @@ function eval_grammar_axis(p::CalcProgram, ctx::GrammarContext{N})::Optional{Tup
     v = eval_grammar_calc(p, ctx, 0)
     if !isa(v, Int) || !in(abs(v), 1:N)
         grammar_log_error("Axis `", p, "` should be an Int from 1 to ", N, " (or negated); got `", v,
-                            "`. Leaving the `", ctx.op.symbols[ctx.region.symbol], "` region untouched")
+                            "`. Leaving the `", ctx.op.symbols[ctx.region.symbol_index], "` region untouched")
         return nothing
     end
     return (abs(v), v < 0)
@@ -286,7 +322,14 @@ function markov_algo_run(op::MarkovOpGrammar,
                          inherited_bias_states::Tuple,
                          grid::CellGrid{N} = algo_state.grid
                         )::OpChangedGrid where {N}
-    alloc = algo_state.allocator
+    # Note that `N` is static, so this check compiles away.
+    if N > GRAMMAR_MAX_DIMENSIONS
+        error("@grammar supports at most ", GRAMMAR_MAX_DIMENSIONS, " dimensions; the grid has ", N)
+    end
+
+    # Dispatch on the allocator type before making allocations.
+    (alloc -> begin
+
     scratch = GrammarScratch{N}(
         markov_allocator_acquire_array(alloc, (), GrammarRegion{N}),
         markov_allocator_acquire_array(alloc, (), GrammarLeafRegion{N}),
@@ -298,77 +341,98 @@ function markov_algo_run(op::MarkovOpGrammar,
         markov_allocator_acquire_array(alloc, (), GrammarMirrorState{N})
     )
     try
-        # Work out the whole layout first, then paint it, then run the Op leaves.
-        expand_grammar!(op, grid, algo_state.rng, scratch, algo.calc_macros)
+        # Work out the whole layout, expanding depth-first from the root.
+        grid_size = convert(CellIdx{N}, vsize(grid))
+        push!(scratch.pending, GrammarRegion{N}(1, one(CellIdx{N}), grid_size, 0))
+        n_too_deep = 0
+        too_deep_symbol_index = 0
+        while !isempty(scratch.pending)
+            region = pop!(scratch.pending)
+            if region.symbol_index < 0
+                # Note that this isn't a region, but the end-marker of a mirror's source (see `GrammarRegion`).
+                finish_grammar_mirror!(scratch, scratch.mirrors[-region.symbol_index])
+            elseif region.depth > GRAMMAR_MAX_DEPTH
+                push!(scratch.leaves, GrammarLeafRegion{N}(region.symbol_index, GRAMMAR_ERROR_RULE_INDEX,
+                                                           region.min, region.max))
+                n_too_deep += 1
+                too_deep_symbol_index = region.symbol_index
+            else
+                expand_grammar_region!(GrammarContext{N}(op, algo_state.rng, region, grid_size,
+                                                         scratch, algo.calc_macros))
+            end
+        end
         @logic_logln("Grammar expanded into ", length(scratch.leaves), " leaves")
 
-        result::OpChangedGrid = paint_grammar_leaves!(op, algo, algo_state, grid, scratch.leaves,
-                                                      inherited_biases, inherited_bias_states)
-        if result
+        # Log once per run, as a runaway rule usually produces many regions.
+        if n_too_deep > 0
+            grammar_log_error(n_too_deep, " region(s) went past the maximum depth of ", GRAMMAR_MAX_DEPTH,
+                              " (e.g. a `", op.symbols[too_deep_symbol_index], "`); do some rules recurse forever? ",
+                              "They're painted '", CELL_TYPES[GRAMMAR_ERROR_COLOR + 1].char, "'")
+        end
+
+        # Paint the colors and blocks.
+        total_result::OpChangedGrid = paint_grammar_leaves!(op, algo, algo_state, grid, scratch.leaves,
+                                                            inherited_biases, inherited_bias_states)
+        if total_result
             markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY)
         end
 
+        # Run the Op leaves.
         # Pixel mirrors are in here too, in tree order, so they copy their source after its Ops ran.
         for leaf in scratch.leaves
-            (leaf.rule == GRAMMAR_ERROR_RULE) && continue
-            if leaf.rule == GRAMMAR_MIRROR_RULE
+            if leaf.rule_index == GRAMMAR_ERROR_RULE_INDEX
+                continue
+            elseif leaf.rule_index == GRAMMAR_MIRROR_RULE_INDEX
                 if copy_grammar_mirror!(algo, algo_state, grid, leaf, inherited_biases, inherited_bias_states)
-                    result = combine_op_results(result, true)
+                    total_result = combine_op_results(total_result, true)
                     markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY)
                 end
                 continue
             end
-            production = op.rules[leaf.symbol][leaf.rule].production
-            if production isa GrammarOps
-                leaf_result = run_grammar_ops_leaf(op, production, algo, algo_state, grid, leaf,
-                                                   inherited_biases, inherited_bias_states)
-                result = combine_op_results(result, leaf_result)
-                markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY)
+
+            production = op.rules[leaf.symbol_index][leaf.rule_index].production
+            if !isa(production, GrammarOps)
+                continue
             end
+            @logic_logln("Running ", length(production.ops), " ops for `", op.symbols[leaf.symbol_index],
+                         "` within ", leaf.min, " to ", leaf.max)
+            sub_grid = view(grid, ntuple(i -> leaf.min[i]:leaf.max[i], Val(N))...)
+            leaf_result::OpChangedGrid = markov_opalgo_on_subgrid(
+                algo, algo_state,
+                sub_grid, BoxI{N}(min=leaf.min, max=leaf.max),
+                op.inherit_biases, inherited_biases, inherited_bias_states
+            ) do inner_biases, inner_bias_states
+                # Note that since the grid can't be reallocated in here,
+                #   the bias states never get replaced and are therefore type-stable.
+                inner_result::OpChangedGrid = nothing
+                for inner_op in production.ops
+                    inner_result = combine_op_results(inner_result, markov_algo_run(
+                        inner_op, algo, algo_state,
+                        inner_biases, inner_bias_states
+                    ))
+                end
+                return inner_result
+            end
+
+            total_result = combine_op_results(total_result, leaf_result)
+            markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY)
         end
 
         markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY + 1)
-        return result
+        return total_result
     finally
+        # Release allocations.
         markov_allocator_release_array(alloc, scratch.pending)
         markov_allocator_release_array(alloc, scratch.leaves)
         markov_allocator_release_array(alloc, scratch.weights)
         markov_allocator_release_array(alloc, scratch.sizes)
         markov_allocator_release_array(alloc, scratch.lengths)
-        markov_allocator_release_array(alloc, scratch.symbols)
-        markov_allocator_release_array(alloc, scratch.face_symbols)
+        markov_allocator_release_array(alloc, scratch.symbol_indices)
+        markov_allocator_release_array(alloc, scratch.face_symbol_indices)
         markov_allocator_release_array(alloc, scratch.mirrors)
     end
-end
 
-"Expands the whole grid into leaf regions, in depth-first order"
-function expand_grammar!(op::MarkovOpGrammar, grid::CellGrid{N}, rng::PRNG,
-                         scratch::GrammarScratch{N},
-                         calc_macros::OrderedDict{Symbol, CalcMacro}) where {N}
-    grid_size = convert(CellIdx{N}, vsize(grid))
-    push!(scratch.pending, GrammarRegion{N}(1, one(CellIdx{N}), grid_size, 0))
-    n_too_deep = 0
-    too_deep_symbol = 0
-    while !isempty(scratch.pending)
-        region = pop!(scratch.pending)
-        if region.symbol < 0
-            finish_grammar_mirror!(scratch, scratch.mirrors[-region.symbol])
-        elseif region.depth > GRAMMAR_MAX_DEPTH
-            push!(scratch.leaves, GrammarLeafRegion{N}(region.symbol, GRAMMAR_ERROR_RULE, region.min, region.max))
-            n_too_deep += 1
-            too_deep_symbol = region.symbol
-        else
-            expand_grammar_region!(GrammarContext{N}(op, rng, region, grid_size, scratch, calc_macros))
-        end
-    end
-
-    # Log once per run, as a runaway rule usually produces many regions.
-    if n_too_deep > 0
-        grammar_log_error(n_too_deep, " region(s) went past the maximum depth of ", GRAMMAR_MAX_DEPTH,
-                          " (e.g. a `", op.symbols[too_deep_symbol], "`); do some rules recurse forever? ",
-                          "They're painted '", CELL_TYPES[GRAMMAR_ERROR_COLOR + 1].char, "'")
-    end
-    return nothing
+    end)(algo_state.allocator) # (dispatch for type-stability)
 end
 
 "
@@ -377,36 +441,48 @@ Alternatives whose guard fails are skipped, and so are alternatives which don't 
 If none are left, the region is untouched.
 "
 function expand_grammar_region!(ctx::GrammarContext)
-    rules = ctx.op.rules[ctx.region.symbol]
+    rules = ctx.op.rules[ctx.region.symbol_index]
+
+    # Weigh each alternative, giving 0 to the ones whose guard fails.
     weights = ctx.scratch.weights
     resize!(weights, length(rules))
-    for (i, rule) in enumerate(rules)
-        weights[i] = if exists(rule.guard) && !check_grammar_guard(rule.guard, ctx)
-            0.0
+    for (rule_i, rule) in enumerate(rules)
+        guard_passed::Bool = if isnothing(rule.guard)
+            true
         else
-            eval_grammar_amount(rule.weight, ctx)
+            guard_value = eval_grammar_calc(rule.guard, ctx, false)
+            if !isa(guard_value, Bool)
+                grammar_log_error("Guard `", rule.guard, "` should give true or false; got `", guard_value,
+                                    "`. Treating it as false")
+                false
+            else
+                guard_value
+            end
         end
+        weights[rule_i] = guard_passed ? eval_grammar_amount(rule.weight, ctx) : 0.0
     end
 
+    # Try alternatives until one fits.
     while true
         total_weight = foldl(+, weights; init=0.0) # Unlike `sum`, always adds in the same order
         if !(total_weight > 0)
-            @logic_logln("No alternative fits a `", ctx.op.symbols[ctx.region.symbol], "` region of size ",
+            @logic_logln("No alternative fits a `", ctx.op.symbols[ctx.region.symbol_index], "` region of size ",
                            grammar_region_size(ctx.region), "; leaving it untouched")
             return nothing
         end
 
         # Pick an alternative.
-        t = rand(ctx.rng) * total_weight
+        remaining_weight = rand(ctx.rng) * total_weight
         rule_i = findlast(>(0), weights)
-        for (i, w) in enumerate(weights)
-            t -= w
-            if (w > 0) && (t < 0)
+        for (i, weight) in enumerate(weights)
+            remaining_weight -= weight
+            if (weight > 0) && (remaining_weight < 0)
                 rule_i = i
                 break
             end
         end
 
+        # Apply it, or rule it out.
         if try_expand_grammar!(rules[rule_i].production, rule_i, ctx)
             return nothing
         else
@@ -415,41 +491,35 @@ function expand_grammar_region!(ctx::GrammarContext)
     end
 end
 
-function check_grammar_guard(guard::CalcProgram, ctx::GrammarContext)::Bool
-    v = eval_grammar_calc(guard, ctx, false)
-    if !isa(v, Bool)
-        grammar_log_error("Guard `", guard, "` should give true or false; got `", v, "`. Treating it as false")
-        return false
-    end
-    return v
-end
-
 "
 Applies a production to the context's region, by pushing new regions and/or leaves.
 Returns whether it fit the region.
 "
-try_expand_grammar!(p::GrammarProduction, rule_i::Int, ctx::GrammarContext)::Bool = error("Unhandled: ", typeof(p))
+function try_expand_grammar! end
 
 function try_expand_grammar!(p::Union{GrammarColor, GrammarBlock, GrammarOps}, rule_i::Int,
                              ctx::GrammarContext{N})::Bool where {N}
-    r = ctx.region
-    push!(ctx.scratch.leaves, GrammarLeafRegion{N}(r.symbol, rule_i, r.min, r.max))
+    region = ctx.region
+    push!(ctx.scratch.leaves, GrammarLeafRegion{N}(region.symbol_index, rule_i, region.min, region.max))
     return true
 end
 try_expand_grammar!(::GrammarKeep, rule_i::Int, ctx::GrammarContext)::Bool = true
 
 function try_expand_grammar!(p::GrammarRename, rule_i::Int, ctx::GrammarContext{N})::Bool where {N}
-    r = ctx.region
-    push!(ctx.scratch.pending, GrammarRegion{N}(p.symbol, r.min, r.max, r.depth + 1))
+    region = ctx.region
+    push!(ctx.scratch.pending, GrammarRegion{N}(p.symbol_index, region.min, region.max, region.depth + 1))
     return true
 end
 
 function try_expand_grammar!(p::GrammarSplit, rule_i::Int, ctx::GrammarContext)::Bool
     axis_data = eval_grammar_axis(p.axis, ctx)
-    isnothing(axis_data) && return false
+    if isnothing(axis_data)
+        return false
+    end
     (axis, reversed) = axis_data
     len = convert(Int, grammar_region_size(ctx.region)[axis])
 
+    # Lay out the children.
     sizes = ctx.scratch.sizes
     resize!(sizes, length(p.children))
     for (i, child) in enumerate(p.children)
@@ -459,58 +529,75 @@ function try_expand_grammar!(p::GrammarSplit, rule_i::Int, ctx::GrammarContext):
         return false
     end
 
+    # Push them.
     round_grammar_sizes!(ctx.scratch.lengths, sizes, len, ctx.rng)
-    push_grammar_children!(ctx, axis, reversed, i -> p.children[i].symbol)
+    push_grammar_children!(ctx, axis, reversed, i -> p.children[i].symbol_index)
     return true
 end
 
 function try_expand_grammar!(p::GrammarRepeat, rule_i::Int, ctx::GrammarContext)::Bool
     axis_data = eval_grammar_axis(p.axis, ctx)
-    isnothing(axis_data) && return false
+    if isnothing(axis_data)
+        return false
+    end
     (axis, reversed) = axis_data
     len = convert(Int, grammar_region_size(ctx.region)[axis])
 
-    # Sizes which aren't evaluated per-copy are evaluated once, up front.
-    eval_size(child::GrammarChild, min_size::Float64) = begin
-        v = eval_grammar_amount(child.size, ctx; len=len)
-        if v < min_size
+    # Evaluates a copy's (or separator's) size, or returns `nothing` if it's invalid.
+    function eval_size(child::GrammarChild, min_size::Float64)::Optional{Float64}
+        evaluated_size = eval_grammar_amount(child.size, ctx; len=len)
+        if evaluated_size < min_size
             grammar_log_error("`repeat()` size `", child.size, "` should be ",
-                                iszero(min_size) ? "at least 0" : "positive", "; got ", v,
-                                ". Leaving the `", ctx.op.symbols[ctx.region.symbol], "` region untouched")
+                                iszero(min_size) ? "at least 0" : "positive", "; got ", evaluated_size,
+                                ". Leaving the `", ctx.op.symbols[ctx.region.symbol_index], "` region untouched")
             return nothing
+        else
+            return evaluated_size
         end
-        return v
     end
+
+    # Sizes which aren't evaluated per-copy are evaluated once, up front.
     fixed_child_size = p.child_per_copy ? 0.0 : eval_size(p.child, eps(Float64))
-    isnothing(fixed_child_size) && return false
-    fixed_separator_size = (isnothing(p.separator) || p.separator_per_copy) ? 0.0 : eval_size(p.separator, 0.0)
-    isnothing(fixed_separator_size) && return false
+    if isnothing(fixed_child_size)
+        return false
+    end
+    fixed_separator_size = (isnothing(p.separator) || p.separator_per_copy) ?
+        0.0 :
+        eval_size(p.separator, 0.0)
+    if isnothing(fixed_separator_size)
+        return false
+    end
 
     # Add copies (and separators between them) until the next one doesn't fit.
     # Every copy should get at least one pixel, so there are never more copies than that.
     sizes = empty!(ctx.scratch.sizes)
-    symbols = empty!(ctx.scratch.symbols)
+    symbol_indices = empty!(ctx.scratch.symbol_indices)
     used = 0.0
     n_copies = 0
     while n_copies < len
         separator_size = 0.0
         if (n_copies > 0) && exists(p.separator)
             separator_size = p.separator_per_copy ? eval_size(p.separator, 0.0) : fixed_separator_size
-            isnothing(separator_size) && return false
+            if isnothing(separator_size)
+                return false
+            end
         end
         child_size = p.child_per_copy ? eval_size(p.child, eps(Float64)) : fixed_child_size
-        isnothing(child_size) && return false
+        if isnothing(child_size)
+            return false
+        end
 
         # Allow for a little floating-point error, e.g. a size of `len/3`.
         if (used + separator_size + child_size) > (len + 1e-6)
             break
         end
+
         if (n_copies > 0) && exists(p.separator)
             push!(sizes, separator_size)
-            push!(symbols, p.separator.symbol)
+            push!(symbol_indices, p.separator.symbol_index)
         end
         push!(sizes, child_size)
-        push!(symbols, p.child.symbol)
+        push!(symbol_indices, p.child.symbol_index)
         used += separator_size + child_size
         n_copies += 1
     end
@@ -521,42 +608,43 @@ function try_expand_grammar!(p::GrammarRepeat, rule_i::Int, ctx::GrammarContext)
     # Hand out the leftover space.
     leftover = max(0.0, len - used)
     mode = p.leftover.mode
-    if (mode == :spread) && (n_copies < 2)
-        mode = :stretch # Nothing to spread
+    if (mode == GrammarLeftoverMode.spread) && (n_copies < 2)
+        mode = GrammarLeftoverMode.stretch # Nothing to spread
     end
-    if mode in (:stretch, :spread)
+    if mode in (GrammarLeftoverMode.stretch, GrammarLeftoverMode.spread)
         # Copies are at the odd indices, separators at the even ones.
-        indices = (mode == :stretch) ? (1:2:length(sizes)) : (2:2:length(sizes))
+        indices = (mode == GrammarLeftoverMode.stretch) ? (1:2:length(sizes)) : (2:2:length(sizes))
         if isnothing(p.separator)
             indices = 1:length(sizes)
         end
-        total = foldl((t, i) -> t + sizes[i], indices; init=0.0) # Not `sum()`, which may use SIMD
+        total = foldl((subtotal, i) -> subtotal + sizes[i], indices; init=0.0) # Not `sum()`, which may use SIMD
         for i in indices
             sizes[i] += leftover * ((total > 0) ? (sizes[i] / total) : (1 / length(indices)))
         end
-    elseif mode == :before
+    elseif mode == GrammarLeftoverMode.before
         pushfirst!(sizes, leftover)
-        pushfirst!(symbols, p.leftover.symbol)
-    elseif mode == :after
+        pushfirst!(symbol_indices, p.leftover.symbol_index)
+    elseif mode == GrammarLeftoverMode.after
         push!(sizes, leftover)
-        push!(symbols, p.leftover.symbol)
-    elseif mode == :around
+        push!(symbol_indices, p.leftover.symbol_index)
+    elseif mode == GrammarLeftoverMode.around
         pushfirst!(sizes, leftover / 2)
-        pushfirst!(symbols, p.leftover.symbol)
+        pushfirst!(symbol_indices, p.leftover.symbol_index)
         push!(sizes, leftover / 2)
-        push!(symbols, p.leftover.symbol)
+        push!(symbol_indices, p.leftover.symbol_index)
     else
         error("Unhandled: ", mode)
     end
 
+    # Push the children.
     round_grammar_sizes!(ctx.scratch.lengths, sizes, len, ctx.rng)
-    push_grammar_children!(ctx, axis, reversed, i -> symbols[i])
+    push_grammar_children!(ctx, axis, reversed, i -> symbol_indices[i])
     return true
 end
 
 function try_expand_grammar!(p::GrammarInset, rule_i::Int, ctx::GrammarContext{N})::Bool where {N}
-    r = ctx.region
-    region_size = grammar_region_size(r)
+    region = ctx.region
+    region_size = grammar_region_size(region)
 
     # Get the inset along each axis, on each side.
     eval_amount(c::CalcProgram) = convert(Int32, round(Int, eval_grammar_amount(c, ctx)))
@@ -574,54 +662,43 @@ function try_expand_grammar!(p::GrammarInset, rule_i::Int, ctx::GrammarContext{N
         if !p.per_axis
             single_amount
         elseif axis <= length(p.amounts)
-            # A single amount applies to both sides; it's only evaluated once, in case it's random.
-            a = p.amounts[axis]
-            isnothing(a.max) ? min_amounts[axis] : eval_amount(a.max)
+            # Note that a single amount applies to both sides,
+            #    and is only evaluated once in case it's random.
+            amount = p.amounts[axis]
+            isnothing(amount.max) ? min_amounts[axis] : eval_amount(amount.max)
         else
             zero(Int32)
         end
     end
+
     # The core can't be empty.
-    if any(a -> (min_amounts[a] + max_amounts[a]) >= region_size[a], 1:N)
+    if any(axis -> (min_amounts[axis] + max_amounts[axis]) >= region_size[axis], 1:N)
         return false
     end
 
-    push_grammar_shell!(ctx, r.min + min_amounts, r.max - max_amounts, p.shell, p.faces, p.core)
+    push_grammar_shell!(ctx, region.min + min_amounts, region.max - max_amounts,
+                        p.shell_symbol_index, p.faces, p.core_symbol_index)
     return true
 end
 
 function try_expand_grammar!(p::GrammarPlace, rule_i::Int, ctx::GrammarContext{N})::Bool where {N}
-    box = eval_grammar_box(p.box, ctx)
-    isnothing(box) && return false
-    push_grammar_shell!(ctx, box[1], box[2], p.outer, p.faces, p.inner)
-    return true
-end
+    region = ctx.region
+    region_size = grammar_region_size(region)
 
-"
-Finds the pixels a box covers within the current region (see `eval_calc_box()`),
-  or `nothing` if it's empty
-"
-function eval_grammar_box(b::CalcBox, ctx::GrammarContext{N})::Optional{Tuple{CellIdx{N}, CellIdx{N}}} where {N}
-    r = ctx.region
-    region_size = grammar_region_size(r)
-    local_box = eval_calc_box(grammar_log_error, b, region_size, ctx.calc_macros) do calc, axis_inputs
-        calc_evaluate(
-            calc, ctx.rng,
-            e -> begin
-                grammar_log_error(e.msg, "; using 0")
-                0
-            end,
-            ctx.calc_macros
-            ;
-            size = region_size.data,
-            grid_size = ctx.grid_size.data,
-            ndims = N,
-            depth = r.depth,
-            axis_inputs...
-        )
+    # Calculate the box, relative to this region.
+    local_box = eval_calc_box(grammar_log_error, p.box, region_size, ctx.calc_macros) do calc, axis_inputs
+        eval_grammar_calc(calc, ctx, 0; axis_inputs...)
     end
-    isnothing(local_box) && return nothing
-    return (r.min + min_inclusive(local_box) - one(Int32), r.min + max_inclusive(local_box) - one(Int32))
+    if isnothing(local_box)
+        return false
+    end
+
+    # Push the inner box and the faces around it.
+    inner_offset = region.min - one(Int32)
+    push_grammar_shell!(ctx,
+                        inner_offset + min_inclusive(local_box), inner_offset + max_inclusive(local_box),
+                        p.outer_symbol_index, p.faces, p.inner_symbol_index)
+    return true
 end
 
 grammar_has_axis(mask::UInt32, axis::Integer) = !iszero(mask & (one(UInt32) << (axis - 1)))
@@ -644,13 +721,18 @@ function grammar_mirror_source(min::CellIdx{N}, max::CellIdx{N}, axes::UInt32, s
 end
 
 function try_expand_grammar!(p::GrammarMirror, rule_i::Int, ctx::GrammarContext{N})::Bool where {N}
-    r = ctx.region
+    region = ctx.region
+
+    # Gather the axes as bit-masks.
     axes = zero(UInt32)
     source_high = zero(UInt32)
     for axis_calc in p.axes
         axis_data = eval_grammar_axis(axis_calc, ctx)
-        isnothing(axis_data) && return false
+        if isnothing(axis_data)
+            return false
+        end
         (axis, reversed) = axis_data
+
         bit = one(UInt32) << (axis - 1)
         axes |= bit
         source_high = reversed ? (source_high | bit) : (source_high & ~bit)
@@ -658,61 +740,67 @@ function try_expand_grammar!(p::GrammarMirror, rule_i::Int, ctx::GrammarContext{
 
     # Expand the source, followed by a marker which finishes the mirror once the source is fully expanded.
     scratch = ctx.scratch
-    push!(scratch.mirrors, GrammarMirrorState{N}(r.symbol, r.min, r.max, axes, source_high, p.layout,
+    push!(scratch.mirrors, GrammarMirrorState{N}(region.symbol_index, region.min, region.max,
+                                                 axes, source_high, p.layout,
                                                  length(scratch.leaves) + 1))
-    push!(scratch.pending, GrammarRegion{N}(-length(scratch.mirrors), r.min, r.max, r.depth))
-    if p.symbol != 0
-        (source_min, source_max) = grammar_mirror_source(r.min, r.max, axes, source_high)
-        push!(scratch.pending, GrammarRegion{N}(p.symbol, source_min, source_max, r.depth + 1))
+    push!(scratch.pending, GrammarRegion{N}(-length(scratch.mirrors), region.min, region.max, region.depth))
+    if p.symbol_index != GRAMMAR_UNTOUCHED_SYMBOL_INDEX
+        (source_min, source_max) = grammar_mirror_source(region.min, region.max, axes, source_high)
+        push!(scratch.pending, GrammarRegion{N}(p.symbol_index, source_min, source_max, region.depth + 1))
     end
     return true
 end
 
 "Called once a mirror's source is fully expanded, to mirror it onto the rest of the region"
-function finish_grammar_mirror!(scratch::GrammarScratch{N}, m::GrammarMirrorState{N}) where {N}
+function finish_grammar_mirror!(scratch::GrammarScratch{N}, mirror::GrammarMirrorState{N}) where {N}
     # Pixel mirrors copy the source once its Ops have run, so they're a leaf after the source's leaves.
-    if !m.layout
-        push!(scratch.leaves, GrammarLeafRegion{N}(m.symbol, GRAMMAR_MIRROR_RULE, m.min, m.max,
-                                                   m.source_high, m.axes))
+    if !mirror.layout
+        push!(scratch.leaves, GrammarLeafRegion{N}(mirror.symbol_index, GRAMMAR_MIRROR_RULE_INDEX,
+                                                   mirror.min, mirror.max,
+                                                   mirror.source_high, mirror.axes))
         return nothing
     end
 
     # Layout mirrors copy the source's leaves onto each other part of the region,
     #   where each part is the reflection along a different subset of the axes.
-    (source_min, source_max) = grammar_mirror_source(m.min, m.max, m.axes, m.source_high)
-    last_leaf = length(scratch.leaves)
-    reflected_axes = m.axes
+    (source_min, source_max) = grammar_mirror_source(mirror.min, mirror.max, mirror.axes, mirror.source_high)
+    reflect(axis, pos) = mirror.min[axis] + mirror.max[axis] - pos
+    last_source_leaf_index = length(scratch.leaves)
+    reflected_axes = mirror.axes
     while !iszero(reflected_axes)
-        for leaf_i in m.first_leaf:last_leaf
+        for leaf_i in mirror.first_leaf_index:last_source_leaf_index
             leaf = scratch.leaves[leaf_i]
+
             # Reflect the leaf, then cut off any part that overlaps the source (e.g. a middle slice).
-            reflect(a, p) = m.min[a] + m.max[a] - p
-            new_min = CellIdx{N}() do a
-                if !grammar_has_axis(reflected_axes, a)
-                    leaf.min[a]
-                elseif grammar_has_axis(m.source_high, a)
-                    reflect(a, leaf.max[a])
+            new_min = CellIdx{N}() do axis
+                if !grammar_has_axis(reflected_axes, axis)
+                    leaf.min[axis]
+                elseif grammar_has_axis(mirror.source_high, axis)
+                    reflect(axis, leaf.max[axis])
                 else
-                    max(reflect(a, leaf.max[a]), source_max[a] + one(Int32))
+                    max(reflect(axis, leaf.max[axis]), source_max[axis] + one(Int32))
                 end
             end
-            new_max = CellIdx{N}() do a
-                if !grammar_has_axis(reflected_axes, a)
-                    leaf.max[a]
-                elseif grammar_has_axis(m.source_high, a)
-                    min(reflect(a, leaf.min[a]), source_min[a] - one(Int32))
+            new_max = CellIdx{N}() do axis
+                if !grammar_has_axis(reflected_axes, axis)
+                    leaf.max[axis]
+                elseif grammar_has_axis(mirror.source_high, axis)
+                    min(reflect(axis, leaf.min[axis]), source_min[axis] - one(Int32))
                 else
-                    reflect(a, leaf.min[a])
+                    reflect(axis, leaf.min[axis])
                 end
             end
-            if all(a -> new_min[a] <= new_max[a], 1:N)
-                push!(scratch.leaves, GrammarLeafRegion{N}(leaf.symbol, leaf.rule, new_min, new_max,
-                                                           leaf.flips ⊻ reflected_axes, leaf.mirror_axes))
+
+            if all(axis -> new_min[axis] <= new_max[axis], 1:N)
+                push!(scratch.leaves, GrammarLeafRegion{N}(leaf.symbol_index, leaf.rule_index, new_min, new_max,
+                                                           leaf.mirror_parity_axes ⊻ reflected_axes, leaf.mirror_axes))
             end
         end
+
         # Move on to the next subset of the axes.
-        reflected_axes = (reflected_axes - one(UInt32)) & m.axes
+        reflected_axes = (reflected_axes - one(UInt32)) & mirror.axes
     end
+
     return nothing
 end
 
@@ -720,38 +808,45 @@ end
 function copy_grammar_mirror!(algo::MarkovAlgorithm, algo_state::AlgoState,
                               grid::CellGrid{N}, leaf::GrammarLeafRegion{N},
                               biases::Tuple, bias_states::Tuple)::Bool where {N}
-    (source_min, source_max) = grammar_mirror_source(leaf.min, leaf.max, leaf.mirror_axes, leaf.flips)
-    box_ranges = ntuple(a -> leaf.min[a]:leaf.max[a], Val(N))
-    previous_pixels = if isempty(biases)
+    (source_min, source_max) = grammar_mirror_source(leaf.min, leaf.max, leaf.mirror_axes, leaf.mirror_parity_axes)
+
+    # The biases need to know what changed, so remember the pixels from before.
+    box_ranges = ntuple(axis -> leaf.min[axis]:leaf.max[axis], Val(N))
+    previous_pixels::Optional{Array{UInt8, N}} = if isempty(biases)
         nothing
     else
-        previous::Array{UInt8, N} = markov_allocator_acquire_array(algo_state.allocator, length.(box_ranges), UInt8)
-        previous .= @view grid[box_ranges...]
-        previous
+        markov_allocator_acquire_array(algo_state.allocator, length.(box_ranges), UInt8)
     end
     try
+        if exists(previous_pixels)
+            previous_pixels .= @view grid[box_ranges...]
+        end
+
+        # Pixels outside the source get reflected into it.
         changed = false
         for pos::CellIdx{N} in leaf.min:leaf.max
-            # Pixels outside the source get reflected into it.
-            src = CellIdx{N}() do a
-                if (pos[a] < source_min[a]) || (pos[a] > source_max[a])
-                    leaf.min[a] + leaf.max[a] - pos[a]
+            source_pos = CellIdx{N}() do axis
+                if (pos[axis] < source_min[axis]) || (pos[axis] > source_max[axis])
+                    leaf.min[axis] + leaf.max[axis] - pos[axis]
                 else
-                    pos[a]
+                    pos[axis]
                 end
             end
-            if grid[pos] != grid[src]
-                grid[pos] = grid[src]
+            if grid[pos] != grid[source_pos]
+                grid[pos] = grid[source_pos]
                 changed = true
             end
         end
+
         if changed && exists(previous_pixels)
             markov_opbias_update_all!(biases, bias_states, algo, algo_state,
                                       BoxI{N}(min=leaf.min, max=leaf.max), previous_pixels)
         end
         return changed
     finally
-        exists(previous_pixels) && markov_allocator_release_array(algo_state.allocator, previous_pixels)
+        if exists(previous_pixels)
+            markov_allocator_release_array(algo_state.allocator, previous_pixels)
+        end
     end
 end
 
@@ -761,48 +856,60 @@ The edges and corners of the shell go to the faces along the lowest axis.
 Faces which are empty get skipped.
 "
 function push_grammar_shell!(ctx::GrammarContext{N}, core_min::CellIdx{N}, core_max::CellIdx{N},
-                             shell::Int, faces::Vector{GrammarFace}, core::Int) where {N}
-    r = ctx.region
+                             shell_symbol_index::Int, faces::Vector{GrammarFace}, core_symbol_index::Int) where {N}
+    region = ctx.region
 
     # Get each face's symbol: for axis `a`, the low face is at `2a - 1` and the high face at `2a`.
-    face_symbols = ctx.scratch.face_symbols
-    resize!(face_symbols, 2 * N)
-    fill!(face_symbols, shell)
+    face_symbol_indices = ctx.scratch.face_symbol_indices
+    resize!(face_symbol_indices, 2 * N)
+    fill!(face_symbol_indices, shell_symbol_index)
     for face in faces
         axis_data = eval_grammar_axis(face.face, ctx)
-        isnothing(axis_data) && continue
+        if isnothing(axis_data)
+            continue
+        end
         (axis, is_min_side) = axis_data
-        face_symbols[(2 * axis) - (is_min_side ? 1 : 0)] = face.symbol
+        face_symbol_indices[(2 * axis) - (is_min_side ? 1 : 0)] = face.symbol_index
     end
 
     # Push in reverse order, so that the faces get expanded before the core.
-    if core != 0
-        push!(ctx.scratch.pending, GrammarRegion{N}(core, core_min, core_max, r.depth + 1))
+    if core_symbol_index != GRAMMAR_UNTOUCHED_SYMBOL_INDEX
+        push!(ctx.scratch.pending, GrammarRegion{N}(core_symbol_index, core_min, core_max, region.depth + 1))
     end
+    # Along axes before the face's own axis, the face is cut down to the core,
+    #    so the edges and corners go to the earlier faces.
     face_range(axis, face_axis) = if axis < face_axis
         (core_min[axis], core_max[axis])
     else
-        (r.min[axis], r.max[axis])
+        (region.min[axis], region.max[axis])
     end
     for face_axis in N:-1:1
         for is_max_side in (true, false)
-            symbol = face_symbols[(2 * face_axis) - (is_max_side ? 0 : 1)]
-            (symbol == 0) && continue
-            face_min = CellIdx{N}(a -> if a == face_axis
-                is_max_side ? (core_max[a] + one(Int32)) : r.min[a]
-            else
-                face_range(a, face_axis)[1]
-            end)
-            face_max = CellIdx{N}(a -> if a == face_axis
-                is_max_side ? r.max[a] : (core_min[a] - one(Int32))
-            else
-                face_range(a, face_axis)[2]
-            end)
+            symbol_index = face_symbol_indices[(2 * face_axis) - (is_max_side ? 0 : 1)]
+            if symbol_index == GRAMMAR_UNTOUCHED_SYMBOL_INDEX
+                continue
+            end
+
+            face_min = CellIdx{N}() do axis
+                if axis == face_axis
+                    is_max_side ? (core_max[axis] + one(Int32)) : region.min[axis]
+                else
+                    face_range(axis, face_axis)[1]
+                end
+            end
+            face_max = CellIdx{N}() do axis
+                if axis == face_axis
+                    is_max_side ? region.max[axis] : (core_min[axis] - one(Int32))
+                else
+                    face_range(axis, face_axis)[2]
+                end
+            end
             if face_min[face_axis] <= face_max[face_axis]
-                push!(ctx.scratch.pending, GrammarRegion{N}(symbol, face_min, face_max, r.depth + 1))
+                push!(ctx.scratch.pending, GrammarRegion{N}(symbol_index, face_min, face_max, region.depth + 1))
             end
         end
     end
+
     return nothing
 end
 
@@ -884,13 +991,14 @@ Pushes children laid out along an axis, using the lengths in `ctx.scratch.length
 They're pushed in reverse, so they get expanded in order.
 Empty children, and children which are `_`, are skipped.
 "
-function push_grammar_children!(ctx::GrammarContext{N}, axis::Int, reversed::Bool, get_symbol) where {N}
-    r = ctx.region
+function push_grammar_children!(ctx::GrammarContext{N}, axis::Int, reversed::Bool, get_symbol_index) where {N}
+    region = ctx.region
     lengths = ctx.scratch.lengths
+
     # Walk backwards through the children, starting from the end of the axis where the last child goes.
-    pos::Int32 = reversed ? r.min[axis] : r.max[axis]
-    for i in length(lengths):-1:1
-        len = convert(Int32, lengths[i])
+    pos::Int32 = reversed ? region.min[axis] : region.max[axis]
+    for child_i in length(lengths):-1:1
+        len = convert(Int32, lengths[child_i])
         (child_start, child_end) = if reversed
             (pos, pos + len - one(Int32))
         else
@@ -898,13 +1006,14 @@ function push_grammar_children!(ctx::GrammarContext{N}, axis::Int, reversed::Boo
         end
         pos = reversed ? (child_end + one(Int32)) : (child_start - one(Int32))
 
-        symbol = get_symbol(i)
-        if (len > 0) && (symbol != 0)
-            child_min = CellIdx{N}(a -> (a == axis) ? child_start : r.min[a])
-            child_max = CellIdx{N}(a -> (a == axis) ? child_end : r.max[a])
-            push!(ctx.scratch.pending, GrammarRegion{N}(symbol, child_min, child_max, r.depth + 1))
+        symbol_index = get_symbol_index(child_i)
+        if (len > 0) && (symbol_index != GRAMMAR_UNTOUCHED_SYMBOL_INDEX)
+            child_min = CellIdx{N}(other_axis -> (other_axis == axis) ? child_start : region.min[other_axis])
+            child_max = CellIdx{N}(other_axis -> (other_axis == axis) ? child_end : region.max[other_axis])
+            push!(ctx.scratch.pending, GrammarRegion{N}(symbol_index, child_min, child_max, region.depth + 1))
         end
     end
+
     return nothing
 end
 
@@ -912,37 +1021,43 @@ end
 function paint_grammar_leaves!(op::MarkovOpGrammar, algo::MarkovAlgorithm, algo_state::AlgoState,
                                grid::CellGrid{N}, leaves::Vector{GrammarLeafRegion{N}},
                                biases::Tuple, bias_states::Tuple)::Bool where {N}
-    previous_pixels = if isempty(biases)
+    # The biases need to know what changed, so remember the pixels from before.
+    previous_pixels::Optional{Array{UInt8, N}} = if isempty(biases)
         nothing
     else
-        a::Array{UInt8, N} = markov_allocator_acquire_array(algo_state.allocator, size(grid), UInt8)
-        copyto!(a, grid)
-        a
+        markov_allocator_acquire_array(algo_state.allocator, size(grid), UInt8)
     end
     try
+        if exists(previous_pixels)
+            copyto!(previous_pixels, grid)
+        end
+
+        # Fills a leaf with one color, returning whether any pixels changed.
+        function fill_leaf!(leaf, color::UInt8)::Bool
+            leaf_changed = false
+            for pos::CellIdx{N} in leaf.min:leaf.max
+                if grid[pos] != color
+                    grid[pos] = color
+                    leaf_changed = true
+                end
+            end
+            return leaf_changed
+        end
+
         changed = false
         for leaf in leaves
-            if leaf.rule == GRAMMAR_ERROR_RULE
-                for pos::CellIdx{N} in leaf.min:leaf.max
-                    if grid[pos] != GRAMMAR_ERROR_COLOR
-                        grid[pos] = GRAMMAR_ERROR_COLOR
-                        changed = true
-                    end
+            if leaf.rule_index == GRAMMAR_ERROR_RULE_INDEX
+                changed |= fill_leaf!(leaf, GRAMMAR_ERROR_COLOR)
+            elseif leaf.rule_index == GRAMMAR_MIRROR_RULE_INDEX
+                # Done after the Op leaves run.
+            else
+                production = op.rules[leaf.symbol_index][leaf.rule_index].production
+                if production isa GrammarColor
+                    changed |= fill_leaf!(leaf, production.color)
+                elseif production isa GrammarBlock
+                    changed |= paint_grammar_block!(grid, leaf.min, leaf.max, leaf.mirror_parity_axes, production.block,
+                                                    algo_state.rng)
                 end
-                continue
-            end
-            (leaf.rule == GRAMMAR_MIRROR_RULE) && continue # Done after the Op leaves run
-            production = op.rules[leaf.symbol][leaf.rule].production
-            if production isa GrammarColor
-                for pos::CellIdx{N} in leaf.min:leaf.max
-                    if grid[pos] != production.color
-                        grid[pos] = production.color
-                        changed = true
-                    end
-                end
-            elseif production isa GrammarBlock
-                changed |= paint_grammar_block!(grid, leaf.min, leaf.max, leaf.flips, production.block,
-                                                algo_state.rng)
             end
         end
 
@@ -953,7 +1068,9 @@ function paint_grammar_leaves!(op::MarkovOpGrammar, algo::MarkovAlgorithm, algo_
         end
         return changed
     finally
-        exists(previous_pixels) && markov_allocator_release_array(algo_state.allocator, previous_pixels)
+        if exists(previous_pixels)
+            markov_allocator_release_array(algo_state.allocator, previous_pixels)
+        end
     end
 end
 
@@ -988,30 +1105,6 @@ function paint_grammar_block!(grid::CellGrid{N}, area_min::CellIdx{N}, area_max:
     return changed
 end
 
-"Runs an Op leaf within its region"
-function run_grammar_ops_leaf(op::MarkovOpGrammar, leaf_ops::GrammarOps,
-                              algo::MarkovAlgorithm, algo_state::AlgoState,
-                              grid::CellGrid{N}, leaf::GrammarLeafRegion{N},
-                              biases::Tuple, bias_states::Tuple)::OpChangedGrid where {N}
-    @logic_logln("Running ", length(leaf_ops.ops), " ops for `", op.symbols[leaf.symbol], "` within ",
-                   leaf.min, " to ", leaf.max)
-    sub_grid = view(grid, ntuple(i -> leaf.min[i]:leaf.max[i], Val(N))...)
-    return markov_opalgo_on_subgrid(algo, algo_state,
-                                    sub_grid, BoxI{N}(min=leaf.min, max=leaf.max),
-                                    op.inherit_biases, biases, bias_states
-                                   ) do inner_biases, inner_bias_states
-        # The grid can't be reallocated in here, so the bias states never get replaced.
-        inner_result::OpChangedGrid = nothing
-        for inner_op in leaf_ops.ops
-            inner_result = combine_op_results(inner_result, markov_algo_run(
-                inner_op, algo, algo_state,
-                inner_biases, inner_bias_states
-            ))
-        end
-        return inner_result
-    end
-end
-
 # The inner Ops are rejected at parse-time if they reallocate.
 markov_op_reallocates_grid(op::MarkovOpGrammar) = any(op.rules) do symbol_rules
     any(symbol_rules) do rule
@@ -1023,9 +1116,13 @@ end
 ##################
 #  DSL
 
-dsl_format_grammar_symbol(op::MarkovOpGrammar, i::Int) = iszero(i) ? "_" : string(op.symbols[i])
+dsl_format_grammar_symbol(op::MarkovOpGrammar, i::Int) = if i == GRAMMAR_UNTOUCHED_SYMBOL_INDEX
+    "_"
+else
+    string(op.symbols[i])
+end
 dsl_format_grammar_child(op::MarkovOpGrammar, c::GrammarChild; per_copy::Bool = false) = string(
-    dsl_format_grammar_symbol(op, c.symbol),
+    dsl_format_grammar_symbol(op, c.symbol_index),
     if c.is_weight && !per_copy && is_default_grammar_weight(c.size)
         "" # A bare child has a weight of 1
     else
@@ -1033,7 +1130,7 @@ dsl_format_grammar_child(op::MarkovOpGrammar, c::GrammarChild; per_copy::Bool = 
     end
 )
 dsl_format_grammar_faces(op::MarkovOpGrammar, faces::Vector{GrammarFace}) = string(
-    (", ($(f.face)) => $(dsl_format_grammar_symbol(op, f.symbol))" for f in faces)...
+    (", ($(f.face)) => $(dsl_format_grammar_symbol(op, f.symbol_index))" for f in faces)...
 )
 "Formats one value per axis (as a list), or one value for all of them"
 dsl_format_grammar_per_axis(values::Vector, is_list::Bool) = if is_list
@@ -1059,10 +1156,10 @@ dsl_format_grammar(op::MarkovOpGrammar, p::GrammarRepeat) = string(
     else
         string(", ", dsl_format_grammar_child(op, p.separator; per_copy=p.separator_per_copy))
     end,
-    if p.leftover.mode == :stretch
+    if p.leftover.mode == GrammarLeftoverMode.stretch
         ""
     elseif p.leftover.mode in GRAMMAR_LEFTOVER_CHILD_MODES
-        "; leftover=$(p.leftover.mode)($(dsl_format_grammar_symbol(op, p.leftover.symbol)))"
+        "; leftover=$(p.leftover.mode)($(dsl_format_grammar_symbol(op, p.leftover.symbol_index)))"
     else
         "; leftover=$(p.leftover.mode)"
     end,
@@ -1071,27 +1168,27 @@ dsl_format_grammar(op::MarkovOpGrammar, p::GrammarRepeat) = string(
 dsl_format_grammar(op::MarkovOpGrammar, p::GrammarInset) = string(
     "inset(",
     dsl_format_grammar_per_axis(p.amounts, p.per_axis),
-    ", ", dsl_format_grammar_symbol(op, p.shell),
-    ", ", dsl_format_grammar_symbol(op, p.core),
+    ", ", dsl_format_grammar_symbol(op, p.shell_symbol_index),
+    ", ", dsl_format_grammar_symbol(op, p.core_symbol_index),
     dsl_format_grammar_faces(op, p.faces),
     ")"
 )
 dsl_format_grammar(op::MarkovOpGrammar, p::GrammarPlace) = string(
     "place(",
     dsl_format(p.box),
-    ", ", dsl_format_grammar_symbol(op, p.inner),
-    ", ", dsl_format_grammar_symbol(op, p.outer),
+    ", ", dsl_format_grammar_symbol(op, p.inner_symbol_index),
+    ", ", dsl_format_grammar_symbol(op, p.outer_symbol_index),
     dsl_format_grammar_faces(op, p.faces),
     ")"
 )
 dsl_format_grammar(op::MarkovOpGrammar, p::GrammarMirror) = string(
     "mirror(",
     dsl_format_grammar_per_axis(p.axes, p.axes_is_list),
-    ", ", dsl_format_grammar_symbol(op, p.symbol),
+    ", ", dsl_format_grammar_symbol(op, p.symbol_index),
     p.layout ? ", layout" : "",
     ")"
 )
-dsl_format_grammar(op::MarkovOpGrammar, p::GrammarRename) = dsl_format_grammar_symbol(op, p.symbol)
+dsl_format_grammar(op::MarkovOpGrammar, p::GrammarRename) = dsl_format_grammar_symbol(op, p.symbol_index)
 dsl_format_grammar(op::MarkovOpGrammar, p::GrammarColor) = "'$(dsl_format(p.color))'"
 dsl_format_grammar(op::MarkovOpGrammar, p::GrammarKeep) = "_"
 dsl_format_grammar(op::MarkovOpGrammar, p::GrammarBlock) =
@@ -1104,8 +1201,8 @@ dsl_format_grammar(op::MarkovOpGrammar, p::GrammarOps) = string(
 
 is_default_grammar_weight(w::CalcProgram) = calc_is_constant(w) && (calc_constant_value(w) == 1)
 
-dsl_format_grammar(op::MarkovOpGrammar, symbol_i::Int, rule::GrammarRule) = string(
-    op.symbols[symbol_i],
+dsl_format_grammar(op::MarkovOpGrammar, symbol_index::Int, rule::GrammarRule) = string(
+    op.symbols[symbol_index],
     isnothing(rule.guard) ? "" : "(($(rule.guard)))",
     " => ",
     dsl_format_grammar(op, rule.production),
@@ -1117,8 +1214,8 @@ dsl_format(op::MarkovOpGrammar) = string(
     op.inherit_biases ? "inherit_biases " : "",
     "begin\n    ",
     iter_join(
-        (dsl_format_grammar(op, symbol_i, rule)
-           for (symbol_i, symbol_rules) in enumerate(op.rules)
+        (dsl_format_grammar(op, symbol_index, rule)
+           for (symbol_index, symbol_rules) in enumerate(op.rules)
              for rule in symbol_rules),
         "\n    "
     )...,
@@ -1126,26 +1223,11 @@ dsl_format(op::MarkovOpGrammar) = string(
 )
 
 
-"
-Separates a rule's weight (a trailing `*N` or `/N`) from its production.
-Productions are never arithmetic, so any top-level multiplication or division is a weight.
-"
-function peel_grammar_weight(rhs)::Tuple{Any, Any}
-    if Base.isexpr(rhs, :call) && (rhs.args[1] == :*) && (length(rhs.args) >= 3)
-        factors = rhs.args[3:end]
-        return (rhs.args[2], (length(factors) == 1) ? factors[1] : Expr(:call, :*, factors...))
-    elseif Base.isexpr(rhs, :call) && (rhs.args[1] == :/) && (length(rhs.args) == 3)
-        return (rhs.args[2], Expr(:call, :/, 1, rhs.args[3]))
-    else
-        return (rhs, 1)
-    end
-end
-
-"Finds the index of a symbol, or 0 for `_`"
+"Finds the index of a symbol, or `GRAMMAR_UNTOUCHED_SYMBOL_INDEX` for `_`"
 function parse_markovjunior_grammar_symbol(inputs::MacroParserInputs, loc, expr,
                                            symbol_lookup::Dict{Symbol, Int})::Int
     if expr == :_
-        return 0
+        return GRAMMAR_UNTOUCHED_SYMBOL_INDEX
     elseif !isa(expr, Symbol)
         raise_parse_error(loc, inputs, "Expected a symbol (or `_`); got `", expr, "`")
     elseif !haskey(symbol_lookup, expr)
@@ -1160,39 +1242,35 @@ function parse_markovjunior_grammar_child(inputs::MacroParserInputs, loc, expr,
                                           symbol_lookup::Dict{Symbol, Int}
                                           ;
                                           allow_weight::Bool)::GrammarChild
-    (name, size_expr) = if expr isa Symbol
-        (expr, nothing)
-    elseif Base.isexpr(expr, :call) && (length(expr.args) == 1)
-        (expr.args[1], nothing)
-    elseif Base.isexpr(expr, :call) && (length(expr.args) == 2)
-        (expr.args[1], expr.args[2])
-    else
+    # Split the name from the size.
+    nameExpr = nothing
+    sizeExpr = nothing
+    if expr isa Symbol
+        nameExpr = expr
+    elseif !@capture(expr, nameExpr_()) && !@capture(expr, nameExpr_(sizeExpr_))
         raise_parse_error(loc, inputs, "Expected a child like `Room`, `Room(3)`, or `Room(w=2)`; got `", expr, "`")
     end
-    symbol = parse_markovjunior_grammar_symbol(inputs, loc, name, symbol_lookup)
-    if Base.isexpr(size_expr, :call) && (size_expr.args[1] == :each)
-        raise_parse_error(loc, inputs, "Only the children of `repeat()` can use `each(...)`; got `", expr, "`")
-    end
+    symbol_index = parse_markovjunior_grammar_symbol(inputs, loc, nameExpr, symbol_lookup)
 
-    if isnothing(size_expr)
+    # Interpret the size.
+    if @capture(sizeExpr, each(__))
+        raise_parse_error(loc, inputs, "Only the children of `repeat()` can use `each(...)`; got `", expr, "`")
+    elseif isnothing(sizeExpr)
         if !allow_weight
-            raise_parse_error(loc, inputs, "Child `", expr, "` needs a size in pixels, like `", name, "(3)`")
+            raise_parse_error(loc, inputs, "Child `", expr, "` needs a size in pixels, like `", nameExpr, "(3)`")
         end
-        return GrammarChild(symbol, calc_compile(1, GRAMMAR_CALC_SIZE_ENV), true)
-    elseif Base.isexpr(size_expr, :kw)
-        if size_expr.args[1] != :w
+        return GrammarChild(symbol_index, calc_compile(1, GRAMMAR_CALC_SIZE_ENV), true)
+    elseif Base.isexpr(sizeExpr, :kw)
+        if sizeExpr.args[1] != :w
             raise_parse_error(loc, inputs, "A child's weight is written `w=...`; got `", expr, "`")
         elseif !allow_weight
             raise_parse_error(loc, inputs, "Child `", expr, "` needs a size in pixels, not a weight")
         end
-        return GrammarChild(symbol,
-                            parse_markovjunior_calc(inputs, loc, size_expr.args[2], GRAMMAR_CALC_SIZE_ENV,
-                                                    "Weight"),
-                            true)
+        weight = parse_markovjunior_calc(inputs, loc, sizeExpr.args[2], GRAMMAR_CALC_SIZE_ENV, "Weight")
+        return GrammarChild(symbol_index, weight, true)
     else
-        return GrammarChild(symbol,
-                            parse_markovjunior_calc(inputs, loc, size_expr, GRAMMAR_CALC_SIZE_ENV, "Size"),
-                            false)
+        pixel_size = parse_markovjunior_calc(inputs, loc, sizeExpr, GRAMMAR_CALC_SIZE_ENV, "Size")
+        return GrammarChild(symbol_index, pixel_size, false)
     end
 end
 
@@ -1203,14 +1281,16 @@ Parses a `repeat()` child like `Room(3)` or `Room(each(3:5))`,
 function parse_markovjunior_grammar_repeat_child(inputs::MacroParserInputs, loc, expr,
                                                  symbol_lookup::Dict{Symbol, Int}
                                                 )::Tuple{GrammarChild, Bool}
-    per_copy = Base.isexpr(expr, :call) && (length(expr.args) == 2) &&
-               Base.isexpr(expr.args[2], :call) && (expr.args[2].args[1] == :each)
+    nameExpr = nothing
+    eachArgs = nothing
+    per_copy = @capture(expr, nameExpr_(each(eachArgs__)))
     if per_copy
-        if length(expr.args[2].args) != 2
+        if length(eachArgs) != 1
             raise_parse_error(loc, inputs, "Expected `each(size)`; got `", expr.args[2], "`")
         end
-        expr = Expr(:call, expr.args[1], expr.args[2].args[2])
+        expr = Expr(:call, nameExpr, eachArgs[1])
     end
+
     child = parse_markovjunior_grammar_child(inputs, loc, expr, symbol_lookup; allow_weight=false)
     return (child, per_copy)
 end
@@ -1224,18 +1304,21 @@ function parse_markovjunior_grammar_call_args(inputs::MacroParserInputs, loc, ex
                                              )::Tuple{Vector{Any}, Dict{Symbol, Any}}
     positional = Any[ ]
     keywords = Dict{Symbol, Any}()
-    add_keyword(kw) = begin
+    function add_keyword(kw)
         if !Base.isexpr(kw, :kw) || !isa(kw.args[1], Symbol)
             raise_parse_error(loc, inputs, "Expected a keyword argument like `name=value`; got `", kw, "`")
-        elseif !in(kw.args[1], allowed_keywords)
-            raise_parse_error(loc, inputs, "`", expr.args[1], "()` has no `", kw.args[1], "` parameter",
+        end
+
+        (name, value) = kw.args
+        if !in(name, allowed_keywords)
+            raise_parse_error(loc, inputs, "`", expr.args[1], "()` has no `", name, "` parameter",
                                 isempty(allowed_keywords) ? "" : string(
                                     "; it takes ", iter_join(Iterators.map(k -> "`$k`", allowed_keywords), ", ")...
                                 ))
-        elseif haskey(keywords, kw.args[1])
-            raise_parse_error(loc, inputs, "`", kw.args[1], "` is given more than once")
+        elseif haskey(keywords, name)
+            raise_parse_error(loc, inputs, "`", name, "` is given more than once")
         end
-        keywords[kw.args[1]] = kw.args[2]
+        keywords[name] = value
     end
     for arg in expr.args[2:end]
         if Base.isexpr(arg, :parameters)
@@ -1252,16 +1335,17 @@ end
 "Parses face overrides like `-y => Floor`"
 function parse_markovjunior_grammar_faces(inputs::MacroParserInputs, loc, exprs,
                                           symbol_lookup::Dict{Symbol, Int})::Vector{GrammarFace}
-    parse_face(expr) = begin
-        if !Base.isexpr(expr, :call) || (expr.args[1] != :(=>)) || (length(expr.args) != 3)
+    return map(exprs) do expr
+        faceExpr = nothing
+        symbolExpr = nothing
+        if !@capture(expr, faceExpr_ => symbolExpr_)
             raise_parse_error(loc, inputs, "Expected a face like `-y => Symbol`; got `", expr, "`")
         end
-        GrammarFace(
-            parse_markovjunior_grammar_axis(inputs, loc, expr.args[2]),
-            parse_markovjunior_grammar_symbol(inputs, loc, expr.args[3], symbol_lookup)
+        return GrammarFace(
+            parse_markovjunior_grammar_axis(inputs, loc, faceExpr),
+            parse_markovjunior_grammar_symbol(inputs, loc, symbolExpr, symbol_lookup)
         )
     end
-    return GrammarFace[ parse_face(e) for e in exprs ]
 end
 
 "Whether the expression is a list inside a `@grammar`, written like `[a, b]` or `(a, b)`"
@@ -1297,6 +1381,8 @@ end
 function parse_markovjunior_grammar_production(inputs::MacroParserInputs, loc, expr,
                                                symbol_lookup::Dict{Symbol, Int}
                                               )::GrammarProduction
+    axisExpr = nothing
+    childExprs = nothing
     if expr isa Char
         if !haskey(CELL_CODE_BY_CHAR, expr)
             raise_parse_error(loc, inputs, "Unsupported color value '", expr, "'")
@@ -1306,19 +1392,19 @@ function parse_markovjunior_grammar_production(inputs::MacroParserInputs, loc, e
         return GrammarKeep()
     elseif expr isa Symbol
         return GrammarRename(parse_markovjunior_grammar_symbol(inputs, loc, expr, symbol_lookup))
-    elseif Base.isexpr(expr, :call) && (expr.args[1] == :split)
-        if length(expr.args) < 3
+    elseif @capture(expr, split(axisExpr_, childExprs__))
+        if isempty(childExprs)
             raise_parse_error(loc, inputs, "Expected `split(axis, children...)` with at least one child; got `",
                                 expr, "`")
         end
         return GrammarSplit(
-            parse_markovjunior_grammar_axis(inputs, loc, expr.args[2]),
+            parse_markovjunior_grammar_axis(inputs, loc, axisExpr),
             GrammarChild[
                 parse_markovjunior_grammar_child(inputs, loc, c, symbol_lookup; allow_weight=true)
-                  for c in expr.args[3:end]
+                  for c in childExprs
             ]
         )
-    elseif Base.isexpr(expr, :call) && (expr.args[1] == :repeat)
+    elseif @capture(expr, repeat(__))
         (args, keywords) = parse_markovjunior_grammar_call_args(inputs, loc, expr, (:leftover, ))
         if !in(length(args), 2:3)
             raise_parse_error(loc, inputs, "Expected `repeat(axis, Child(size)[, Separator(size)][; leftover=...])`",
@@ -1332,18 +1418,30 @@ function parse_markovjunior_grammar_production(inputs::MacroParserInputs, loc, e
         end
 
         leftover_expr = get(keywords, :leftover, :stretch)
-        leftover = if (leftover_expr isa Symbol) && (leftover_expr in GRAMMAR_LEFTOVER_MODES) &&
-                      !in(leftover_expr, GRAMMAR_LEFTOVER_CHILD_MODES)
-            GrammarLeftover(leftover_expr, 0)
-        elseif Base.isexpr(leftover_expr, :call) && (length(leftover_expr.args) == 2) &&
-               (leftover_expr.args[1] in GRAMMAR_LEFTOVER_CHILD_MODES)
-            GrammarLeftover(leftover_expr.args[1],
-                            parse_markovjunior_grammar_symbol(inputs, loc, leftover_expr.args[2], symbol_lookup))
+        leftoverMode = nothing
+        leftoverSymbol = nothing
+        leftover_mode::Optional{E_GrammarLeftoverMode} = if leftover_expr isa Symbol
+            tryparse(E_GrammarLeftoverMode, leftover_expr)
+        elseif @capture(leftover_expr, leftoverMode_Symbol(leftoverSymbol_))
+            tryparse(E_GrammarLeftoverMode, leftoverMode)
         else
+            nothing
+        end
+        # Note that the modes which add a child must name it, and the others must not.
+        leftover_has_child = leftover_mode in GRAMMAR_LEFTOVER_CHILD_MODES
+        if isnothing(leftover_mode) || (leftover_has_child != exists(leftoverSymbol))
             raise_parse_error(loc, inputs, "Expected `leftover=` to be `stretch`, `spread`, `before(Symbol)`, ",
                                 "`after(Symbol)`, or `around(Symbol)`; got `", leftover_expr, "`")
         end
-        if (leftover.mode == :spread) && isnothing(separator)
+        leftover = GrammarLeftover(
+            leftover_mode,
+            if leftover_has_child
+                parse_markovjunior_grammar_symbol(inputs, loc, leftoverSymbol, symbol_lookup)
+            else
+                GRAMMAR_UNTOUCHED_SYMBOL_INDEX
+            end
+        )
+        if (leftover.mode == GrammarLeftoverMode.spread) && isnothing(separator)
             raise_parse_error(loc, inputs, "`leftover=spread` grows the separators, so it needs a separator")
         end
 
@@ -1353,7 +1451,7 @@ function parse_markovjunior_grammar_production(inputs::MacroParserInputs, loc, e
             separator, separator_per_copy,
             leftover
         )
-    elseif Base.isexpr(expr, :call) && (expr.args[1] == :inset)
+    elseif @capture(expr, inset(__))
         (args, _) = parse_markovjunior_grammar_call_args(inputs, loc, expr, ())
         if length(args) < 3
             raise_parse_error(loc, inputs, "Expected `inset(amount, Shell, Core, faces...)`; got `", expr, "`")
@@ -1378,7 +1476,7 @@ function parse_markovjunior_grammar_production(inputs::MacroParserInputs, loc, e
             parse_markovjunior_grammar_symbol(inputs, loc, args[3], symbol_lookup),
             parse_markovjunior_grammar_faces(inputs, loc, args[4:end], symbol_lookup)
         )
-    elseif Base.isexpr(expr, :call) && (expr.args[1] == :place)
+    elseif @capture(expr, place(__))
         (args, _) = parse_markovjunior_grammar_call_args(inputs, loc, expr, ())
         if length(args) < 3
             raise_parse_error(loc, inputs, "Expected `place(box, Inner, Outer, faces...)`; got `", expr, "`")
@@ -1389,7 +1487,7 @@ function parse_markovjunior_grammar_production(inputs::MacroParserInputs, loc, e
             parse_markovjunior_grammar_symbol(inputs, loc, args[3], symbol_lookup),
             parse_markovjunior_grammar_faces(inputs, loc, args[4:end], symbol_lookup)
         )
-    elseif Base.isexpr(expr, :call) && (expr.args[1] == :mirror)
+    elseif @capture(expr, mirror(__))
         (args, _) = parse_markovjunior_grammar_call_args(inputs, loc, expr, ())
         if !in(length(args), 2:3) || ((length(args) == 3) && (args[3] != :layout))
             raise_parse_error(loc, inputs, "Expected `mirror(axes, Source[, layout])`; got `", expr, "`")
@@ -1424,46 +1522,55 @@ end
 
 function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInputs,
                                loc, expr_args, expr_line)
+    # Validate.
     args = collect(Any, expr_args)
     inherit_biases = !isempty(args) && (args[1] == :inherit_biases)
-    inherit_biases && popfirst!(args)
-    if (length(args) != 1) || !Base.isexpr(args[1], :block)
+    rules_expr = inherit_biases ? args[2:end] : args
+    if (length(rules_expr) != 1) || !Base.isexpr(rules_expr[1], :block)
         raise_parse_error(loc, inputs, "Expected `@grammar [inherit_biases] begin ... end`")
     end
+    rules_expr = rules_expr[1]
 
     # Find every rule's symbol first, so rules can refer to symbols that are defined later.
     # The root symbol always comes first, wherever its rules are.
     symbols = Symbol[ GRAMMAR_ROOT_SYMBOL ]
     symbol_lookup = Dict{Symbol, Int}(GRAMMAR_ROOT_SYMBOL => 1)
-    rule_sources = Tuple{Any, Int, Any, Any}[ ] # Location, symbol, guard, and right-hand side
-    parse_markovjunior_block(args[1].args) do rule_loc, line
+    rule_sources = Tuple{Any, Int, Any, Any}[ ] # Location, symbol index, guard, and right-hand side
+    parse_markovjunior_block(rules_expr.args) do rule_loc, line
         rule_loc = something(rule_loc, loc)
-        try_parse_markovjunior_calc!(inputs, rule_loc, line) && return nothing
+        if try_parse_markovjunior_calc!(inputs, rule_loc, line)
+            return nothing
+        end
+
         with_parser_stacktrace(inputs, "Rule $(length(rule_sources) + 1)") do
-            if !@capture(line, lhs_ => rhs_)
+            lhsExpr = nothing
+            rhsExpr = nothing
+            if !@capture(line, lhsExpr_ => rhsExpr_)
                 raise_parse_error(rule_loc, inputs, "Expected a rule like `Name => production`; got `", line, "`")
             end
-            (name, guard) = if lhs isa Symbol
-                (lhs, nothing)
-            elseif Base.isexpr(lhs, :call) && (length(lhs.args) == 2) && (lhs.args[1] isa Symbol)
-                (lhs.args[1], lhs.args[2])
-            else
+
+            # The left side is a symbol, optionally with a guard.
+            nameExpr = nothing
+            guardExpr = nothing
+            if lhsExpr isa Symbol
+                nameExpr = lhsExpr
+            elseif !@capture(lhsExpr, nameExpr_Symbol(guardExpr_))
                 raise_parse_error(rule_loc, inputs,
                                   "Expected a symbol, optionally with a guard like `Room(size_min() > 3)`; got `",
-                                    lhs, "`")
+                                    lhsExpr, "`")
             end
-            if name == :_
+            if nameExpr == :_
                 raise_parse_error(rule_loc, inputs, "`_` means 'leave untouched', and can't have rules")
             end
 
-            symbol_i = get!(symbol_lookup, name) do
-                push!(symbols, name)
+            symbol_index = get!(symbol_lookup, nameExpr) do
+                push!(symbols, nameExpr)
                 length(symbols)
             end
-            push!(rule_sources, (rule_loc, symbol_i, guard, rhs))
+            push!(rule_sources, (rule_loc, symbol_index, guardExpr, rhsExpr))
         end
     end
-    if !any(((_, symbol_i, _, _), ) -> (symbol_i == 1), rule_sources)
+    if !any(((_, symbol_index, _, _), ) -> (symbol_index == 1), rule_sources)
         raise_parse_error(loc, inputs, "`@grammar` needs a `", GRAMMAR_ROOT_SYMBOL, "` rule, for the whole grid")
     end
 
@@ -1471,20 +1578,37 @@ function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInp
     # Without inherited biases, Op leaves shouldn't be validated against the outer biases either.
     rules = [ GrammarRule[ ] for _ in symbols ]
     outer_bias_stack = inputs.bias_stack
-    inherit_biases || (inputs.bias_stack = Stack{Vector{AbstractMarkovBias}}(16))
+    if !inherit_biases
+        inputs.bias_stack = Stack{Vector{AbstractMarkovBias}}(16)
+    end
     try
-        for (rule_i, (rule_loc, symbol_i, guard_expr, rhs)) in enumerate(rule_sources)
-            with_parser_stacktrace(inputs, "Rule $rule_i `$(symbols[symbol_i])`") do
+        for (rule_i, (rule_loc, symbol_index, guard_expr, rhs)) in enumerate(rule_sources)
+            with_parser_stacktrace(inputs, "Rule $rule_i `$(symbols[symbol_index])`") do
                 guard = if isnothing(guard_expr)
                     nothing
                 else
                     parse_markovjunior_calc(inputs, rule_loc, guard_expr, GRAMMAR_CALC_ENV, "Guard")
                 end
-                (production_expr, weight_expr) = peel_grammar_weight(rhs)
+
+                # Separate the weight (a trailing `*N` or `/N`) from the production.
+                # Note that productions are never arithmetic,
+                #   so any top-level multiplication or division is a weight.
+                productionExpr = nothing
+                weightExprs = nothing
+                divisorExpr = nothing
+                weight_expr = if @capture(rhs, *(productionExpr_, weightExprs__)) && !isempty(weightExprs)
+                    (length(weightExprs) == 1) ? weightExprs[1] : Expr(:call, :*, weightExprs...)
+                elseif @capture(rhs, productionExpr_ / divisorExpr_)
+                    :( 1 / $divisorExpr )
+                else
+                    productionExpr = rhs
+                    1
+                end
+
                 weight = parse_markovjunior_calc(inputs, rule_loc, weight_expr, GRAMMAR_CALC_ENV, "Weight")
-                production = parse_markovjunior_grammar_production(inputs, rule_loc, production_expr,
+                production = parse_markovjunior_grammar_production(inputs, rule_loc, productionExpr,
                                                                    symbol_lookup)
-                push!(rules[symbol_i], GrammarRule(guard, weight, production))
+                push!(rules[symbol_index], GrammarRule(guard, weight, production))
             end
         end
     finally

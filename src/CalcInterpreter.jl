@@ -3,7 +3,7 @@ A small calculator language: a subset of Julia expressions,
   checked and compiled once, then evaluated any number of times without invoking Julia's compiler.
 It's a plain number-cruncher; everything specific to its user is injected through a `CalcEnvironment`.
 
-(maintained mostly by Claude because I didn't want to write a whole calculator parser+evaluator)
+*(maintained mostly by Claude because I didn't want to handle a whole calculator parser+evaluator myself)*
 
 Values are `Bool`, `Int`, or `Float64` (see `CalcValue`), with Julia's own arithmetic rules
   (e.g. `7/2 == 3.5` while `7÷2 == 3`).
@@ -36,6 +36,7 @@ Printing a `CalcProgram` gives source which behaves the same, but isn't necessar
 module CalcInterpreter
 
 using Random, Statistics, PrecompileTools
+using MacroTools: @capture
 # Results must be identical on every machine, so math functions come from here rather than Base.
 using ..DeterministicMath
 
@@ -105,12 +106,12 @@ CalcFunction(f, min_args::Integer, max_args::Integer) = CalcFunction(f, min_args
 "Without an argument count, the function accepts any number of arguments (checked only when it's called)"
 CalcFunction(f) = CalcFunction(f, 0:VARIADIC)
 
-format_arg_count(r::UnitRange{Int}) = if first(r) == last(r)
-    string(first(r))
-elseif last(r) == VARIADIC
-    string(first(r), " or more")
+format_arg_count(n_args::UnitRange{Int}) = if first(n_args) == last(n_args)
+    string(first(n_args))
+elseif last(n_args) == VARIADIC
+    string(first(n_args), " or more")
 else
-    string(first(r), " to ", last(r))
+    string(first(n_args), " to ", last(n_args))
 end
 
 "Calls a function from inside a calculation, turning its common errors into `CalcError`"
@@ -265,7 +266,7 @@ struct CalcMacro
     body::Any # Normalized like a calculation's expression
 end
 Base.:(==)(a::CalcMacro, b::CalcMacro) = (a.params == b.params) && (a.body == b.body)
-Base.hash(m::CalcMacro, h::UInt) = hash(m.body, hash(m.params, hash(CalcMacro, h)))
+Base.hash(macro_def::CalcMacro, h::UInt) = hash(macro_def.body, hash(macro_def.params, hash(CalcMacro, h)))
 
 "A table of user functions, by name"
 const CalcMacros = AbstractDict{Symbol, CalcMacro}
@@ -291,18 +292,19 @@ function calc_macro_parse(def)::Pair{Symbol, CalcMacro}
     elseif haskey(BUILTIN_FUNCTIONS, name) || (name in RESERVED_FUNCTION_NAMES) || (name == :(:))
         calc_error("`", name, "` is built into the calculator language, so it can't be a user function")
     end
-    for p in params
-        if !isa(p, Symbol)
-            calc_error("User function `", name, "` has a parameter which isn't a plain name: `", p, "`")
-        elseif count(==(p), params) > 1
-            calc_error("User function `", name, "` has the parameter `", p, "` more than once")
+    for param in params
+        if !isa(param, Symbol)
+            calc_error("User function `", name, "` has a parameter which isn't a plain name: `", param, "`")
+        elseif count(==(param), params) > 1
+            calc_error("User function `", name, "` has the parameter `", param, "` more than once")
         end
     end
     return name => CalcMacro(collect(Symbol, params), normalize_expr(def.args[2]))
 end
 
 "Gets the source of a user function's definition, which `calc_macro_parse()` turns back into the same macro"
-calc_macro_expr(name::Symbol, m::CalcMacro)::Expr = Expr(:(=), Expr(:call, name, m.params...), m.body)
+calc_macro_expr(name::Symbol, macro_def::CalcMacro)::Expr =
+    Expr(:(=), Expr(:call, name, macro_def.params...), macro_def.body)
 
 
 #################
@@ -339,7 +341,7 @@ The environment a user function's body is compiled in: the caller's environment,
   plus the function's parameters as inputs (which hide any constants or inputs with the same names)
 "
 calc_macro_body_env(env::CalcEnvironment, params::Vector{Symbol}) = CalcEnvironment(
-    filter(kvp -> !in(kvp[1], params), env.constants),
+    filter(((name, _), ) -> !in(name, params), env.constants),
     env.functions,
     union(env.inputs, params),
     env.arrays,
@@ -370,9 +372,10 @@ function CalcEnvironment(; constants = (), functions = (), inputs = (), arrays =
     array_set = Set{Symbol}(Symbol.(arrays))
     array_functions = Dict{Symbol, Tuple{Symbol, Any}}()
     for array_name in array_set
+        # The array's element access has no query, and comes first.
         for (fn_name, query) in Iterators.flatten((
             ((array_name, nothing), ),
-            ((Symbol(array_name, suffix), q) for (suffix, q) in ARRAY_QUERIES)
+            ((Symbol(array_name, suffix), suffix_query) for (suffix, suffix_query) in ARRAY_QUERIES)
         ))
             if haskey(all_functions, fn_name) || (fn_name in RESERVED_FUNCTION_NAMES)
                 calc_error("Array `", array_name, "` offers a function `", fn_name, "`, ",
@@ -426,12 +429,12 @@ struct CalcNodeComparison <: CalcNode
     ops::Vector{CalcFunction}
 end
 struct CalcNodeAnd <: CalcNode
-    a::CalcNode
-    b::CalcNode
+    lhs::CalcNode
+    rhs::CalcNode
 end
 struct CalcNodeOr <: CalcNode
-    a::CalcNode
-    b::CalcNode
+    lhs::CalcNode
+    rhs::CalcNode
 end
 struct CalcNodeIf <: CalcNode
     condition::CalcNode
@@ -455,13 +458,12 @@ Its body is compiled in the caller's environment plus its parameters, and cached
 struct CalcNodeMacroCall <: CalcNode
     name::Symbol
     args::Vector{CalcNode} # Evaluated by the caller, then given to the body as its parameters
-    arg_exprs::Vector{Any} # For error messages
-    # The environment of the outermost calculation, without any user functions' parameters,
+    arg_exprs_for_errors::Vector{Any}
+    # Note that this excludes any user functions' parameters,
     #   so a user function never sees the parameters of the one calling it.
-    env::CalcEnvironment
-    # The last compiled body, as `(macro, program)`.
+    outermost_env::CalcEnvironment
     # Kept as one immutable tuple so concurrent evaluations never see a mismatched pair.
-    cache::Base.RefValue{Any}
+    cached_macro_and_program::Base.RefValue{Any}
 end
 
 
@@ -500,29 +502,33 @@ Finds whether the calculation mentions any of the given input (or array) names,
 Works by examining the source, so it intentionally includes dead code
   which is normally optimized away.
 "
-function calc_mentions(p::CalcProgram, names, macros::CalcMacros = NO_CALC_MACROS)::Bool
+function calc_mentions(program::CalcProgram, names, macros::CalcMacros = NO_CALC_MACROS)::Bool
     checked_macros = Set{Symbol}()
-    mentions(x, hidden::Vector{Symbol}) = false
-    mentions(name::Symbol, hidden::Vector{Symbol}) = (name in names) && !(name in hidden)
-    function mentions(e::Expr, hidden::Vector{Symbol})
-        if e.head == :call
-            any(a -> mentions(a, hidden), @view e.args[2:end]) && return true
-            # A user function's body only sees its own parameters, not its caller's.
-            f = e.args[1]
-            if (f isa Symbol) && haskey(macros, f) && !(f in checked_macros)
-                push!(checked_macros, f)
-                m = macros[f]
-                return mentions(m.body, m.params)
+    mentions(x, hidden_names::Vector{Symbol}) = false
+    mentions(name::Symbol, hidden_names::Vector{Symbol}) = (name in names) && !(name in hidden_names)
+    function mentions(expr::Expr, hidden_names::Vector{Symbol})
+        if expr.head == :call
+            if any(arg -> mentions(arg, hidden_names), @view expr.args[2:end])
+                return true
             end
-            return false
-        elseif e.head == :comparison
+
+            # A user function's body only sees its own parameters, not its caller's.
+            fn_name = expr.args[1]
+            if (fn_name isa Symbol) && haskey(macros, fn_name) && !(fn_name in checked_macros)
+                push!(checked_macros, fn_name)
+                macro_def = macros[fn_name]
+                return mentions(macro_def.body, macro_def.params)
+            else
+                return false
+            end
+        elseif expr.head == :comparison
             # Operators are between the values.
-            return any(i -> mentions(e.args[i], hidden), 1:2:length(e.args))
+            return any(i -> mentions(expr.args[i], hidden_names), 1:2:length(expr.args))
         else
-            return any(a -> mentions(a, hidden), e.args)
+            return any(arg -> mentions(arg, hidden_names), expr.args)
         end
     end
-    return mentions(p.expr, Symbol[ ])
+    return mentions(program.expr, Symbol[ ])
 end
 
 
@@ -574,12 +580,12 @@ function normalize_expr(e::Expr)
 end
 
 compile_node(::CalcCompiler, x::Union{Bool, Integer, AbstractFloat}) = CalcNodeConst(to_calc_value(x))
-function compile_node(c::CalcCompiler, name::Symbol)
-    if haskey(c.env.constants, name)
-        return CalcNodeConst(c.env.constants[name])
-    elseif name in c.env.inputs
-        return CalcNodeInput(get_slot!(c.input_names, name))
-    elseif haskey(c.env.functions, name) || haskey(c.env.array_functions, name)
+function compile_node(compiler::CalcCompiler, name::Symbol)
+    if haskey(compiler.env.constants, name)
+        return CalcNodeConst(compiler.env.constants[name])
+    elseif name in compiler.env.inputs
+        return CalcNodeInput(get_slot!(compiler.input_names, name))
+    elseif haskey(compiler.env.functions, name) || haskey(compiler.env.array_functions, name)
         calc_error("`", name, "` is a function; call it like `", name, "(...)`")
     else
         calc_error("Unknown name `", name, "`")
@@ -587,43 +593,43 @@ function compile_node(c::CalcCompiler, name::Symbol)
 end
 compile_node(::CalcCompiler, x) = calc_error("Unsupported value in a calculation: `", x, "` (a ", typeof(x), ")")
 
-function compile_node(c::CalcCompiler, expr::Expr)
+function compile_node(compiler::CalcCompiler, expr::Expr)
     if expr.head == :call
-        return compile_call(c, expr)
+        return compile_call(compiler, expr)
     elseif expr.head == :comparison
-        return compile_comparison(c, expr)
+        return compile_comparison(compiler, expr)
     elseif expr.head in (Symbol("&&"), Symbol("||"))
         @assert length(expr.args) == 2
-        (a, b) = compile_node.(Ref(c), expr.args)
-        node = (expr.head == Symbol("&&")) ? CalcNodeAnd(a, b) : CalcNodeOr(a, b)
+        (lhs, rhs) = compile_node.(Ref(compiler), expr.args)
+        node = (expr.head == Symbol("&&")) ? CalcNodeAnd(lhs, rhs) : CalcNodeOr(lhs, rhs)
         return try_fold(node, expr)
     elseif expr.head in (:if, :elseif)
         if length(expr.args) < 3
             calc_error("`if` needs an `else` branch, in `", expr, "`")
         end
-        condition = compile_node(c, expr.args[1])
+        condition = compile_node(compiler, expr.args[1])
         if condition isa CalcNodeConst
             # Only compile the branch that will be taken.
-            return compile_node(c, expr.args[expect_bool(condition.value, expr) ? 2 : 3])
+            return compile_node(compiler, expr.args[expect_bool(condition.value, expr) ? 2 : 3])
         end
-        return CalcNodeIf(condition, compile_node(c, expr.args[2]), compile_node(c, expr.args[3]))
+        return CalcNodeIf(condition, compile_node(compiler, expr.args[2]), compile_node(compiler, expr.args[3]))
     elseif expr.head == :block
         if length(expr.args) != 1
             calc_error("A block in a calculation must contain exactly one expression; got `", expr, "`")
         end
-        return compile_node(c, expr.args[1])
+        return compile_node(compiler, expr.args[1])
     else
         calc_error("Unsupported syntax in a calculation (`", expr.head, "`): `", expr, "`")
     end
 end
 
-function compile_call(c::CalcCompiler, expr::Expr)
+function compile_call(compiler::CalcCompiler, expr::Expr)
     (fn_name, raw_args...) = expr.args
     if !isa(fn_name, Symbol)
         calc_error("Unsupported function call in a calculation: `", expr, "`")
-    elseif any(a -> Base.isexpr(a, (:parameters, :kw)), raw_args)
+    elseif any(arg -> Base.isexpr(arg, (:parameters, :kw)), raw_args)
         calc_error("Keyword arguments aren't supported in a calculation: `", expr, "`")
-    elseif any(a -> Base.isexpr(a, Symbol("...")), raw_args)
+    elseif any(arg -> Base.isexpr(arg, Symbol("...")), raw_args)
         calc_error("Splatting isn't supported in a calculation: `", expr, "`")
     end
 
@@ -632,20 +638,22 @@ function compile_call(c::CalcCompiler, expr::Expr)
         if length(raw_args) != 2
             calc_error("Random intervals must be `a:b` (no step size), got `", expr, "`")
         end
-        (a, b) = compile_node.(Ref(c), raw_args)
-        if (a isa CalcNodeConst) && (b isa CalcNodeConst)
-            check_interval_types(a.value, b.value)
+        (end_a, end_b) = compile_node.(Ref(compiler), raw_args)
+        if (end_a isa CalcNodeConst) && (end_b isa CalcNodeConst)
+            check_interval_types(end_a.value, end_b.value)
         end
-        return CalcNodeInterval(a, b)
+        return CalcNodeInterval(end_a, end_b)
     end
 
     # Curved random interval:
     if fn_name == :curve
-        if (length(raw_args) != 2) || !Base.isexpr(raw_args[1], :call) || (raw_args[1].args[1] != :(:))
+        intervalExpr = nothing
+        powerExpr = nothing
+        if !@capture(expr, curve(intervalExpr_, powerExpr_)) || !@capture(intervalExpr, _:_)
             calc_error("Expected `curve(a:b, power)`, got `", expr, "`")
         end
-        interval = compile_node(c, raw_args[1])::CalcNodeInterval
-        power = compile_node(c, raw_args[2])
+        interval = compile_node(compiler, intervalExpr)::CalcNodeInterval
+        power = compile_node(compiler, powerExpr)
         if power isa CalcNodeConst
             check_curve_power(power.value)
         end
@@ -654,20 +662,21 @@ function compile_call(c::CalcCompiler, expr::Expr)
 
     # Rounding to Int, e.g. `floor(Int, x)`:
     if haskey(BUILTIN_ROUNDING_TO_INT, fn_name) && (length(raw_args) == 2) && (raw_args[1] == :Int) &&
-       (c.env.functions[fn_name] === BUILTIN_FUNCTIONS[fn_name])
-        return try_fold(CalcNodeCall(fn_name, BUILTIN_ROUNDING_TO_INT[fn_name], [ compile_node(c, raw_args[2]) ]),
-                        expr)
+       (compiler.env.functions[fn_name] === BUILTIN_FUNCTIONS[fn_name])
+    #begin
+        value_node = compile_node(compiler, raw_args[2])
+        return try_fold(CalcNodeCall(fn_name, BUILTIN_ROUNDING_TO_INT[fn_name], [ value_node ]), expr)
     end
 
     # Array functions:
-    if haskey(c.env.array_functions, fn_name)
-        (array_name, query) = c.env.array_functions[fn_name]
-        slot = get_slot!(c.array_names, array_name)
+    if haskey(compiler.env.array_functions, fn_name)
+        (array_name, query) = compiler.env.array_functions[fn_name]
+        slot = get_slot!(compiler.array_names, array_name)
         if isnothing(query)
             if length(raw_args) != 1
                 calc_error("`", fn_name, "(axis)` takes 1 argument; got `", expr, "`")
             end
-            return CalcNodeArrayElement(fn_name, slot, compile_node(c, raw_args[1]))
+            return CalcNodeArrayElement(fn_name, slot, compile_node(compiler, raw_args[1]))
         else
             if !isempty(raw_args)
                 calc_error("`", fn_name, "()` takes no arguments; got `", expr, "`")
@@ -678,40 +687,42 @@ function compile_call(c::CalcCompiler, expr::Expr)
 
     # User functions, if allowed, are anything else; they're looked up when the call runs.
     # The arguments belong to this calculation, so they're compiled now.
-    if !haskey(c.env.functions, fn_name) && c.env.macros
-        return CalcNodeMacroCall(fn_name, CalcNode[ compile_node(c, a) for a in raw_args ],
-                                 collect(Any, raw_args), c.macro_env, Ref{Any}(nothing))
+    if !haskey(compiler.env.functions, fn_name) && compiler.env.macros
+        return CalcNodeMacroCall(fn_name, CalcNode[ compile_node(compiler, arg) for arg in raw_args ],
+                                 collect(Any, raw_args), compiler.macro_env, Ref{Any}(nothing))
     end
 
     # Normal functions:
-    if !haskey(c.env.functions, fn_name)
+    if !haskey(compiler.env.functions, fn_name)
         calc_error("Unknown function `", fn_name, "`")
     end
-    f = c.env.functions[fn_name]
-    if !in(length(raw_args), f.n_args)
-        calc_error("`", fn_name, "` takes ", format_arg_count(f.n_args), " arguments; got `", expr, "`")
+    func = compiler.env.functions[fn_name]
+    if !in(length(raw_args), func.n_args)
+        calc_error("`", fn_name, "` takes ", format_arg_count(func.n_args), " arguments; got `", expr, "`")
     end
-    return try_fold(CalcNodeCall(fn_name, f, CalcNode[ compile_node(c, a) for a in raw_args ]), expr)
+    return try_fold(CalcNodeCall(fn_name, func, CalcNode[ compile_node(compiler, arg) for arg in raw_args ]), expr)
 end
 
-function compile_comparison(c::CalcCompiler, expr::Expr)
+function compile_comparison(compiler::CalcCompiler, expr::Expr)
     # Args alternate between values and operators: a < b <= c.
-    args = CalcNode[ compile_node(c, a) for a in expr.args[1:2:end] ]
+    value_nodes = CalcNode[ compile_node(compiler, value) for value in expr.args[1:2:end] ]
     op_names = Symbol[ ]
     ops = CalcFunction[ ]
-    for op in expr.args[2:2:end]
-        if !isa(op, Symbol) || !haskey(c.env.functions, op) || !in(2, c.env.functions[op].n_args)
-            calc_error("Unsupported comparison `", op, "` in `", expr, "`")
+    for op_name in expr.args[2:2:end]
+        if !isa(op_name, Symbol) || !haskey(compiler.env.functions, op_name) ||
+           !in(2, compiler.env.functions[op_name].n_args)
+        #begin
+            calc_error("Unsupported comparison `", op_name, "` in `", expr, "`")
         end
-        push!(op_names, op)
-        push!(ops, c.env.functions[op])
+        push!(op_names, op_name)
+        push!(ops, compiler.env.functions[op_name])
     end
-    return try_fold(CalcNodeComparison(args, op_names, ops), expr)
+    return try_fold(CalcNodeComparison(value_nodes, op_names, ops), expr)
 end
 
-children(n::CalcNodeCall) = n.args
-children(n::CalcNodeComparison) = n.args
-children(n::Union{CalcNodeAnd, CalcNodeOr}) = (n.a, n.b)
+children(node::CalcNodeCall) = node.args
+children(node::CalcNodeComparison) = node.args
+children(node::Union{CalcNodeAnd, CalcNodeOr}) = (node.lhs, node.rhs)
 
 "
 If all the node's children are constant, evaluates it now and returns a constant node.
@@ -719,11 +730,13 @@ If the evaluation fails, the node is kept as-is, so the error only happens if it
   (e.g. in an `if` branch that's never taken).
 "
 function try_fold(node::CalcNode, expr)::CalcNode
-    if all(n -> n isa CalcNodeConst, children(node))
+    if all(child -> child isa CalcNodeConst, children(node))
         try
             return CalcNodeConst(eval_node(node, nothing))
         catch e
-            (e isa CalcError) || rethrow()
+            if !isa(e, CalcError)
+                rethrow()
+            end
         end
     end
     return node
@@ -736,12 +749,12 @@ end
 # Deliberately not specialized on the RNG type, so that the precompiled evaluator works for any RNG.
 struct CalcEvalState
     rng::AbstractRNG
-    inputs::Vector{CalcValue}
-    arrays::Vector{Vector{CalcValue}}
+    input_values_by_slot::Vector{CalcValue}
+    array_values_by_slot::Vector{Vector{CalcValue}}
 
     # For user functions, which compile into their own programs that need their own inputs:
     macros::CalcMacros
-    given::Any # Every input and array given to `calc_evaluate()`
+    all_given_inputs_and_arrays::Any
     macro_depth::Int
 end
 
@@ -760,97 +773,105 @@ By default it throws the error; you could instead log it and return a sane fallb
 `macros` holds the user functions (see `CalcMacro`) which calls are looked up in,
   if the calculation was compiled in an environment that allows them.
 "
-function calc_evaluate(p::CalcProgram, rng::AbstractRNG = Random.default_rng(), on_error = calc_throw,
+function calc_evaluate(program::CalcProgram, rng::AbstractRNG = Random.default_rng(), on_error = calc_throw,
                        macros::CalcMacros = NO_CALC_MACROS
                        ; inputs...)::CalcValue
-    if p.root isa CalcNodeConst
-        return p.root.value
+    if program.root isa CalcNodeConst
+        return program.root.value
     end
 
     try
-        return evaluate_program(p, rng, macros, values(inputs), 0)
+        return evaluate_program(program, rng, macros, values(inputs), 0)
     catch e
-        (e isa CalcError) || rethrow()
-        return to_calc_value(on_error(CalcError(string("In `", p.expr, "`: ", e.msg))),
+        if !isa(e, CalcError)
+            rethrow()
+        end
+        return to_calc_value(on_error(CalcError(string("In `", program.expr, "`: ", e.msg))),
                              "the error handler")
     end
 end
 
 "Evaluates a program, throwing any `CalcError` as-is"
-function evaluate_program(p::CalcProgram, rng::AbstractRNG, macros::CalcMacros, given, macro_depth::Int)::CalcValue
-    get_given(name) = haskey(given, name) ? given[name] : calc_error("Missing input `", name, "`")
+function evaluate_program(program::CalcProgram, rng::AbstractRNG, macros::CalcMacros,
+                          all_given_inputs_and_arrays, macro_depth::Int)::CalcValue
+    function get_given(name)
+        if !haskey(all_given_inputs_and_arrays, name)
+            calc_error("Missing input `", name, "`")
+        end
+        return all_given_inputs_and_arrays[name]
+    end
     state = CalcEvalState(
         rng,
-        CalcValue[ to_calc_value(get_given(name), "input `$name`") for name in p.input_names ],
-        Vector{CalcValue}[ to_calc_array(get_given(name), name) for name in p.array_names ],
-        macros, given, macro_depth
+        CalcValue[ to_calc_value(get_given(name), "input `$name`") for name in program.input_names ],
+        Vector{CalcValue}[ to_calc_array(get_given(name), name) for name in program.array_names ],
+        macros, all_given_inputs_and_arrays, macro_depth
     )
-    return eval_node(p.root, state)
+    return eval_node(program.root, state)
 end
 
-function expect_bool(x::CalcValue, context)::Bool
-    if !isa(x, Bool)
-        calc_error("Expected true or false, got `", x, "`, in `", context, "`")
+function expect_bool(value::CalcValue, context)::Bool
+    if !isa(value, Bool)
+        calc_error("Expected true or false, got `", value, "`, in `", context, "`")
     end
-    return x
+    return value
 end
 
-eval_node(n::CalcNodeConst, s)::CalcValue = n.value
-eval_node(n::CalcNodeInput, s::CalcEvalState)::CalcValue = s.inputs[n.slot]
-function eval_node(n::CalcNodeArrayElement, s::CalcEvalState)::CalcValue
-    array = s.arrays[n.slot]
-    axis = eval_node(n.axis, s)
+eval_node(node::CalcNodeConst, state)::CalcValue = node.value
+eval_node(node::CalcNodeInput, state::CalcEvalState)::CalcValue = state.input_values_by_slot[node.slot]
+function eval_node(node::CalcNodeArrayElement, state::CalcEvalState)::CalcValue
+    array = state.array_values_by_slot[node.slot]
+    axis = eval_node(node.axis, state)
     if !isa(axis, Int)
-        calc_error("`", n.name, "(axis)` needs an Int axis; got `", axis, "`")
+        calc_error("`", node.name, "(axis)` needs an Int axis; got `", axis, "`")
     elseif !in(axis, 1:length(array))
-        calc_error("`", n.name, "(", axis, ")` is out of range; the array has ", length(array), " elements")
+        calc_error("`", node.name, "(", axis, ")` is out of range; the array has ", length(array), " elements")
     end
     return array[axis]
 end
-function eval_node(n::CalcNodeArrayQuery, s::CalcEvalState)::CalcValue
-    array = s.arrays[n.slot]
+function eval_node(node::CalcNodeArrayQuery, state::CalcEvalState)::CalcValue
+    array = state.array_values_by_slot[node.slot]
     if isempty(array)
-        calc_error("`", n.name, "()` can't be used on an empty array")
+        calc_error("`", node.name, "()` can't be used on an empty array")
     end
-    return to_calc_value(n.query(array), "function `$(n.name)`")
+    return to_calc_value(node.query(array), "function `$(node.name)`")
 end
-function eval_node(n::CalcNodeCall, s)::CalcValue
+function eval_node(node::CalcNodeCall, state)::CalcValue
     # Avoid allocating for the common argument counts.
-    args = n.args
+    args = node.args
     if length(args) == 1
-        return call_calc_function(n.f, n.name, eval_node(args[1], s))
+        return call_calc_function(node.f, node.name, eval_node(args[1], state))
     elseif length(args) == 2
-        return call_calc_function(n.f, n.name, eval_node(args[1], s), eval_node(args[2], s))
+        return call_calc_function(node.f, node.name, eval_node(args[1], state), eval_node(args[2], state))
     elseif length(args) == 3
-        return call_calc_function(n.f, n.name, eval_node(args[1], s), eval_node(args[2], s),
-                                               eval_node(args[3], s))
+        return call_calc_function(node.f, node.name, eval_node(args[1], state), eval_node(args[2], state),
+                                                     eval_node(args[3], state))
     else
-        return call_calc_function(n.f, n.name, (eval_node(a, s) for a in args)...)
+        return call_calc_function(node.f, node.name, (eval_node(arg, state) for arg in args)...)
     end
 end
-function eval_node(n::CalcNodeComparison, s)::CalcValue
-    a = eval_node(n.args[1], s)
-    for i in 1:length(n.ops)
-        b = eval_node(n.args[i + 1], s)
-        result = call_calc_function(n.ops[i], n.op_names[i], a, b)
-        if !expect_bool(result, n.op_names[i])
+function eval_node(node::CalcNodeComparison, state)::CalcValue
+    value_lhs = eval_node(node.args[1], state)
+    for op_i in 1:length(node.ops)
+        value_rhs = eval_node(node.args[op_i + 1], state)
+        result = call_calc_function(node.ops[op_i], node.op_names[op_i], value_lhs, value_rhs)
+        if !expect_bool(result, node.op_names[op_i])
             return false
         end
-        a = b
+        value_lhs = value_rhs
     end
     return true
 end
-eval_node(n::CalcNodeAnd, s)::CalcValue = expect_bool(eval_node(n.a, s), "&&") &&
-                                          expect_bool(eval_node(n.b, s), "&&")
-eval_node(n::CalcNodeOr, s)::CalcValue = expect_bool(eval_node(n.a, s), "||") ||
-                                         expect_bool(eval_node(n.b, s), "||")
-eval_node(n::CalcNodeIf, s)::CalcValue = if expect_bool(eval_node(n.condition, s), "if")
-    eval_node(n.if_true, s)
+eval_node(node::CalcNodeAnd, state)::CalcValue = expect_bool(eval_node(node.lhs, state), "&&") &&
+                                                 expect_bool(eval_node(node.rhs, state), "&&")
+eval_node(node::CalcNodeOr, state)::CalcValue = expect_bool(eval_node(node.lhs, state), "||") ||
+                                                expect_bool(eval_node(node.rhs, state), "||")
+eval_node(node::CalcNodeIf, state)::CalcValue = if expect_bool(eval_node(node.condition, state), "if")
+    eval_node(node.if_true, state)
 else
-    eval_node(n.if_false, s)
+    eval_node(node.if_false, state)
 end
-eval_node(n::CalcNodeInterval, s::CalcEvalState)::CalcValue =
-    sample_interval(eval_node(n.a, s), eval_node(n.b, s), s.rng)
+eval_node(node::CalcNodeInterval, state::CalcEvalState)::CalcValue =
+    sample_interval(eval_node(node.a, state), eval_node(node.b, state), state.rng)
 
 "Numbers which aren't `Bool`; an interval mixing `Int` and `Float64` is a `Float64` interval"
 const CalcNumber = Union{Int, Float64}
@@ -865,8 +886,8 @@ check_interval_types(a, b) = calc_error(
 "Picks a random value between `a` and `b` inclusive, in either order"
 sample_interval(a::Int, b::Int, rng::AbstractRNG)::Int = rand(rng, min(a, b):max(a, b))
 function sample_interval(a::Float64, b::Float64, rng::AbstractRNG)::Float64
-    (lo, hi) = minmax(a, b)
-    return lo + ((hi - lo) * rand(rng, Float64))
+    (lowest, highest) = minmax(a, b)
+    return lowest + ((highest - lowest) * rand(rng, Float64))
 end
 sample_interval(a::CalcNumber, b::CalcNumber, rng::AbstractRNG)::Float64 =
     sample_interval(convert(Float64, a), convert(Float64, b), rng)
@@ -876,49 +897,56 @@ function sample_interval(a, b, rng)
     error("Unhandled: ", typeof(a))
 end
 
-function eval_node(n::CalcNodeCurvedInterval, s::CalcEvalState)::CalcValue
-    a = eval_node(n.a, s)
-    b = eval_node(n.b, s)
-    check_interval_types(a, b)
-    power = check_curve_power(eval_node(n.power, s))
-    return sample_curved(a, b, det_pow(rand(s.rng, Float64), power))
+function eval_node(node::CalcNodeCurvedInterval, state::CalcEvalState)::CalcValue
+    end_a = eval_node(node.a, state)
+    end_b = eval_node(node.b, state)
+    check_interval_types(end_a, end_b)
+    power = check_curve_power(eval_node(node.power, state))
+    return sample_curved(end_a, end_b, det_pow(rand(state.rng, Float64), power))
 end
 
-function eval_node(n::CalcNodeMacroCall, s::CalcEvalState)::CalcValue
-    m = get(s.macros, n.name, nothing)
-    if isnothing(m)
-        calc_error("Unknown function `", n.name, "`")
-    elseif length(m.params) != length(n.args)
-        calc_error("User function `", n.name, "` takes ", length(m.params), " arguments; got ", length(n.args))
-    elseif s.macro_depth >= MAX_MACRO_DEPTH
+function eval_node(node::CalcNodeMacroCall, state::CalcEvalState)::CalcValue
+    # Find the user function.
+    macro_def = get(state.macros, node.name, nothing)
+    if isnothing(macro_def)
+        calc_error("Unknown function `", node.name, "`")
+    elseif length(macro_def.params) != length(node.args)
+        calc_error("User function `", node.name, "` takes ", length(macro_def.params), " arguments; ",
+                     "got ", length(node.args))
+    elseif state.macro_depth >= MAX_MACRO_DEPTH
         calc_error("User function calls are nested more than ", MAX_MACRO_DEPTH, " deep, ",
-                   "at `", n.name, "`; is it infinitely recursive?")
+                   "at `", node.name, "`; is it infinitely recursive?")
     end
 
     # Evaluate the arguments once each, before the body sees them.
-    arg_values = ntuple(i -> eval_node(n.args[i], s), length(n.args))
+    arg_values = ntuple(i -> eval_node(node.args[i], state), length(node.args))
 
     try
         # Compile the body if the macro is new or was replaced since last time.
-        (cached_macro, program) = something(n.cache[], (nothing, nothing))
-        if cached_macro !== m
-            program = calc_compile(m.body, calc_macro_body_env(n.env, m.params), n.env)
-            n.cache[] = (m, program)
+        (cached_macro, program) = something(node.cached_macro_and_program[], (nothing, nothing))
+        if cached_macro !== macro_def
+            program = calc_compile(macro_def.body,
+                                   calc_macro_body_env(node.outermost_env, macro_def.params),
+                                   node.outermost_env)
+            node.cached_macro_and_program[] = (macro_def, program)
         end
+
         # The body sees the caller's inputs, with the parameters on top.
-        given = merge(s.given, NamedTuple{Tuple(m.params)}(arg_values))
-        return evaluate_program(program, s.rng, s.macros, given, s.macro_depth + 1)
+        body_inputs = merge(state.all_given_inputs_and_arrays, NamedTuple{Tuple(macro_def.params)}(arg_values))
+        return evaluate_program(program, state.rng, state.macros, body_inputs, state.macro_depth + 1)
     catch e
-        (e isa CalcError) || rethrow()
-        calc_error("In user function `", n.name, "(", join(n.arg_exprs, ", "), ")`: ", e.msg)
+        if !isa(e, CalcError)
+            rethrow()
+        end
+        calc_error("In user function `", node.name, "(", join(node.arg_exprs_for_errors, ", "), ")`: ", e.msg)
     end
 end
 
-function check_curve_power(p::CalcValue)::Float64
-    if (p isa Bool) || !(p > 0)
-        calc_error("The power of a curved interval must be a number above 0; got `", p, "`")
+function check_curve_power(power::CalcValue)::Float64
+    if (power isa Bool) || !(power > 0)
+        calc_error("The power of a curved interval must be a number above 0; got `", power, "`")
     end
-    return convert(Float64, p)
+    return convert(Float64, power)
 end
 
 "Maps `t` (from 0 to 1) onto the interval, going from `a` toward `b`"
