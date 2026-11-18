@@ -18,7 +18,7 @@ The source docstrings are the authority: when this file and the code disagree, t
   and caches it until that macro is replaced. A body never sees its caller's parameters (`CalcCompiler.macro_env`).
   Max nesting depth is 64 (`MAX_MACRO_DEPTH`), so infinite recursion is a `CalcError`.
 * Only environments built with `CalcEnvironment(...; macros = true)` defer unknown functions; others still fail
-  to compile. `@grammar`'s environments allow them, and `OpGrammar.RunContext.calc_macros` passes `algo.calc_macros` along.
+  to compile. `@grammar`'s environments allow them, and `OpGrammar.RunRegionExpansion.calc_macros` passes `algo.calc_macros` along.
 
 ## Thresholds (`src/thresholds.jl`)
 
@@ -83,10 +83,11 @@ even via `@calc` bodies (`calc_box_param_is_per_axis` -> `CalcInterpreter.calc_m
 * `inset` and `place` both push via `OpGrammar.push_shell!`: faces `-y => Sym` (low side) / `y => Sym` override
   the shell symbol; empty faces are skipped; corners go to the lowest-axis faces.
 * `mirror(axes, Source[, layout])`: Source expands in the low half per axis (high half for `-axis`; odd lengths
-  give the source the middle). A marker region (negative symbol into `scratch.mirrors`) is pushed under the source,
-  so it pops once the source's subtree is done. Pixel mode then adds an `OpGrammar.MIRROR_RULE_INDEX` leaf that
+  give the source the middle). A `RunMirrorEnd` marker (index into `RunState.found_mirrors`) is pushed under the source,
+  so it pops once the source's subtree is done. Pixel mode then adds a `RunMirrorCopy` leaf that
   copies pixels in the Op-leaf pass (after the source's Op leaves). Layout mode reflects the source's leaves into
-  each other orthant (`flips` bits reflect blocks / flip nested pixel mirrors' source side), clipped off the middle.
+  each other orthant, clipped off the middle. Blocks aren't reflected, but a nested pixel mirror's
+  `RunMirrorCopy.flipped_axes` is XORed so it copies from the reflected source side.
 * Alternatives: picked by weight among those whose guard passes; one that doesn't fit is dropped and another is
   picked. No backtracking into children.
 * Regions deeper than `OpGrammar.MAX_DEPTH` (1000) are painted `OpGrammar.ERROR_COLOR` (magenta, leaf rule

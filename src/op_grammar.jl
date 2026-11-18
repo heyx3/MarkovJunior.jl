@@ -10,7 +10,6 @@ module OpGrammar
 using OrderedCollections, DataStructures
 using MacroTools: @capture
 using Bplus; @using_bplus
-import Bplus: vsize
 
 using ..CalcInterpreter
 using ..MarkovJunior: @logic_logln,
@@ -88,22 +87,17 @@ log_error(msg...) = println(stderr, "@grammar error: ", msg...)
 ##################
 #  Definitions
 
-"
-Indices into `MarkovOpGrammar.symbols` will sometimes use this sentinel
-  to represent a special underscore `_` symbol for leaf nodes which leave the grid unchanged.
-"
+"An invalid node name index representing 'no node; area stays unchanged'"
 const UNTOUCHED_SYMBOL_INDEX = 0
 
-"
-A child region of a `split()`, `repeat()`, or `inset()`:
-  the symbol it expands into, and (except for `inset()`) its size along the axis.
-"
+"A branch to a child node from certain production rules -- `split()`, `repeat()`, `inset()`"
 struct DefChild
-    symbol_index::Int # Underscore symbol represented by `UNTOUCHED_SYMBOL_INDEX`
-    size::CalcProgram
+    symbol_index::Int # The type of node being expanded into, or `UNTOUCHED_SYMBOL_INDEX`
+    size::CalcProgram # The size of this child (usually pixel size, but depends on context and below fields)
     is_weight::Bool # If true, the 'size' is actually a relative weight for how much parent space we occupy
-                    # If false, the 'size' is a literal size in pixels
+                    # If false, the 'size' is a literal size in pixels (usually, depending on context)
 end
+
 
 """
 How a `repeat()` uses the space left over by its copies.
@@ -112,28 +106,30 @@ How a `repeat()` uses the space left over by its copies.
 * `spread`: the separators grow.
 * `before`, `after`, `around`: an extra child is added at the start, the end, or both.
 """
-@bp_enum(DefLeftoverMode,
+@bp_enum(DefRepeatLeftoverMode,
     stretch,
     spread,
-    before,
-    after,
-    around
+    before, after, around
 )
-const LEFTOVER_CHILD_MODES = (DefLeftoverMode.before, DefLeftoverMode.after, DefLeftoverMode.around)
+"The subset of `repeat()` leftover modes which add new children in the extra space"
+const LEFTOVER_CHILD_MODES = (DefRepeatLeftoverMode.before, DefRepeatLeftoverMode.after, DefRepeatLeftoverMode.around)
 
 "Where the space left over by a `repeat()` goes"
-struct DefLeftover
-    mode::E_DefLeftoverMode
+struct DefRepeatLeftover
+    mode::E_DefRepeatLeftoverMode
     # The extra child's symbol index (or `UNTOUCHED_SYMBOL_INDEX`), for the modes that add one.
     symbol_index::Int
 end
 
+
 "
-One face of a box (an axis, negated for the face at the low end of it),
-  and the symbol that should cover it instead of the default
+For rules like `inset` and `place`, specifies that a particular face against the inner region
+  should have special behavior.
 "
-struct DefFace
+struct DefFaceOverride
+    # The affected face, given by magnitude and sign
     face::CalcProgram
+    # The child rule that should cover this face
     symbol_index::Int
 end
 
@@ -144,8 +140,8 @@ struct DefInsetAmount
 end
 
 
-##################
-#  Productions
+#############################################
+#  Productions (composite and leaf nodes)
 
 "Splits the region along an axis into a sequence of children"
 struct ProdSplit
@@ -153,57 +149,86 @@ struct ProdSplit
     children::Vector{DefChild}
 end
 
-"Fills the region along an axis with as many copies of a child as will fit, optionally with separators"
+"
+Fills the region along an axis with as many copies of a child as will fit,
+  optionally with a separator between each child
+  and with customizable logic for handling leftover space.
+"
 struct ProdRepeat
     axis::CalcProgram
-    child::DefChild
-    child_per_copy::Bool # If true, the size is evaluated again for every copy
-    separator::Optional{DefChild} # Goes between each pair of copies
-    separator_per_copy::Bool
-    leftover::DefLeftover
+
+    repeated_child::DefChild
+    # If true, child size is recalculated for every individual child (important for random ranges).
+    # If false, child size is calculated once and then all children are the same size.
+    eval_child_size_per_copy::Bool
+
+    # Another repeated child that sits between each pair of main ones
+    separator::Optional{DefChild}
+    # If true, the separator's size is recalculated for every individual instance (important for random ranges).
+    # If false, size is calculated once and then all instances will have that size.
+    eval_separator_size_per_copy::Bool
+
+    leftover::DefRepeatLeftover
 end
 
-"Splits the region into a shell (one box per face) and a core"
+"
+Splits the region into a shell (one child node per face) and a core.
+Shell area is greedily taken in axis order (so X faces are largest and last-axis faces are smallest).
+"
 struct ProdInset
-    # Either one amount for every axis, or one amount per axis (missing axes use 0).
+    # If '!per_axis', then this has one element.
+    # Extra grid axes implicitly have a value of 0.
     amounts::Vector{DefInsetAmount}
     per_axis::Bool
+
     shell_symbol_index::Int
     core_symbol_index::Int
-    faces::Vector{DefFace} # Faces covered by something other than the shell symbol
+
+    # Changes the nodes used for specific faces on the shell, from the default 'shell_symbol_index'.
+    shell_face_overrides::Vector{DefFaceOverride}
 end
 
-"Places a box inside the region; the rest is split into one box per face, like `inset()`"
+"Places a box inside the current region; the surrounding shell is split like `inset()`"
 struct ProdPlace
-    box::CalcBox # Relative to the region, in `CALC_BOX_ENV`
+    box::CalcBox
+
     inner_symbol_index::Int
     outer_symbol_index::Int
-    faces::Vector{DefFace}
+
+    # Changes the nodes used for specific faces around the box, from the default 'shell_symbol_index'.
+    shell_face_overrides::Vector{DefFaceOverride}
 end
 
 "
-Expands one part of the region (the low half along each axis, or the high half for negative axes),
-  then mirrors it onto the rest of the region.
+Cuts the region in half along one or more axes, expands that half (quarter, etc),
+  then mirrors the result (or just the nodes) across to the other half.
+
+Normally fills the low half and mirrors to the high,
+  but you can pass a negative axis to do the opposite.
 "
 struct ProdMirror
+    # Negative axes indicate to fill in the high half instead of the low.
     axes::Vector{CalcProgram}
-    axes_is_list::Bool
+
+    # The type of node to use in each mirrored half.
     symbol_index::Int
-    # If true, only the layout is mirrored, and the mirrored leaves run (and pick colors) independently.
-    # Otherwise the source's final pixels are copied.
-    layout::Bool
+
+    # If true, only the nodes are mirrored rather than the exact pixels.
+    # This gives each side a similar structure, but different results
+    #   whenever randomness comes into play.
+    only_layout::Bool
 end
 
-"Expands into a different symbol, covering the same region"
+"Expands into a different symbol covering the same region (possibly the no-op symbol)"
 struct ProdRename
+    # If equal to `UNTOUCHED_SYMBOL_INDEX` then this node leaves its region unchanged.
     symbol_index::Int
 end
+
 "Fills the region with one color"
 struct ProdColor
     color::UInt8
 end
-"Leaves the region untouched"
-struct ProdKeep end
 "Stretches a block of colors over the region (using nearest-neighbor sampling)"
 struct ProdBlock
     block::Array{UpscaleCellDest}
@@ -213,23 +238,36 @@ struct ProdOps
     ops::Vector{AbstractMarkovOp}
 end
 
-"Something a rule can expand its region into"
-const Production = Union{ProdSplit, ProdRepeat, ProdInset, ProdPlace, ProdMirror, ProdRename, ProdColor, ProdKeep, ProdBlock, ProdOps}
+"
+A method to fill in a particular region, either by generating child nodes
+  or writing pixels into it (a.k.a. a leaf node).
+"
+const Production = Union{ProdSplit, ProdRepeat, ProdInset, ProdPlace, ProdMirror, ProdRename, ProdColor, ProdBlock, ProdOps}
+
+"
+Production rules are often referenced by their index in a master list.
+This special index represents the pseudo rule 'runtime error; fill region with Magenta'
+"
+const ERROR_RULE_INDEX = 0
 
 
-##################
+########
 #  Op
 
-"One alternative for expanding a symbol"
+"One possible way to expand a symbol into its child nodes"
 struct DefRule
+    # A boolean condition for whether this rule can be taken in the current state
+    #   (e.g. `size_min() > 3` if we need at least 3 pixels wide on every axis).
     guard::Optional{CalcProgram}
+    # How likely this rule is relative to the other candidates.
     weight::CalcProgram
+    # How to apply this rule.
     production::Production
 end
 
-"Any piece of a `@grammar` definition"
-const DefStruct = Union{DefChild, DefLeftover, DefFace, DefInsetAmount, Production, DefRule}
-Base.:(==)(a::DefStruct, b::DefStruct) =
+# All pieces of the grammar definition support equality through type-checking and per-field equality.
+const DefAnyStruct = Union{DefChild, DefRepeatLeftover, DefFaceOverride, DefInsetAmount, Production, DefRule}
+Base.:(==)(a::DefAnyStruct, b::DefAnyStruct) =
     (typeof(a) == typeof(b)) && all(
         f -> getfield(a, f) == getfield(b, f),
         fieldnames(typeof(a))
@@ -237,13 +275,22 @@ Base.:(==)(a::DefStruct, b::DefStruct) =
 
 
 "
-A split grammar: starting from the whole grid, recursively divides it into labeled boxes,
-  then paints the leaf boxes and runs Ops within them.
+A split grammar: starting from the whole grid,
+  recursively divide it into sub-regions using various rules,
+  eventually bottoming out and doing atomic things to the innermost regions.
+
+You can think of this as a tree, with Composite Nodes throughout and Leaf Nodes at the bottom.
 "
 struct MarkovOpGrammar <: AbstractMarkovOp
+    # If true, then biases inherited by this grammar are passed through to Ops within each sub-region.
+    # Note that the biases always see the whole grid this grammar operates on!
     inherit_biases::Bool
-    symbols::Vector{Symbol} # The first one is always `ROOT_SYMBOL`
-    rules::Vector{Vector{DefRule}} # The alternatives for each symbol
+
+    # An ordered collection of the node names within this grammar.
+    # The first one is always `ROOT_SYMBOL`.
+    symbols::Vector{Symbol}
+    # For each node in 'symbols', this lists its possible production rules.
+    rules::Vector{Vector{DefRule}}
 end
 "The symbol whose box covers the whole grid"
 const ROOT_SYMBOL = :ROOT
@@ -252,14 +299,30 @@ const ROOT_SYMBOL = :ROOT
 ##################
 #  Runtime state
 
+#=   The grammar runs in the following way:
+
+    1. Expand the tree of regions, depth-first, using a stack of `RunPendingExpansion{N}`.
+    2. Each time a leaf region is created, add it to a list of `RunPendingApplication{N}`.
+        Some composite nodes also push leaf-like operations to that list
+        (immediately after all their childrens' leaves, due to the depth-first ordering).
+    3. Go through the list of `RunPendingApplication{N}` and execute all trivial ones
+        (solid colors, hard-coded blocks).
+    4. Go through the list of `RunPendingApplication{N}` again and execute all nontrivial ones
+        (Ops, pixel-mirror results).
+
+    The reason for separating trivial leaves from nontrivial is that
+      nontrivial leaves can sometimes be affected by external pixels,
+      e.g. leaf Ops are affected by the whole grid's biases.
+    So it's useful for them to see what other leaves are doing.
+
+    The reason for separating layout (steps 1-2) from execution (steps 3-4) is that
+      it allows the user to edit leaf nodes without affecting RNG for the layout.
+    This isn't vital, but provides a nicer UX during development.
+=#
+
 "
-A region of the grid waiting to be expanded, labeled with the index of its symbol.
-
-A negative symbol index is a marker for the end of a `mirror()`'s source.
-  `-symbol_index` is that mirror's index in `RunScratch.mirrors`.
-
-Since pending regions are a stack, everything pushed after the marker (the source and its descendants)
-  is fully expanded before the marker is popped, and that's when the mirror gets finished.
+A labeled region of the grid, waiting to be expanded.
+The first phase of grammar execution runs through these depth-first.
 "
 struct RunRegion{N}
     symbol_index::Int
@@ -267,66 +330,117 @@ struct RunRegion{N}
     max::CellIdx{N}
     depth::Int
 end
-vsize(r::RunRegion) = r.max - r.min + one(Int32)
+run_region_size(r::RunRegion) = r.max - r.min + one(Int32)
 
-"A region which finished expanding, and the rule which turned it into a leaf"
+"
+A placeholder among `RunRegion` instances, for a mirror's second half.
+During the first phase of grammar execution, whenever an instance of this struct is hit,
+  the main half of its mirror has been fully expanded and it's time to set up the other half.
+"
+struct RunMirrorEnd
+    mirror_index::Int
+end
+
+"
+A single iteration in the first phase of grammar execution --
+  usually expanding a region; sometimes doing other stuff.
+"
+const RunPendingExpansion{N} = Union{RunRegion{N}, RunMirrorEnd}
+
+
+"
+A region which is fully expanded, a.k.a. a leaf node which does something specific to its pixels.
+These are executed in the final phases of the grammar.
+"
 struct RunLeaf{N}
     symbol_index::Int
-    # Index into the symbol's rules.
-    # Two values aren't real rules: `ERROR_RULE_INDEX` if the region went too deep,
-    #   and `MIRROR_RULE_INDEX` if this is a pixel mirror's copy step rather than a region to paint.
+
+    # Which rule should be used to execute this leaf on its region.
+    # May be `ERROR_RULE_INDEX`.
     rule_index::Int
+
     min::CellIdx{N}
     max::CellIdx{N}
-    # A bit per axis the leaf was mirrored along, by layout mirrors.
-    # For a pixel mirror, it's instead the axes whose source is the high half.
-    mirror_parity_axes::UInt32
-    mirror_axes::UInt32 # For a pixel mirror, a bit per axis it mirrors along
 end
-RunLeaf{N}(symbol_index, rule_index, min, max) where {N} = RunLeaf{N}(
-    symbol_index, rule_index, min, max,
-    zero(UInt32), zero(UInt32)
-)
-"A leaf's rule index meaning the region went past `MAX_DEPTH`"
-const ERROR_RULE_INDEX = 0
-"A leaf's rule index meaning it copies one part of the region onto the rest, for a `mirror()`"
-const MIRROR_RULE_INDEX = -1
 
-"A `mirror()` whose source part is being expanded"
+"
+A leaf-like operation, stored alongside `RunLeaf` instances,
+  which copies the source half of a pixel `mirror()` into its destination half.
+"
+struct RunMirrorCopy{N}
+    min::CellIdx{N}
+    max::CellIdx{N}
+
+    # A bitfield for which axes this area mirrors along.
+    axes::UInt32
+    # A bitfield for which axes keep the source half on the high end rather than the low.
+    flipped_axes::UInt32
+end
+
+"An operation on a specific region of pixels, usually corresponding to a leaf in the grammar tree"
+const RunPendingApplication{N} = Union{RunLeaf{N}, RunMirrorCopy{N}}
+
+
+"A specific instance of the `mirror()` production rule"
 struct RunMirror{N}
     symbol_index::Int
     min::CellIdx{N}
     max::CellIdx{N}
-    axes::UInt32 # A bit per axis
-    source_high::UInt32 # A bit per axis whose source is the high half
-    layout::Bool
-    first_leaf_index::Int # Into `RunScratch.leaves`; the source part starts here
+
+    # A bitfield for which axes are mirrored by this rule.
+    axes::UInt32
+    # A bitfield for which side of each axis holds the source data (false=min, true=max).
+    source_high_axes::UInt32
+
+    # If true, we only want to mirror the leaf nodes and not the specific pixels they wrote.
+    only_layout::Bool
+
+    # The starting point for this mirror's source half, in the grammar's list of leaf operations.
+    first_leaf_index::Int
 end
 
-"Temporary buffers for expanding a grammar"
-struct RunScratch{N}
-    pending::Vector{RunRegion{N}} # A stack, so the tree gets expanded depth-first
-    leaves::Vector{RunLeaf{N}}
-    weights::Vector{Float64}
-    sizes::Vector{Float64}
-    lengths::Vector{Int}
-    symbol_indices::Vector{Int} # The symbol index of each child in `sizes`, for `repeat()`
-    face_symbol_indices::Vector{Int} # The symbol index of each face (low then high side, for each axis)
-    mirrors::Vector{RunMirror{N}}
+"
+Everything that changes while a `@grammar` runs.
+
+The first group of fields are global data.
+The last group of fields are short-term buffers.
+"
+struct RunState{N}
+    # Controls the first phase of the grammar, a depth-first traversal to find each leaf.
+    # The results are written into `found_leaves`.
+    pending_depth_first::Vector{RunPendingExpansion{N}}
+
+    # The result of the first phase of the grammar: a chronological list of leaf operations.
+    # The last phases of the grammar execute them.
+    #
+    # These operations are in the same depth-first order, so leaf-like composite ops (`mirror()`)
+    #    can always depend on their child leaves being done first.
+    found_leaves::Vector{RunPendingApplication{N}}
+
+    # Each `mirror()` production rule that is used, in the order it is found (so depth-first).
+    # Other parts of this state reference mirrors using an index into this list.
+    found_mirrors::Vector{RunMirror{N}}
+
+    # Short-term reusable buffers:
+    rule_weights::Vector{Float64} # Per alternative rule of the region's symbol; 0 if ruled out
+    child_sizes::Vector{Float64} # Per child of a `split()` or `repeat()`, in pixels but not yet rounded
+    child_lengths::Vector{Int} # `child_sizes` rounded to whole pixels
+    child_symbol_indices::Vector{Int} # Per child of a `repeat()`, its symbol
+    shell_face_symbol_indices::Vector{Int} # Per face of an `inset()` or `place()`: -x, +x, -y, +y, etc
 end
 
-"Everything needed to expand one region"
-struct RunContext{N}
+"The algorithm state while expanding a specific `RunRegion`"
+struct RunRegionExpansion{N}
     op::MarkovOpGrammar
     rng::PRNG
     region::RunRegion{N}
     grid_size::CellIdx{N}
-    scratch::RunScratch{N}
+    run_state::RunState{N}
     calc_macros::OrderedDict{Symbol, CalcMacro}
 end
 
 "Evaluates a calculation for the current region; errors are logged and replaced with `fallback`"
-eval_calc(p::CalcProgram, ctx::RunContext, fallback::CalcValue; extra_inputs...) = calc_evaluate(
+eval_calc(p::CalcProgram, ctx::RunRegionExpansion, fallback::CalcValue; extra_inputs...) = calc_evaluate(
     p, ctx.rng,
     e -> begin
         log_error(e.msg, "; using ", fallback)
@@ -334,19 +448,19 @@ eval_calc(p::CalcProgram, ctx::RunContext, fallback::CalcValue; extra_inputs...)
     end,
     ctx.calc_macros
     ;
-    size = vsize(ctx.region).data,
+    size = run_region_size(ctx.region).data,
     grid_size = ctx.grid_size.data,
     ndims = length(ctx.grid_size),
     depth = ctx.region.depth,
     extra_inputs...
 )
-"Evaluates a size or weight, treating negative or non-finite values as 0"
-function eval_amount(p::CalcProgram, ctx::RunContext; len::Int = 0)::Float64
+"Evaluates a size or weight, defaulting to 0 for negative or non-finite values"
+function eval_amount(p::CalcProgram, ctx::RunRegionExpansion; len::Int = 0)::Float64
     v = convert(Float64, eval_calc(p, ctx, 0; len=len))
     return isfinite(v) ? max(0.0, v) : 0.0
 end
-"Evaluates an axis, returning it and whether it's reversed, or `nothing` if it's invalid"
-function eval_axis(p::CalcProgram, ctx::RunContext{N})::Optional{Tuple{Int, Bool}} where {N}
+"Evaluates an axis index, returning it and whether it's reversed, or `nothing` if it's invalid"
+function eval_axis(p::CalcProgram, ctx::RunRegionExpansion{N})::Optional{Tuple{Int, Bool}} where {N}
     v = eval_calc(p, ctx, 0)
     if !isa(v, Int) || !in(abs(v), 1:N)
         log_error("Axis `", p, "` should be an Int from 1 to ", N, " (or negated); got `", v,
@@ -356,56 +470,60 @@ function eval_axis(p::CalcProgram, ctx::RunContext{N})::Optional{Tuple{Int, Bool
     return (abs(v), v < 0)
 end
 
+"Extracts the given bit of a per-axis bitfield"
 has_axis(mask::UInt32, axis::Integer) = !iszero(mask & (one(UInt32) << (axis - 1)))
 
 
 ##################
-#  Running
+#  Runtime logic
 
 function markov_algo_run(op::MarkovOpGrammar,
                          algo::MarkovAlgorithm, algo_state::AlgoState,
                          inherited_biases::Tuple{Vararg{AbstractMarkovBias}},
                          inherited_bias_states::Tuple,
-                         grid::CellGrid{N} = algo_state.grid
+                         grid::CellGrid{N} = algo_state.grid,
+                         alloc = algo_state.allocator
                         )::OpChangedGrid where {N}
     # Note that `N` is static, so this check compiles away.
     if N > MAX_DIMENSIONS
         error("@grammar supports at most ", MAX_DIMENSIONS, " dimensions; the grid has ", N)
     end
 
-    # Dispatch on the allocator type before making allocations.
-    (alloc -> begin
-
-    scratch = RunScratch{N}(
-        markov_allocator_acquire_array(alloc, (), RunRegion{N}),
-        markov_allocator_acquire_array(alloc, (), RunLeaf{N}),
+    run_state = RunState{N}(
+        markov_allocator_acquire_array(alloc, (), RunPendingExpansion{N}),
+        markov_allocator_acquire_array(alloc, (), RunPendingApplication{N}),
+        markov_allocator_acquire_array(alloc, (), RunMirror{N}),
         markov_allocator_acquire_array(alloc, (), Float64),
         markov_allocator_acquire_array(alloc, (), Float64),
         markov_allocator_acquire_array(alloc, (), Int),
         markov_allocator_acquire_array(alloc, (), Int),
-        markov_allocator_acquire_array(alloc, (), Int),
-        markov_allocator_acquire_array(alloc, (), RunMirror{N})
+        markov_allocator_acquire_array(alloc, (), Int)
     )
     try
         # Work out the whole layout, expanding depth-first from the root.
         grid_size = convert(CellIdx{N}, vsize(grid))
-        push!(scratch.pending, RunRegion{N}(1, one(CellIdx{N}), grid_size, 0))
+        push!(run_state.pending_depth_first, RunRegion{N}(1, one(CellIdx{N}), grid_size, 0))
         n_too_deep = 0
         too_deep_symbol_index = 0
-        while !isempty(scratch.pending)
-            region = pop!(scratch.pending)
-            if region.symbol_index < 0
-                # Note that this isn't a region, but the end-marker of a mirror's source (see `RunRegion`).
-                finish_mirror!(scratch, scratch.mirrors[-region.symbol_index])
-            elseif region.depth > MAX_DEPTH
-                push!(scratch.leaves, RunLeaf{N}(region.symbol_index, ERROR_RULE_INDEX, region.min, region.max))
-                n_too_deep += 1
-                too_deep_symbol_index = region.symbol_index
+        while !isempty(run_state.pending_depth_first)
+            next = pop!(run_state.pending_depth_first)
+            if next isa RunMirrorEnd
+                finish_mirror!(run_state, run_state.found_mirrors[next.mirror_index])
+            elseif next isa RunRegion{N}
+                if next.depth > MAX_DEPTH
+                    push!(run_state.found_leaves,
+                          RunLeaf{N}(next.symbol_index, ERROR_RULE_INDEX, next.min, next.max))
+                    n_too_deep += 1
+                    too_deep_symbol_index = next.symbol_index
+                else
+                    expand_region!(RunRegionExpansion{N}(op, algo_state.rng, next, grid_size,
+                                                         run_state, algo.calc_macros))
+                end
             else
-                expand_region!(RunContext{N}(op, algo_state.rng, region, grid_size, scratch, algo.calc_macros))
+                error("Unhandled: ", typeof(next))
             end
         end
-        @logic_logln("Grammar expanded into ", length(scratch.leaves), " leaves")
+        @logic_logln("Grammar expanded into ", length(run_state.found_leaves), " leaves")
 
         # Log once per run, as a runaway rule usually produces many regions.
         if n_too_deep > 0
@@ -415,22 +533,23 @@ function markov_algo_run(op::MarkovOpGrammar,
         end
 
         # Paint the colors and blocks.
-        total_result::OpChangedGrid = paint_leaves!(op, algo, algo_state, grid, scratch.leaves,
+        total_result::OpChangedGrid = paint_leaves!(op, algo, algo_state, grid, run_state.found_leaves,
                                                     inherited_biases, inherited_bias_states)
         if total_result
             markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY)
         end
 
         # Run the Op leaves.
-        # Pixel mirrors are in here too, in tree order, so they copy their source after its Ops ran.
-        for leaf in scratch.leaves
-            if leaf.rule_index == ERROR_RULE_INDEX
-                continue
-            elseif leaf.rule_index == MIRROR_RULE_INDEX
+        # Pixel mirror copies are in here too, after their source's leaves,
+        #   so they copy the source after its Ops ran.
+        for leaf in run_state.found_leaves
+            if leaf isa RunMirrorCopy
                 if copy_mirror!(algo, algo_state, grid, leaf, inherited_biases, inherited_bias_states)
                     total_result = combine_op_results(total_result, true)
                     markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY)
                 end
+                continue
+            elseif leaf.rule_index == ERROR_RULE_INDEX
                 continue
             end
 
@@ -466,36 +585,30 @@ function markov_algo_run(op::MarkovOpGrammar,
         return total_result
     finally
         # Release allocations.
-        markov_allocator_release_array(alloc, scratch.pending)
-        markov_allocator_release_array(alloc, scratch.leaves)
-        markov_allocator_release_array(alloc, scratch.weights)
-        markov_allocator_release_array(alloc, scratch.sizes)
-        markov_allocator_release_array(alloc, scratch.lengths)
-        markov_allocator_release_array(alloc, scratch.symbol_indices)
-        markov_allocator_release_array(alloc, scratch.face_symbol_indices)
-        markov_allocator_release_array(alloc, scratch.mirrors)
-    end
-
-    end)(algo_state.allocator) # (dispatch for type-stability)
-end
-
-# The inner Ops are rejected at parse-time if they reallocate.
-markov_op_reallocates_grid(op::MarkovOpGrammar) = any(op.rules) do symbol_rules
-    any(symbol_rules) do rule
-        (rule.production isa ProdOps) && any(markov_op_reallocates_grid, rule.production.ops)
+        markov_allocator_release_array(alloc, run_state.pending_depth_first)
+        markov_allocator_release_array(alloc, run_state.found_leaves)
+        markov_allocator_release_array(alloc, run_state.found_mirrors)
+        markov_allocator_release_array(alloc, run_state.rule_weights)
+        markov_allocator_release_array(alloc, run_state.child_sizes)
+        markov_allocator_release_array(alloc, run_state.child_lengths)
+        markov_allocator_release_array(alloc, run_state.child_symbol_indices)
+        markov_allocator_release_array(alloc, run_state.shell_face_symbol_indices)
     end
 end
+
+# Inner Ops are forbidden from reallocating, which is checked at parse-time.
+markov_op_reallocates_grid(::MarkovOpGrammar) = false
 
 "
 Picks one of the region's alternatives and applies it.
 Alternatives whose guard fails are skipped, and so are alternatives which don't fit, without backtracking.
 If none are left, the region is untouched.
 "
-function expand_region!(ctx::RunContext)
+function expand_region!(ctx::RunRegionExpansion)
     rules = ctx.op.rules[ctx.region.symbol_index]
 
     # Weigh each alternative, giving 0 to the ones whose guard fails.
-    weights = ctx.scratch.weights
+    weights = ctx.run_state.rule_weights
     resize!(weights, length(rules))
     for (rule_i, rule) in enumerate(rules)
         guard_passed::Bool = if isnothing(rule.guard)
@@ -518,7 +631,7 @@ function expand_region!(ctx::RunContext)
         total_weight = foldl(+, weights; init=0.0) # Unlike `sum`, always adds in the same order
         if !(total_weight > 0)
             @logic_logln("No alternative fits a `", ctx.op.symbols[ctx.region.symbol_index], "` region of size ",
-                           vsize(ctx.region), "; leaving it untouched")
+                           run_region_size(ctx.region), "; leaving it untouched")
             return nothing
         end
 
@@ -544,7 +657,7 @@ end
 
 "Paints every color and block leaf, then updates the biases. Returns whether any pixels changed."
 function paint_leaves!(op::MarkovOpGrammar, algo::MarkovAlgorithm, algo_state::AlgoState,
-                       grid::CellGrid{N}, leaves::Vector{RunLeaf{N}},
+                       grid::CellGrid{N}, leaves::Vector{RunPendingApplication{N}},
                        biases::Tuple, bias_states::Tuple)::Bool where {N}
     # The biases need to know what changed, so remember the pixels from before.
     previous_pixels::Optional{Array{UInt8, N}} = if isempty(biases)
@@ -571,16 +684,16 @@ function paint_leaves!(op::MarkovOpGrammar, algo::MarkovAlgorithm, algo_state::A
 
         changed = false
         for leaf in leaves
-            if leaf.rule_index == ERROR_RULE_INDEX
-                changed |= fill_leaf!(leaf, ERROR_COLOR)
-            elseif leaf.rule_index == MIRROR_RULE_INDEX
+            if leaf isa RunMirrorCopy
                 # Done after the Op leaves run.
+            elseif leaf.rule_index == ERROR_RULE_INDEX
+                changed |= fill_leaf!(leaf, ERROR_COLOR)
             else
                 production = op.rules[leaf.symbol_index][leaf.rule_index].production
                 if production isa ProdColor
                     changed |= fill_leaf!(leaf, production.color)
                 elseif production isa ProdBlock
-                    changed |= paint_block!(grid, leaf.min, leaf.max, leaf.mirror_parity_axes, production.block,
+                    changed |= paint_block!(grid, leaf.min, leaf.max, production.block,
                                             algo_state.rng)
                 end
             end
@@ -600,19 +713,14 @@ function paint_leaves!(op::MarkovOpGrammar, algo::MarkovAlgorithm, algo_state::A
     end
 end
 
-"
-Stretches the block over the given area of the grid, returning whether any pixels changed.
-`flips` has a bit for each axis the block should be reflected along.
-"
-function paint_block!(grid::CellGrid{N}, area_min::CellIdx{N}, area_max::CellIdx{N}, flips::UInt32,
+"Stretches the block over the given area of the grid, returning whether any pixels changed"
+function paint_block!(grid::CellGrid{N}, area_min::CellIdx{N}, area_max::CellIdx{N},
                       block::Array{UpscaleCellDest, NBlock}, rng::PRNG
                      )::Bool where {N, NBlock}
     area_size = area_max - area_min + one(Int32)
     changed = false
     for pos::CellIdx{N} in area_min:area_max
-        local_pos = CellIdx{N}() do a
-            has_axis(flips, a) ? (area_max[a] - pos[a]) : (pos[a] - area_min[a])
-        end
+        local_pos = pos - area_min
         # Block axes past the grid's dimensions have size 1, which is enforced while parsing.
         block_idx = Vec{NBlock, Int32}() do a
             if a > N
@@ -632,8 +740,8 @@ function paint_block!(grid::CellGrid{N}, area_min::CellIdx{N}, area_max::CellIdx
 end
 
 
-##################
-#  Expanding productions
+##########################
+#  Executing productions
 
 "
 Applies a production to the context's region, by pushing new regions and/or leaves.
@@ -641,29 +749,31 @@ Returns whether it fit the region.
 "
 function try_expand! end
 
-function try_expand!(p::Union{ProdColor, ProdBlock, ProdOps}, rule_i::Int, ctx::RunContext{N})::Bool where {N}
+function try_expand!(p::Union{ProdColor, ProdBlock, ProdOps}, rule_i::Int,
+                     ctx::RunRegionExpansion{N})::Bool where {N}
     region = ctx.region
-    push!(ctx.scratch.leaves, RunLeaf{N}(region.symbol_index, rule_i, region.min, region.max))
-    return true
-end
-try_expand!(::ProdKeep, rule_i::Int, ctx::RunContext)::Bool = true
-
-function try_expand!(p::ProdRename, rule_i::Int, ctx::RunContext{N})::Bool where {N}
-    region = ctx.region
-    push!(ctx.scratch.pending, RunRegion{N}(p.symbol_index, region.min, region.max, region.depth + 1))
+    push!(ctx.run_state.found_leaves, RunLeaf{N}(region.symbol_index, rule_i, region.min, region.max))
     return true
 end
 
-function try_expand!(p::ProdSplit, rule_i::Int, ctx::RunContext)::Bool
+function try_expand!(p::ProdRename, rule_i::Int, ctx::RunRegionExpansion{N})::Bool where {N}
+    if p.symbol_index != UNTOUCHED_SYMBOL_INDEX
+        region = ctx.region
+        push!(ctx.run_state.pending_depth_first, RunRegion{N}(p.symbol_index, region.min, region.max, region.depth + 1))
+    end
+    return true
+end
+
+function try_expand!(p::ProdSplit, rule_i::Int, ctx::RunRegionExpansion)::Bool
     axis_data = eval_axis(p.axis, ctx)
     if isnothing(axis_data)
         return false
     end
     (axis, reversed) = axis_data
-    len = convert(Int, vsize(ctx.region)[axis])
+    len = convert(Int, run_region_size(ctx.region)[axis])
 
     # Lay out the children.
-    sizes = ctx.scratch.sizes
+    sizes = ctx.run_state.child_sizes
     resize!(sizes, length(p.children))
     for (i, child) in enumerate(p.children)
         sizes[i] = eval_amount(child.size, ctx; len=len)
@@ -673,7 +783,7 @@ function try_expand!(p::ProdSplit, rule_i::Int, ctx::RunContext)::Bool
     end
 
     # Push them.
-    round_sizes!(ctx.scratch.lengths, sizes, len, ctx.rng)
+    round_sizes!(ctx.run_state.child_lengths, sizes, len, ctx.rng)
     push_children!(ctx, axis, reversed, i -> p.children[i].symbol_index)
     return true
 end
@@ -752,13 +862,13 @@ function round_sizes!(out::Vector{Int}, sizes::Vector{Float64}, total::Int, rng:
 end
 
 "
-Pushes children laid out along an axis, using the lengths in `ctx.scratch.lengths`.
+Pushes children laid out along an axis, using the lengths in `ctx.run_state.child_lengths`.
 They're pushed in reverse, so they get expanded in order.
 Empty children, and children which are `_`, are skipped.
 "
-function push_children!(ctx::RunContext{N}, axis::Int, reversed::Bool, get_symbol_index) where {N}
+function push_children!(ctx::RunRegionExpansion{N}, axis::Int, reversed::Bool, get_symbol_index) where {N}
     region = ctx.region
-    lengths = ctx.scratch.lengths
+    lengths = ctx.run_state.child_lengths
 
     # Walk backwards through the children, starting from the end of the axis where the last child goes.
     pos::Int32 = reversed ? region.min[axis] : region.max[axis]
@@ -775,20 +885,20 @@ function push_children!(ctx::RunContext{N}, axis::Int, reversed::Bool, get_symbo
         if (len > 0) && (symbol_index != UNTOUCHED_SYMBOL_INDEX)
             child_min = CellIdx{N}(other_axis -> (other_axis == axis) ? child_start : region.min[other_axis])
             child_max = CellIdx{N}(other_axis -> (other_axis == axis) ? child_end : region.max[other_axis])
-            push!(ctx.scratch.pending, RunRegion{N}(symbol_index, child_min, child_max, region.depth + 1))
+            push!(ctx.run_state.pending_depth_first, RunRegion{N}(symbol_index, child_min, child_max, region.depth + 1))
         end
     end
 
     return nothing
 end
 
-function try_expand!(p::ProdRepeat, rule_i::Int, ctx::RunContext)::Bool
+function try_expand!(p::ProdRepeat, rule_i::Int, ctx::RunRegionExpansion)::Bool
     axis_data = eval_axis(p.axis, ctx)
     if isnothing(axis_data)
         return false
     end
     (axis, reversed) = axis_data
-    len = convert(Int, vsize(ctx.region)[axis])
+    len = convert(Int, run_region_size(ctx.region)[axis])
 
     # Evaluates a copy's (or separator's) size, or returns `nothing` if it's invalid.
     function eval_size(child::DefChild, min_size::Float64)::Optional{Float64}
@@ -804,11 +914,11 @@ function try_expand!(p::ProdRepeat, rule_i::Int, ctx::RunContext)::Bool
     end
 
     # Sizes which aren't evaluated per-copy are evaluated once, up front.
-    fixed_child_size = p.child_per_copy ? 0.0 : eval_size(p.child, eps(Float64))
+    fixed_child_size = p.eval_child_size_per_copy ? 0.0 : eval_size(p.repeated_child, eps(Float64))
     if isnothing(fixed_child_size)
         return false
     end
-    fixed_separator_size = (isnothing(p.separator) || p.separator_per_copy) ?
+    fixed_separator_size = (isnothing(p.separator) || p.eval_separator_size_per_copy) ?
         0.0 :
         eval_size(p.separator, 0.0)
     if isnothing(fixed_separator_size)
@@ -817,19 +927,19 @@ function try_expand!(p::ProdRepeat, rule_i::Int, ctx::RunContext)::Bool
 
     # Add copies (and separators between them) until the next one doesn't fit.
     # Every copy should get at least one pixel, so there are never more copies than that.
-    sizes = empty!(ctx.scratch.sizes)
-    symbol_indices = empty!(ctx.scratch.symbol_indices)
+    sizes = empty!(ctx.run_state.child_sizes)
+    symbol_indices = empty!(ctx.run_state.child_symbol_indices)
     used = 0.0
     n_copies = 0
     while n_copies < len
         separator_size = 0.0
         if (n_copies > 0) && exists(p.separator)
-            separator_size = p.separator_per_copy ? eval_size(p.separator, 0.0) : fixed_separator_size
+            separator_size = p.eval_separator_size_per_copy ? eval_size(p.separator, 0.0) : fixed_separator_size
             if isnothing(separator_size)
                 return false
             end
         end
-        child_size = p.child_per_copy ? eval_size(p.child, eps(Float64)) : fixed_child_size
+        child_size = p.eval_child_size_per_copy ? eval_size(p.repeated_child, eps(Float64)) : fixed_child_size
         if isnothing(child_size)
             return false
         end
@@ -844,7 +954,7 @@ function try_expand!(p::ProdRepeat, rule_i::Int, ctx::RunContext)::Bool
             push!(symbol_indices, p.separator.symbol_index)
         end
         push!(sizes, child_size)
-        push!(symbol_indices, p.child.symbol_index)
+        push!(symbol_indices, p.repeated_child.symbol_index)
         used += separator_size + child_size
         n_copies += 1
     end
@@ -855,12 +965,12 @@ function try_expand!(p::ProdRepeat, rule_i::Int, ctx::RunContext)::Bool
     # Hand out the leftover space.
     leftover = max(0.0, len - used)
     mode = p.leftover.mode
-    if (mode == DefLeftoverMode.spread) && (n_copies < 2)
-        mode = DefLeftoverMode.stretch # Nothing to spread
+    if (mode == DefRepeatLeftoverMode.spread) && (n_copies < 2)
+        mode = DefRepeatLeftoverMode.stretch # Nothing to spread
     end
-    if mode in (DefLeftoverMode.stretch, DefLeftoverMode.spread)
+    if mode in (DefRepeatLeftoverMode.stretch, DefRepeatLeftoverMode.spread)
         # Copies are at the odd indices, separators at the even ones.
-        indices = (mode == DefLeftoverMode.stretch) ? (1:2:length(sizes)) : (2:2:length(sizes))
+        indices = (mode == DefRepeatLeftoverMode.stretch) ? (1:2:length(sizes)) : (2:2:length(sizes))
         if isnothing(p.separator)
             indices = 1:length(sizes)
         end
@@ -868,13 +978,13 @@ function try_expand!(p::ProdRepeat, rule_i::Int, ctx::RunContext)::Bool
         for i in indices
             sizes[i] += leftover * ((total > 0) ? (sizes[i] / total) : (1 / length(indices)))
         end
-    elseif mode == DefLeftoverMode.before
+    elseif mode == DefRepeatLeftoverMode.before
         pushfirst!(sizes, leftover)
         pushfirst!(symbol_indices, p.leftover.symbol_index)
-    elseif mode == DefLeftoverMode.after
+    elseif mode == DefRepeatLeftoverMode.after
         push!(sizes, leftover)
         push!(symbol_indices, p.leftover.symbol_index)
-    elseif mode == DefLeftoverMode.around
+    elseif mode == DefRepeatLeftoverMode.around
         pushfirst!(sizes, leftover / 2)
         pushfirst!(symbol_indices, p.leftover.symbol_index)
         push!(sizes, leftover / 2)
@@ -884,14 +994,14 @@ function try_expand!(p::ProdRepeat, rule_i::Int, ctx::RunContext)::Bool
     end
 
     # Push the children.
-    round_sizes!(ctx.scratch.lengths, sizes, len, ctx.rng)
+    round_sizes!(ctx.run_state.child_lengths, sizes, len, ctx.rng)
     push_children!(ctx, axis, reversed, i -> symbol_indices[i])
     return true
 end
 
-function try_expand!(p::ProdInset, rule_i::Int, ctx::RunContext{N})::Bool where {N}
+function try_expand!(p::ProdInset, rule_i::Int, ctx::RunRegionExpansion{N})::Bool where {N}
     region = ctx.region
-    region_size = vsize(region)
+    region_size = run_region_size(region)
 
     # Get the inset along each axis, on each side.
     eval_inset(c::CalcProgram) = convert(Int32, round(Int, eval_amount(c, ctx)))
@@ -924,13 +1034,13 @@ function try_expand!(p::ProdInset, rule_i::Int, ctx::RunContext{N})::Bool where 
     end
 
     push_shell!(ctx, region.min + min_amounts, region.max - max_amounts,
-                p.shell_symbol_index, p.faces, p.core_symbol_index)
+                p.shell_symbol_index, p.shell_face_overrides, p.core_symbol_index)
     return true
 end
 
-function try_expand!(p::ProdPlace, rule_i::Int, ctx::RunContext{N})::Bool where {N}
+function try_expand!(p::ProdPlace, rule_i::Int, ctx::RunRegionExpansion{N})::Bool where {N}
     region = ctx.region
-    region_size = vsize(region)
+    region_size = run_region_size(region)
 
     # Calculate the box, relative to this region.
     local_box = eval_calc_box(log_error, p.box, region_size, ctx.calc_macros) do calc, axis_inputs
@@ -944,7 +1054,7 @@ function try_expand!(p::ProdPlace, rule_i::Int, ctx::RunContext{N})::Bool where 
     inner_offset = region.min - one(Int32)
     push_shell!(ctx,
                 inner_offset + min_inclusive(local_box), inner_offset + max_inclusive(local_box),
-                p.outer_symbol_index, p.faces, p.inner_symbol_index)
+                p.outer_symbol_index, p.shell_face_overrides, p.inner_symbol_index)
     return true
 end
 
@@ -953,12 +1063,12 @@ Pushes a core box, and a shell around it split into one box per face.
 The edges and corners of the shell go to the faces along the lowest axis.
 Faces which are empty get skipped.
 "
-function push_shell!(ctx::RunContext{N}, core_min::CellIdx{N}, core_max::CellIdx{N},
-                     shell_symbol_index::Int, faces::Vector{DefFace}, core_symbol_index::Int) where {N}
+function push_shell!(ctx::RunRegionExpansion{N}, core_min::CellIdx{N}, core_max::CellIdx{N},
+                     shell_symbol_index::Int, faces::Vector{DefFaceOverride}, core_symbol_index::Int) where {N}
     region = ctx.region
 
     # Get each face's symbol: for axis `a`, the low face is at `2a - 1` and the high face at `2a`.
-    face_symbol_indices = ctx.scratch.face_symbol_indices
+    face_symbol_indices = ctx.run_state.shell_face_symbol_indices
     resize!(face_symbol_indices, 2 * N)
     fill!(face_symbol_indices, shell_symbol_index)
     for face in faces
@@ -972,7 +1082,7 @@ function push_shell!(ctx::RunContext{N}, core_min::CellIdx{N}, core_max::CellIdx
 
     # Push in reverse order, so that the faces get expanded before the core.
     if core_symbol_index != UNTOUCHED_SYMBOL_INDEX
-        push!(ctx.scratch.pending, RunRegion{N}(core_symbol_index, core_min, core_max, region.depth + 1))
+        push!(ctx.run_state.pending_depth_first, RunRegion{N}(core_symbol_index, core_min, core_max, region.depth + 1))
     end
     # Along axes before the face's own axis, the face is cut down to the core,
     #    so the edges and corners go to the earlier faces.
@@ -1003,7 +1113,7 @@ function push_shell!(ctx::RunContext{N}, core_min::CellIdx{N}, core_max::CellIdx
                 end
             end
             if face_min[face_axis] <= face_max[face_axis]
-                push!(ctx.scratch.pending, RunRegion{N}(symbol_index, face_min, face_max, region.depth + 1))
+                push!(ctx.run_state.pending_depth_first, RunRegion{N}(symbol_index, face_min, face_max, region.depth + 1))
             end
         end
     end
@@ -1013,27 +1123,27 @@ end
 
 "
 Gets the source part of a mirrored region: along each mirrored axis, the low half
-  (or the high half if that axis is in `source_high`), rounded up so it includes any middle slice.
+  (or the high half if that axis is in `source_high_axes`), rounded up so it includes any middle slice.
 "
-function mirror_source(min::CellIdx{N}, max::CellIdx{N}, axes::UInt32, source_high::UInt32
+function mirror_source(min::CellIdx{N}, max::CellIdx{N}, axes::UInt32, source_high_axes::UInt32
                       )::Tuple{CellIdx{N}, CellIdx{N}} where {N}
     half(a) = convert(Int32, cld(max[a] - min[a] + 1, 2))
     return (
-        CellIdx{N}(a -> (has_axis(axes, a) && has_axis(source_high, a)) ?
+        CellIdx{N}(a -> (has_axis(axes, a) && has_axis(source_high_axes, a)) ?
                           (max[a] - half(a) + one(Int32)) :
                           min[a]),
-        CellIdx{N}(a -> (has_axis(axes, a) && !has_axis(source_high, a)) ?
+        CellIdx{N}(a -> (has_axis(axes, a) && !has_axis(source_high_axes, a)) ?
                           (min[a] + half(a) - one(Int32)) :
                           max[a])
     )
 end
 
-function try_expand!(p::ProdMirror, rule_i::Int, ctx::RunContext{N})::Bool where {N}
+function try_expand!(p::ProdMirror, rule_i::Int, ctx::RunRegionExpansion{N})::Bool where {N}
     region = ctx.region
 
     # Gather the axes as bit-masks.
     axes = zero(UInt32)
-    source_high = zero(UInt32)
+    source_high_axes = zero(UInt32)
     for axis_calc in p.axes
         axis_data = eval_axis(axis_calc, ctx)
         if isnothing(axis_data)
@@ -1043,65 +1153,76 @@ function try_expand!(p::ProdMirror, rule_i::Int, ctx::RunContext{N})::Bool where
 
         bit = one(UInt32) << (axis - 1)
         axes |= bit
-        source_high = reversed ? (source_high | bit) : (source_high & ~bit)
+        source_high_axes = reversed ? (source_high_axes | bit) : (source_high_axes & ~bit)
     end
 
     # Expand the source, followed by a marker which finishes the mirror once the source is fully expanded.
-    scratch = ctx.scratch
-    push!(scratch.mirrors, RunMirror{N}(region.symbol_index, region.min, region.max,
-                                        axes, source_high, p.layout,
-                                        length(scratch.leaves) + 1))
-    push!(scratch.pending, RunRegion{N}(-length(scratch.mirrors), region.min, region.max, region.depth))
+    run_state = ctx.run_state
+    push!(run_state.found_mirrors, RunMirror{N}(
+        region.symbol_index, region.min, region.max,
+        axes, source_high_axes, p.only_layout,
+        length(run_state.found_leaves) + 1
+    ))
+    push!(run_state.pending_depth_first, RunMirrorEnd(
+        length(run_state.found_mirrors)
+    ))
     if p.symbol_index != UNTOUCHED_SYMBOL_INDEX
-        (source_min, source_max) = mirror_source(region.min, region.max, axes, source_high)
-        push!(scratch.pending, RunRegion{N}(p.symbol_index, source_min, source_max, region.depth + 1))
+        (source_min, source_max) = mirror_source(region.min, region.max, axes, source_high_axes)
+        push!(run_state.pending_depth_first, RunRegion{N}(
+            p.symbol_index, source_min, source_max,
+            region.depth + 1
+        ))
     end
     return true
 end
 
 "Called once a mirror's source is fully expanded, to mirror it onto the rest of the region"
-function finish_mirror!(scratch::RunScratch{N}, mirror::RunMirror{N}) where {N}
+function finish_mirror!(run_state::RunState{N}, mirror::RunMirror{N}) where {N}
     # Pixel mirrors copy the source once its Ops have run, so they're a leaf after the source's leaves.
-    if !mirror.layout
-        push!(scratch.leaves, RunLeaf{N}(mirror.symbol_index, MIRROR_RULE_INDEX,
-                                         mirror.min, mirror.max,
-                                         mirror.source_high, mirror.axes))
+    if !mirror.only_layout
+        push!(run_state.found_leaves, RunMirrorCopy{N}(mirror.min, mirror.max, mirror.axes, mirror.source_high_axes))
         return nothing
     end
 
     # Layout mirrors copy the source's leaves onto each other part of the region,
     #   where each part is the reflection along a different subset of the axes.
-    (source_min, source_max) = mirror_source(mirror.min, mirror.max, mirror.axes, mirror.source_high)
+    (source_min, source_max) = mirror_source(mirror.min, mirror.max, mirror.axes, mirror.source_high_axes)
     reflect(axis, pos) = mirror.min[axis] + mirror.max[axis] - pos
-    last_source_leaf_index = length(scratch.leaves)
+    last_source_leaf_index = length(run_state.found_leaves)
     reflected_axes = mirror.axes
     while !iszero(reflected_axes)
         for leaf_i in mirror.first_leaf_index:last_source_leaf_index
-            leaf = scratch.leaves[leaf_i]
+            leaf = run_state.found_leaves[leaf_i]
+            (leaf_min, leaf_max) = (leaf.min, leaf.max) # Type-stable even though `leaf` is a Union
 
             # Reflect the leaf, then cut off any part that overlaps the source (e.g. a middle slice).
             new_min = CellIdx{N}() do axis
                 if !has_axis(reflected_axes, axis)
-                    leaf.min[axis]
-                elseif has_axis(mirror.source_high, axis)
-                    reflect(axis, leaf.max[axis])
+                    leaf_min[axis]
+                elseif has_axis(mirror.source_high_axes, axis)
+                    reflect(axis, leaf_max[axis])
                 else
-                    max(reflect(axis, leaf.max[axis]), source_max[axis] + one(Int32))
+                    max(reflect(axis, leaf_max[axis]), source_max[axis] + one(Int32))
                 end
             end
             new_max = CellIdx{N}() do axis
                 if !has_axis(reflected_axes, axis)
-                    leaf.max[axis]
-                elseif has_axis(mirror.source_high, axis)
-                    min(reflect(axis, leaf.min[axis]), source_min[axis] - one(Int32))
+                    leaf_max[axis]
+                elseif has_axis(mirror.source_high_axes, axis)
+                    min(reflect(axis, leaf_min[axis]), source_min[axis] - one(Int32))
                 else
-                    reflect(axis, leaf.min[axis])
+                    reflect(axis, leaf_min[axis])
                 end
             end
 
+            # Only the layout is reflected, not the pixels, so a normal leaf just moves.
+            # A pixel mirror's source side is part of the layout though, so it gets reflected.
             if all(axis -> new_min[axis] <= new_max[axis], 1:N)
-                push!(scratch.leaves, RunLeaf{N}(leaf.symbol_index, leaf.rule_index, new_min, new_max,
-                                                 leaf.mirror_parity_axes ⊻ reflected_axes, leaf.mirror_axes))
+                push!(run_state.found_leaves, if leaf isa RunMirrorCopy
+                    RunMirrorCopy{N}(new_min, new_max, leaf.axes, leaf.flipped_axes ⊻ reflected_axes)
+                else
+                    RunLeaf{N}(leaf.symbol_index, leaf.rule_index, new_min, new_max)
+                end)
             end
         end
 
@@ -1114,12 +1235,13 @@ end
 
 "Copies a pixel mirror's source onto the rest of its region, returning whether any pixels changed"
 function copy_mirror!(algo::MarkovAlgorithm, algo_state::AlgoState,
-                      grid::CellGrid{N}, leaf::RunLeaf{N},
+                      grid::CellGrid{N}, mirror_copy::RunMirrorCopy{N},
                       biases::Tuple, bias_states::Tuple)::Bool where {N}
-    (source_min, source_max) = mirror_source(leaf.min, leaf.max, leaf.mirror_axes, leaf.mirror_parity_axes)
+    (source_min, source_max) = mirror_source(mirror_copy.min, mirror_copy.max,
+                                            mirror_copy.axes, mirror_copy.flipped_axes)
 
     # The biases need to know what changed, so remember the pixels from before.
-    box_ranges = ntuple(axis -> leaf.min[axis]:leaf.max[axis], Val(N))
+    box_ranges = ntuple(axis -> mirror_copy.min[axis]:mirror_copy.max[axis], Val(N))
     previous_pixels::Optional{Array{UInt8, N}} = if isempty(biases)
         nothing
     else
@@ -1132,10 +1254,10 @@ function copy_mirror!(algo::MarkovAlgorithm, algo_state::AlgoState,
 
         # Pixels outside the source get reflected into it.
         changed = false
-        for pos::CellIdx{N} in leaf.min:leaf.max
+        for pos::CellIdx{N} in mirror_copy.min:mirror_copy.max
             source_pos = CellIdx{N}() do axis
                 if (pos[axis] < source_min[axis]) || (pos[axis] > source_max[axis])
-                    leaf.min[axis] + leaf.max[axis] - pos[axis]
+                    mirror_copy.min[axis] + mirror_copy.max[axis] - pos[axis]
                 else
                     pos[axis]
                 end
@@ -1148,7 +1270,7 @@ function copy_mirror!(algo::MarkovAlgorithm, algo_state::AlgoState,
 
         if changed && exists(previous_pixels)
             markov_opbias_update_all!(biases, bias_states, algo, algo_state,
-                                      BoxI{N}(min=leaf.min, max=leaf.max), previous_pixels)
+                                      BoxI{N}(min=mirror_copy.min, max=mirror_copy.max), previous_pixels)
         end
         return changed
     finally
@@ -1175,7 +1297,7 @@ dsl_format_child(op::MarkovOpGrammar, c::DefChild; per_copy::Bool = false) = str
         "($(c.is_weight ? "w=" : "")$(per_copy ? "each" : "")(" * string(c.size) * "))"
     end
 )
-dsl_format_faces(op::MarkovOpGrammar, faces::Vector{DefFace}) = string(
+dsl_format_faces(op::MarkovOpGrammar, faces::Vector{DefFaceOverride}) = string(
     (", ($(f.face)) => $(dsl_format_symbol(op, f.symbol_index))" for f in faces)...
 )
 "Formats one value per axis (as a list), or one value for all of them"
@@ -1196,13 +1318,13 @@ dsl_format_production(op::MarkovOpGrammar, p::ProdSplit) = string(
     ")"
 )
 dsl_format_production(op::MarkovOpGrammar, p::ProdRepeat) = string(
-    "repeat((", p.axis, "), ", dsl_format_child(op, p.child; per_copy=p.child_per_copy),
+    "repeat((", p.axis, "), ", dsl_format_child(op, p.repeated_child; per_copy=p.eval_child_size_per_copy),
     if isnothing(p.separator)
         ""
     else
-        string(", ", dsl_format_child(op, p.separator; per_copy=p.separator_per_copy))
+        string(", ", dsl_format_child(op, p.separator; per_copy=p.eval_separator_size_per_copy))
     end,
-    if p.leftover.mode == DefLeftoverMode.stretch
+    if p.leftover.mode == DefRepeatLeftoverMode.stretch
         ""
     elseif p.leftover.mode in LEFTOVER_CHILD_MODES
         "; leftover=$(p.leftover.mode)($(dsl_format_symbol(op, p.leftover.symbol_index)))"
@@ -1216,7 +1338,7 @@ dsl_format_production(op::MarkovOpGrammar, p::ProdInset) = string(
     dsl_format_per_axis(p.amounts, p.per_axis),
     ", ", dsl_format_symbol(op, p.shell_symbol_index),
     ", ", dsl_format_symbol(op, p.core_symbol_index),
-    dsl_format_faces(op, p.faces),
+    dsl_format_faces(op, p.shell_face_overrides),
     ")"
 )
 dsl_format_production(op::MarkovOpGrammar, p::ProdPlace) = string(
@@ -1224,19 +1346,18 @@ dsl_format_production(op::MarkovOpGrammar, p::ProdPlace) = string(
     dsl_format(p.box),
     ", ", dsl_format_symbol(op, p.inner_symbol_index),
     ", ", dsl_format_symbol(op, p.outer_symbol_index),
-    dsl_format_faces(op, p.faces),
+    dsl_format_faces(op, p.shell_face_overrides),
     ")"
 )
 dsl_format_production(op::MarkovOpGrammar, p::ProdMirror) = string(
     "mirror(",
-    dsl_format_per_axis(p.axes, p.axes_is_list),
+    dsl_format_per_axis(p.axes, true),
     ", ", dsl_format_symbol(op, p.symbol_index),
-    p.layout ? ", layout" : "",
+    p.only_layout ? ", layout" : "",
     ")"
 )
 dsl_format_production(op::MarkovOpGrammar, p::ProdRename) = dsl_format_symbol(op, p.symbol_index)
 dsl_format_production(op::MarkovOpGrammar, p::ProdColor) = "'$(dsl_format(p.color))'"
-dsl_format_production(op::MarkovOpGrammar, p::ProdKeep) = "_"
 dsl_format_production(op::MarkovOpGrammar, p::ProdBlock) =
     dsl_format_rewrite_md_array(dsl_format_rewrite_dest, p.block)
 dsl_format_production(op::MarkovOpGrammar, p::ProdOps) = string(
@@ -1378,14 +1499,14 @@ function parse_call_args(inputs::MacroParserInputs, loc, expr::Expr,
 end
 
 "Parses face overrides like `-y => Floor`"
-function parse_faces(inputs::MacroParserInputs, loc, exprs, symbol_lookup::Dict{Symbol, Int})::Vector{DefFace}
+function parse_faces(inputs::MacroParserInputs, loc, exprs, symbol_lookup::Dict{Symbol, Int})::Vector{DefFaceOverride}
     return map(exprs) do expr
         faceExpr = nothing
         symbolExpr = nothing
         if !@capture(expr, faceExpr_ => symbolExpr_)
             raise_parse_error(loc, inputs, "Expected a face like `-y => Symbol`; got `", expr, "`")
         end
-        return DefFace(
+        return DefFaceOverride(
             parse_axis(inputs, loc, faceExpr),
             parse_symbol(inputs, loc, symbolExpr, symbol_lookup)
         )
@@ -1433,7 +1554,7 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
         end
         return ProdColor(CELL_CODE_BY_CHAR[expr])
     elseif expr == :_
-        return ProdKeep()
+        return ProdRename(UNTOUCHED_SYMBOL_INDEX)
     elseif expr isa Symbol
         return ProdRename(parse_symbol(inputs, loc, expr, symbol_lookup))
     elseif @capture(expr, split(axisExpr_, childExprs__))
@@ -1454,8 +1575,8 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
             raise_parse_error(loc, inputs, "Expected `repeat(axis, DefChild(size)[, Separator(size)][; leftover=...])`",
                                 "; got `", expr, "`")
         end
-        (child, child_per_copy) = parse_repeat_child(inputs, loc, args[2], symbol_lookup)
-        (separator, separator_per_copy) = if length(args) >= 3
+        (child, eval_child_size_per_copy) = parse_repeat_child(inputs, loc, args[2], symbol_lookup)
+        (separator, eval_separator_size_per_copy) = if length(args) >= 3
             parse_repeat_child(inputs, loc, args[3], symbol_lookup)
         else
             (nothing, false)
@@ -1464,10 +1585,10 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
         leftover_expr = get(keywords, :leftover, :stretch)
         leftoverMode = nothing
         leftoverSymbol = nothing
-        leftover_mode::Optional{E_DefLeftoverMode} = if leftover_expr isa Symbol
-            tryparse(E_DefLeftoverMode, leftover_expr)
+        leftover_mode::Optional{E_DefRepeatLeftoverMode} = if leftover_expr isa Symbol
+            tryparse(E_DefRepeatLeftoverMode, leftover_expr)
         elseif @capture(leftover_expr, leftoverMode_Symbol(leftoverSymbol_))
-            tryparse(E_DefLeftoverMode, leftoverMode)
+            tryparse(E_DefRepeatLeftoverMode, leftoverMode)
         else
             nothing
         end
@@ -1477,7 +1598,7 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
             raise_parse_error(loc, inputs, "Expected `leftover=` to be `stretch`, `spread`, `before(Symbol)`, ",
                                 "`after(Symbol)`, or `around(Symbol)`; got `", leftover_expr, "`")
         end
-        leftover = DefLeftover(
+        leftover = DefRepeatLeftover(
             leftover_mode,
             if leftover_has_child
                 parse_symbol(inputs, loc, leftoverSymbol, symbol_lookup)
@@ -1485,14 +1606,14 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
                 UNTOUCHED_SYMBOL_INDEX
             end
         )
-        if (leftover.mode == DefLeftoverMode.spread) && isnothing(separator)
+        if (leftover.mode == DefRepeatLeftoverMode.spread) && isnothing(separator)
             raise_parse_error(loc, inputs, "`leftover=spread` grows the separators, so it needs a separator")
         end
 
         return ProdRepeat(
             parse_axis(inputs, loc, args[1]),
-            child, child_per_copy,
-            separator, separator_per_copy,
+            child, eval_child_size_per_copy,
+            separator, eval_separator_size_per_copy,
             leftover
         )
     elseif @capture(expr, inset(__))
@@ -1543,7 +1664,7 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
             raise_parse_error(loc, inputs, "`mirror()` needs at least one axis")
         end
         return ProdMirror(
-            axes, axes_is_list,
+            axes,
             parse_symbol(inputs, loc, args[2], symbol_lookup),
             length(args) == 3
         )

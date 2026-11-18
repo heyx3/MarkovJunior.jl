@@ -309,8 +309,8 @@ function markov_algo_run(op::MarkovOpWithinRegions,
     end)(algo_state.allocator) # (dispatch for type-stability)
 end
 
-# The inner Ops are rejected at parse-time if they reallocate.
-markov_op_reallocates_grid(op::MarkovOpWithinRegions) = any(r -> markov_op_reallocates_grid(r.op), op.rules)
+# Inner Ops are forbidden from reallocating, which is checked at parse-time.
+markov_op_reallocates_grid(::MarkovOpWithinRegions) = false
 
 
 dsl_format(r::WithinRegionsRule) = string(

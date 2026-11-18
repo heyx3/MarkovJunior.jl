@@ -40,11 +40,14 @@ Math, GUI, and rendering are all built on top of my [game framework, **B+**](htt
 
 ### AI Disclosure
 
-Claude is used for extra code review, certain Issues that I would not have time for myself,
+Claude is used for extra code review, internal prototyping,
   and maintaining [particular sub-packages](#sub-packages) that I really didn't want to be a part of this project
   but the functionality wasn't easily avaliable elsewhere.
 
 Everything else is me; B+ itself was 99% written before AI was even available!
+
+A Claude skill for using *and* developing this package is built into the repo.
+Code submissions are reviewed for quality regardless of AI involvement.
 
 ## Why higher-dimensional grids?
 

@@ -1121,8 +1121,8 @@ The productions that divide a box:
     Anything that runs afterwards (operations in other boxes, or later in the algorithm) can still break the symmetry.
     A `Source` of `_` mirrors whatever is already in the grid.
   * With `layout`, only the boxes are mirrored: each box in the source is copied (reflected) onto the other side,
-      then painted and run separately. Colors and blocks match (blocks are reflected),
-      but operations and random picks happen independently on each side,
+      then painted and run separately. Colors match, but blocks aren't reflected,
+      and operations and random picks happen independently on each side,
       e.g. a symmetric floor plan with different furniture in each room.
     Copied boxes are cut short where they'd overlap the source's middle slice.
 

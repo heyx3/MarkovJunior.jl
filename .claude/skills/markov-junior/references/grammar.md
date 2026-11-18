@@ -58,8 +58,8 @@ Rounding is largest-remainder, with random ties.
   empty faces are skipped; corners go to the lowest-axis faces.
 * `mirror(axes, Source[, layout])`: `Source` expands in the low half per axis (high half for `-axis`; odd lengths
   give the source the middle). The other half is an exact pixel copy, or with `layout`, only the source's boxes are
-  reflected onto the other side (each box expands separately; clipped off the middle). A `Source` of `_` mirrors
-  whatever is already in the grid.
+  reflected onto the other side (each box expands separately; blocks aren't reflected; clipped off the middle).
+  A `Source` of `_` mirrors whatever is already in the grid.
 
 ## Calculations
 

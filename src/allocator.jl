@@ -29,7 +29,7 @@ Base.close(::AbstractMarkovAllocator) = nothing
 @inline function markov_allocator_with_array(to_do,
                                              allocator::AbstractMarkovAllocator,
                                              size::Tuple{Vararg{Integer}},
-                                             T::DataType)
+                                             ::Type{T}) where {T}
     array = markov_allocator_acquire_array(allocator, size, T)
     try
         return to_do(array)
@@ -40,7 +40,7 @@ end
 "Executes and returns your lambda on the given allocated set, automatically cleaning it up afterwards"
 @inline function markov_allocator_with_set(to_do,
                                            allocator::AbstractMarkovAllocator,
-                                           T::DataType)
+                                           ::Type{T}) where {T}
     set = markov_allocator_acquire_set(allocator, T)
     try
         return to_do(set)
@@ -51,7 +51,7 @@ end
 "Executes and returns your lambda on the given allocated set, automatically cleaning it up afterwards"
 @inline function markov_allocator_with_ordered_set(to_do,
                                                    allocator::AbstractMarkovAllocator,
-                                                   T::DataType)
+                                                   ::Type{T}) where {T}
     set = markov_allocator_acquire_ordered_set(allocator, T)
     try
         return to_do(set)
@@ -69,14 +69,14 @@ struct MarkovAllocatorHeap <: AbstractMarkovAllocator end
 
 "Allocates on the heap and re-uses instances as much as possible"
 struct MarkovAllocatorHeapReused <: AbstractMarkovAllocator
-    arrays::Dict{Tuple{DataType, Int}, Vector{<:Array}}
-    ordered_sets::Dict{DataType, Vector{<:OrderedSet}}
-    sets::Dict{DataType, Vector{<:Set}}
+    arrays::Dict{Tuple{Type, Int}, Vector{<:Array}}
+    ordered_sets::Dict{Type, Vector{<:OrderedSet}}
+    sets::Dict{Type, Vector{<:Set}}
 end
 MarkovAllocatorHeapReused() = MarkovAllocatorHeapReused(
-    Dict{Tuple{DataType, Int}, Vector{<:Array}}(),
-    Dict{DataType, Vector{<:OrderedSet}}(),
-    Dict{DataType, Vector{<:Set}}()
+    Dict{Tuple{Type, Int}, Vector{<:Array}}(),
+    Dict{Type, Vector{<:OrderedSet}}(),
+    Dict{Type, Vector{<:Set}}()
 )
 println("#TODO: One global HeapReused")
 

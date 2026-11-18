@@ -49,8 +49,8 @@ function markov_algo_run(op::MarkovOpWithinBox,
     return result
 end
 
-# The inner Ops are rejected at parse-time if they reallocate.
-markov_op_reallocates_grid(op::MarkovOpWithinBox) = any(markov_op_reallocates_grid, op.ops)
+# Inner Ops are forbidden from reallocating, which is checked at parse-time.
+markov_op_reallocates_grid(::MarkovOpWithinBox) = false
 
 
 dsl_format(op::MarkovOpWithinBox) = string(

@@ -310,9 +310,9 @@ for seed in 1:10
     any_asymmetric |= (grid != reverse(grid, dims=1))
 end
 @bp_check(any_asymmetric)
-# Blocks get reflected.
+# Blocks aren't reflected, only their boxes are.
 grid = run_2D("ROOT => mirror(x, H, layout)\n H => [ R G ]", 8, 2)
-@bp_check(grid == c.([ 'R' 'R' ; 'R' 'R' ; 'G' 'G' ; 'G' 'G' ; 'G' 'G' ; 'G' 'G' ; 'R' 'R' ; 'R' 'R' ]), grid)
+@bp_check(grid == c.([ 'R' 'R' ; 'R' 'R' ; 'G' 'G' ; 'G' 'G' ; 'R' 'R' ; 'R' 'R' ; 'G' 'G' ; 'G' 'G' ]), grid)
 # Boxes are cut off where they would overlap the source's middle slice.
 @bp_check((s = run_1D("ROOT => mirror(x, H, layout)\n H => split(x, A(2), B)" * ABC, 5)) == "RRGRR", s)
 # Pixel mirrors within layout mirrors.
