@@ -1,4 +1,4 @@
-"Returns the chosen index, or 0 if there are no weights. Result is undefined if sum of weights is 0."
+"Returns the chosen index, or 0 if there are no weights, or `count(weights_iter)` if all weights are 0"
 function weighted_random_array_element(weights_iter, total_sum_weight, uniform_random_float)::Int
     F = typeof(uniform_random_float)
     if !isempty(weights_iter)
@@ -17,8 +17,8 @@ function weighted_random_array_element(weights_iter, total_sum_weight, uniform_r
         end
     end
 
-    # If we get here, then our random float was near 1.0
-    #    and floating-point error kept us from choosing the last element.
+    # If we get here, then either the weights list is empty
+    #   or we got a random float near enough to 1.0 to cause precision issues.
     return max_i
 end
 

@@ -60,6 +60,23 @@ end
     end
 end
 
+"
+Executes and returns your lambda on the given allocated array, automatically cleaning it up afterwards.
+You can pass a flag to conditionally skip the allocation, in which case the lambda input is `nothing`.
+"
+@inline function markov_allocator_with_array(to_do,
+                                             allocator::AbstractMarkovAllocator,
+                                             size::Tuple{Vararg{Integer}},
+                                             ::Type{T},
+                                             skip_alloc::Bool) where {T}
+    maybe_array = skip_alloc ? nothing : markov_allocator_acquire_array(allocator, size, T)
+    try
+        return to_do(maybe_array)
+    finally
+        exists(maybe_array) && markov_allocator_release_array(allocator, maybe_array)
+    end
+end
+
 
 ########
 

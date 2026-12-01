@@ -40,14 +40,17 @@ Math, GUI, and rendering are all built on top of my [game framework, **B+**](htt
 
 ### AI Disclosure
 
-Claude is used for extra code review, internal prototyping,
-  and maintaining [particular sub-packages](#sub-packages) that I really didn't want to be a part of this project
-  but the functionality wasn't easily avaliable elsewhere.
+Nearly all code you see is human -- B+ itself was developed before AI was even available!
+However Claude is used internally, for extra code review and internal prototyping,
+  and also for adding extra unit tests.
 
-Everything else is me; B+ itself was 99% written before AI was even available!
-
+Code submissions are reviewed for quality regardless of AI involvement,
+  but be aware I dislike the code that Opus puts out.
 A Claude skill for using *and* developing this package is built into the repo.
-Code submissions are reviewed for quality regardless of AI involvement.
+
+Additionally there are [particular sub-packages](#sub-packages),
+  which really are out-of-scope for *MarkovJunior.jl* but weren't available in the Julia ecosystem,
+  and these are maintained mostly by Claude.
 
 ## Why higher-dimensional grids?
 
@@ -289,7 +292,7 @@ In particular the `Bplus` dependency could be reduced to just `BplusCore`,
   with one or two changes to our package source to accomodate.
 We have future plans to automate this.
 
-When building your library, I recommend passing `filter_stdlibs=true` in to PackageCompiler.jl
+When building your library, I recommend passing `filter_stdlibs=true` in to *PackageCompiler.jl*
   to shrink things even further; just look out for runtime crashes due to missing libs.
 They can be fixed by adding those libs as a direct dependency.
 
@@ -310,14 +313,17 @@ So you should clone BplusCore, BplusApp, BplusTools, and Bplus,
 
 ### Sub-packages
 
-Occasionally I come across a real need for a feature which doesn't exist yet in Julia,
-  or for which the existing solutions dont fit this project.
+Occasionally I come across a real need for a feature which doesn't exist yet in Julia's package ecosystem,
+  or for which the existing solutions dont fit.
 In these cases I create a sub-module for it, usually in a single file,
-  and let Claude agents do most of the work unless or until a real package comes along to replace it.
+  and let Claude agents do most of the work.
+These sub-packages may be ripped out in the future.
 
-* `DeterministicMath.jl` -- reimplementations of basic math functions that are stable
-  across all machines which use standard floating-point.
-* `CalcInterpreter.jl` -- a calculator parser/interpreter used in many Ops. Uses deterministic float math.
+* `DeterministicMath.jl` -- stable reimplementations of math functions,
+  guaranteed to produce the same results across all machines which use standard floating-point.
+  This ensures *MarkovJunior.jl* is consistent for networked games.
+* `CalcInterpreter.jl` -- a calculator parser/interpreter used in many Ops.
+  Uses *DeterministicMath.jl* to ensure the same results on every machine.
 
 ### Skipping precompilation
 

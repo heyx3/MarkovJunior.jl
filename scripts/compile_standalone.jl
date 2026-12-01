@@ -53,29 +53,54 @@ const COPY_TO_BUILD_PROJECT_RELATIVE = String[
     "LICENSE"
 ]
 
+# We want to force precompilation on, when normally on dev machines it will be turned off.
+# PackageCompiler runs its operations on a separate process,
+#   so unfortunately we need to update the preferences on-disk.
+# This function wraps that logic, handling all cases except a hard process kill
+#   (which would leave precompilation enabled).
+const PREFS_FILE_PATH = joinpath(PROJECT_DIR, "LocalPreferences.toml")
+const PREFS_DURING_COMPILATION = replace("""
+    [MarkovJunior]
+    precompile_workload = true
+""", "\r\n    "=>"\n", "\r"=>"") # (fixes formatting details)
+function do_with_precompilation(to_do)
+    prefs_backup = isfile(PREFS_FILE_PATH) ? read(PREFS_FILE_PATH) : nothing
+    write(PREFS_FILE_PATH, PREFS_DURING_COMPILATION)
+
+    try
+        return to_do()
+    finally
+        if isnothing(prefs_backup)
+            rm(PREFS_FILE_PATH, force=true)
+        else
+            write(PREFS_FILE_PATH, prefs_backup)
+        end
+    end
+end
+
 println("Compiling project at ", PROJECT_DIR,
         "\n    into ", OUTPUT_DIR,
         "\n    ...")
 if MODE == :exe
     rm(OUTPUT_DIR, force=true, recursive=true)
-    create_app(PROJECT_DIR, OUTPUT_DIR,
+    do_with_precompilation(() -> create_app(PROJECT_DIR, OUTPUT_DIR,
         force=true,
         include_transitive_dependencies=false,
         executables=[
             "JMarkovJunior_GuiTool" => "markovjunior_run_gui_main",
             "JMarkovJunior_IPC" => "markovjunior_run_ipc_main"
         ]
-    )
+    ))
 elseif MODE == :dll
     rm(OUTPUT_DIR, force=true, recursive=true)
-    create_library(PROJECT_DIR, OUTPUT_DIR,
+    do_with_precompilation(() -> create_library(PROJECT_DIR, OUTPUT_DIR,
         force=true,
         include_transitive_dependencies=false,
         lib_name="JMarkovJunior",
         header_files = [
             "src/lib_interface.h"
         ]
-    )
+    ))
 elseif MODE == :data
     mkpath(OUTPUT_DIR)
 end
