@@ -65,7 +65,7 @@ const CALC_BOX_ENV = CalcEnvironment(
 )
 
 "Logs a problem with box calculation during a run, without stopping the algorithm"
-box_log_error(msg...) = println(stderr, "Box error: ", msg...)
+box_log_error(msg...) = @logic_err("Box error: ", msg...)
 
 "
 Whether the box's `i`th parameter should be evaluated separately for each axis.

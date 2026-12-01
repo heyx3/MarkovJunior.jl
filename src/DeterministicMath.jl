@@ -25,7 +25,8 @@ module DeterministicMath
 
 export det_exp, det_exp2, det_log, det_log2, det_log10, det_pow,
        det_sin, det_cos, det_tan, det_sind, det_cosd, det_tand, det_sin_turns, det_cos_turns,
-       sequential_sum, sequential_prod, sequential_mean, sequential_std
+       sequential_sum, sequential_prod, sequential_mean, sequential_std,
+       with_standard_float_env, with_outside_float_env
 
 
 ###############
@@ -416,6 +417,147 @@ function sequential_std(a)
 end
 
 
+#################################
+#  Floating-point environment
+
+#=
+IEEE 754 allows a couple of per-thread CPU settings which change results:
+  the rounding mode, and whether subnormal numbers get flushed to zero.
+Julia never changes them itself, but any code can (`set_zero_subnormals()`, or native code's `fesetround()`).
+They belong to the OS thread rather than the Task, so a change made by one task leaks into
+  every other task on that thread, and Julia doesn't save/restore them when switching tasks.
+Julia's `rounding(Float64)` doesn't actually read them, so this reads the CPU's control register directly.
+
+To protect a computation, run it inside `with_standard_float_env()`.
+Anything in there which may yield to other tasks (channel handshakes, printing)
+  should go inside `with_outside_float_env()`, so other tasks see the thread's own settings meanwhile,
+  and the standard ones are re-applied afterwards.
+Note that tasks only switch at those explicit waits, never during dispatch, JIT, or GC.
+
+One caveat is that Julia may constant-fold a call with constant inputs while compiling,
+  which runs in whatever settings the thread has at that moment, even outside `with_standard_float_env()`.
+That's why the self-checks below read their inputs from arrays.
+=#
+
+# Reading and writing the control register are kept out of line, as LLVM assumes the default environment
+#   and could otherwise move floating-point math across them.
+@static if Sys.ARCH === :x86_64
+    # MXCSR: rounding control in bits 13-14 (00 is to-nearest),
+    #   flush-to-zero in bit 15, and denormals-are-zero in bit 6.
+    const FLOAT_CONTROL_NONSTANDARD_BITS = UInt64(0x6000 | 0x8000 | 0x0040)
+    # The exception flags in bits 0-5 are sticky status, not settings.
+    const FLOAT_CONTROL_STATUS_BITS = UInt64(0x3f)
+    @noinline read_float_control()::UInt64 = UInt64(Base.llvmcall(("""
+        declare void @llvm.x86.sse.stmxcsr(ptr)
+        define i32 @entry() {
+            %p = alloca i32
+            call void @llvm.x86.sse.stmxcsr(ptr %p)
+            %v = load i32, ptr %p
+            ret i32 %v
+        }""", "entry"), UInt32, Tuple{}))
+    @noinline write_float_control!(bits::UInt64) = Base.llvmcall(("""
+        declare void @llvm.x86.sse.ldmxcsr(ptr)
+        define void @entry(i32 %v) {
+            %p = alloca i32
+            store i32 %v, ptr %p
+            call void @llvm.x86.sse.ldmxcsr(ptr %p)
+            ret void
+        }""", "entry"), Cvoid, Tuple{UInt32}, bits % UInt32)
+elseif Sys.ARCH === :aarch64
+    # FPCR: rounding mode in bits 22-23 (00 is to-nearest), and flush-to-zero in bit 24.
+    const FLOAT_CONTROL_NONSTANDARD_BITS = UInt64(0x00c00000 | 0x01000000)
+    const FLOAT_CONTROL_STATUS_BITS = UInt64(0) # The exception flags are in a separate register, FPSR
+    @noinline read_float_control()::UInt64 = Base.llvmcall(("""
+        declare i64 @llvm.aarch64.get.fpcr()
+        define i64 @entry() {
+            %v = call i64 @llvm.aarch64.get.fpcr()
+            ret i64 %v
+        }""", "entry"), UInt64, Tuple{})
+    @noinline write_float_control!(bits::UInt64) = Base.llvmcall(("""
+        declare void @llvm.aarch64.set.fpcr(i64)
+        define void @entry(i64 %v) {
+            call void @llvm.aarch64.set.fpcr(i64 %v)
+            ret void
+        }""", "entry"), Cvoid, Tuple{UInt64}, bits)
+else
+    # The rounding mode can't be read on other architectures; only flush-to-zero is tracked, as bit 0.
+    const FLOAT_CONTROL_NONSTANDARD_BITS = UInt64(1)
+    const FLOAT_CONTROL_STATUS_BITS = UInt64(0)
+    @noinline read_float_control()::UInt64 = UInt64(get_zero_subnormals())
+    @noinline write_float_control!(bits::UInt64) = (set_zero_subnormals(!iszero(bits & 1)); nothing)
+end
+
+"Whether the given control-register bits round to nearest and keep subnormals"
+is_standard_float_control(bits::UInt64) = iszero(bits & FLOAT_CONTROL_NONSTANDARD_BITS)
+"The given control-register bits, changed to round to nearest and keep subnormals (other bits are untouched)"
+standardize_float_control(bits::UInt64) = bits & ~FLOAT_CONTROL_NONSTANDARD_BITS
+
+"
+Writes the settings from the given control-register bits,
+  keeping the thread's current exception flags (they're status, not settings).
+Otherwise switching settings back would also bring back old flags.
+"
+apply_float_settings!(bits::UInt64) = write_float_control!(
+    (bits & ~FLOAT_CONTROL_STATUS_BITS) |
+    (read_float_control() & FLOAT_CONTROL_STATUS_BITS)
+)
+
+"The task-local storage key for the thread's own float settings, from outside `with_standard_float_env()`"
+const OUTSIDE_FLOAT_CONTROL_KEY = :deterministic_math_outside_float_control
+
+"
+Runs `f()` with this thread's floating-point settings switched to the IEEE 754 defaults
+  (round to nearest, subnormals kept), then switches them back.
+Inside it, use `with_outside_float_env()` around anything which may yield to other tasks.
+"
+function with_standard_float_env(f)
+    storage = task_local_storage()
+    is_nested = haskey(storage, OUTSIDE_FLOAT_CONTROL_KEY)
+    outside = read_float_control()
+
+    # If this is nested, the outermost call already remembers the thread's own settings.
+    if !is_nested
+        storage[OUTSIDE_FLOAT_CONTROL_KEY] = outside
+    end
+    apply_float_settings!(standardize_float_control(outside))
+    try
+        return @noinline f()
+    finally
+        if is_nested
+            apply_float_settings!(outside)
+        else
+            # Other tasks may have changed the thread's settings during a yield;
+            #   give back the latest ones rather than the ones from before.
+            apply_float_settings!(pop!(storage, OUTSIDE_FLOAT_CONTROL_KEY)::UInt64)
+        end
+    end
+end
+
+"
+Within `with_standard_float_env()`, runs `f()` with the thread's own floating-point settings,
+  then re-applies the standard ones.
+Use it around anything which may yield to other tasks, so they don't see (or break) the standard settings.
+Outside of `with_standard_float_env()`, it simply runs `f()`.
+"
+function with_outside_float_env(f)
+    storage = task_local_storage()
+    outside::Union{Nothing, UInt64} = get(storage, OUTSIDE_FLOAT_CONTROL_KEY, nothing)
+    if isnothing(outside)
+        return f()
+    end
+
+    apply_float_settings!(outside)
+    try
+        return @noinline f()
+    finally
+        # Other tasks may have changed the thread's settings meanwhile, so remember the latest ones.
+        latest = read_float_control()
+        storage[OUTSIDE_FLOAT_CONTROL_KEY] = latest
+        apply_float_settings!(standardize_float_control(latest))
+    end
+end
+
+
 ################
 #  Self-check
 
@@ -423,9 +565,13 @@ end
 #   the checks have to run the machine code that's actually used.
 @noinline multiply_add(a::Float64, b::Float64, c::Float64) = (a * b) + c
 @noinline add_then_subtract(a::Float64, b::Float64) = (a + b) - a
+@noinline add(a::Float64, b::Float64) = a + b
+@noinline multiply(a::Float64, b::Float64) = a * b
 
 "The inputs for checking that plain arithmetic isn't fused or reordered"
 const SELF_CHECK_ARITHMETIC_INPUTS = Float64[ 1.0 + 2.0^-30, 1.0e16 ]
+"The inputs for checking the rounding mode and subnormals: one, its ulp, and the smallest normal number"
+const SELF_CHECK_ENVIRONMENT_INPUTS = Float64[ 1.0, eps(1.0), floatmin(Float64) ]
 "
 Each function's inputs, and the exact bits of its result as recorded from this implementation.
 If any differ, this machine (or Julia version) would generate different results from everyone else.
@@ -458,9 +604,27 @@ const SELF_CHECK_CASES = Tuple{Any, Vector{Float64}, UInt64}[
 
 "
 Throws an error if this machine's floating-point math isn't reproducible:
+  if it won't use the standard floating-point environment (see `with_standard_float_env()`),
   if Julia fused or reordered plain arithmetic, or any function here gives different bits than recorded.
 "
-function check_determinism()
+check_determinism() = with_standard_float_env() do
+    # Check that the CPU accepted the standard environment, and actually follows it.
+    if !is_standard_float_control(read_float_control())
+        error("DeterministicMath: the CPU won't switch to rounding-to-nearest with subnormals kept ",
+              "(control register is ", repr(read_float_control()), ")",
+              ", so results won't be reproducible across machines")
+    end
+    (one, ulp, smallest_normal) = SELF_CHECK_ENVIRONMENT_INPUTS
+    if multiply(smallest_normal, 0.5) == 0.0
+        error("DeterministicMath: subnormal results are flushed to zero, ",
+              "so results won't be reproducible across machines")
+    end
+    # Ties round to the even neighbor: 1.5 ulp up rounds to 2 ulp up, while 0.5 ulp up rounds down to 1.
+    if (add(one, multiply(ulp, 0.5)) != one) || (add(one, multiply(ulp, 1.5)) != add(one, multiply(ulp, 2.0)))
+        error("DeterministicMath: arithmetic doesn't round to the nearest value (ties to even), ",
+              "so results won't be reproducible across machines")
+    end
+
     # Check the arithmetic itself.
     (x, big) = SELF_CHECK_ARITHMETIC_INPUTS
     if multiply_add(x, x, -1.0) != 2.0^-29

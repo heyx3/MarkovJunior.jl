@@ -34,7 +34,7 @@ Base.show(io::IO, t::Threshold) = print(io, "Threshold(`", t.calc, "`)")
 dsl_format(th::Threshold) = string("threshold(", th.calc, ")")
 
 "Logs a problem with a threshold during a run, without stopping the algorithm"
-threshold_log_error(msg...) = println(stderr, "Threshold error: ", msg...)
+threshold_log_error(msg...) = @logic_err("Threshold error: ", msg...)
 
 "
 Evaluates the threshold for the given grid, where `area` is how many of its cells are being worked on

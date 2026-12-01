@@ -28,16 +28,17 @@ macro logic_log(args...)
     MJ = @__MODULE__
     return quote
         if $log_logic()
-            foreach(tuple( $(esc.(args)...)) ) do arg
+            text = join(map(tuple( $(esc.(args)...)) ) do arg
                 if arg isa String
-                    arg = replace(arg, "\n"=>"\n$($MJ.LOG_LOGIC_TAB)")
+                    replace(arg, "\n"=>"\n$($MJ.LOG_LOGIC_TAB)")
                 elseif arg == '\n'
-                    arg = "\n$($MJ.LOG_LOGIC_TAB)"
+                    "\n$($MJ.LOG_LOGIC_TAB)"
                 else
-                    arg = replace(string(arg), "\n"=>"\n$($MJ.LOG_LOGIC_TAB)")
+                    replace(string(arg), "\n"=>"\n$($MJ.LOG_LOGIC_TAB)")
                 end
-                print(stderr, arg)
-            end
+            end)
+            # Printing may yield to other tasks (see `with_outside_float_env()`).
+            $MJ.with_outside_float_env(() -> print(stderr, text))
         end
         nothing
     end
@@ -50,6 +51,20 @@ macro logic_logln(args...)
             '\n'
         )
     )
+end
+
+"
+Prints a line to `stderr` about a problem during an algorithm run, without stopping it.
+Use this instead of printing directly, because printing may yield to other tasks
+  (see `with_outside_float_env()`).
+"
+macro logic_err(args...)
+    MJ = @__MODULE__
+    return quote
+        text = string($(esc.(args)...))
+        $MJ.with_outside_float_env(() -> println(stderr, text))
+        nothing
+    end
 end
 
 
@@ -259,8 +274,11 @@ elseif s.ticking.cancel_algo
 elseif p < s.ticking.min_runtime_priority
     nothing
 else
-    put!(s.channel, p)
-    @bp_check(take!(s.channel) === 0, "You should write 0 in response to every tick")
+    # Other tasks may run on this thread during the handshake (see `with_outside_float_env()`).
+    with_outside_float_env() do
+        put!(s.channel, p)
+        @bp_check(take!(s.channel) === 0, "You should write 0 in response to every tick")
+    end
     nothing
 end
 
@@ -272,11 +290,14 @@ Also does some other bookkeeping like checking for algorithm cancellation.
 "
 function markov_opalgo_tick(s::AlgoState, tag::Symbol)
     if is_tagged_event_emitted(s.ticking, tag)
-        put!(s.channel, tag)
-        if tag == TAG_NEW_GRID
-            put!(s.channel, s.grid)
+        # Other tasks may run on this thread during the handshake (see `with_outside_float_env()`).
+        with_outside_float_env() do
+            put!(s.channel, tag)
+            if tag == TAG_NEW_GRID
+                put!(s.channel, s.grid)
+            end
+            @bp_check(take!(s.channel) === 0, "You should write 0 in response to every tick")
         end
-        @bp_check(take!(s.channel) === 0, "You should write 0 in response to every tick")
     end
     if s.ticking.cancel_algo
         throw(ErrorCancelAlgo())
@@ -505,42 +526,45 @@ function markov_algo_run(algo::MarkovAlgorithm,
     rng::PRNG = (seeds isa Real) ? PRNG(seeds) : PRNG(seeds...)
     data_store = Dict{Symbol, Any}()
     return AlgoCommsChannel(0) do ch
-        initial_grid = markov_allocator_acquire_array(allocator, initial_size, UInt8)
-        if initial isa CellGrid
-            copyto!(initial_grid, initial)
-        else
-            fill!(initial_grid, algo.initial_fill)
-        end
-        algo_state = AlgoState(initial_grid, rng, allocator, data_store, ch, ticking, Any[ ], 0, 0, 0, 0,
-                               length(initial_grid))
-
-        try
-            @logic_logln "Starting algorithm of size " size(algo_state.grid)
-            @bp_check(take!(ch) === 0)
-            markov_opalgo_tick(algo_state, TAG_NEW_GRID)
-            markov_opalgo_tick(algo_state, TAG_ALGO_STARTING)
-
-            @logic_tab_in()
-            for op in algo.sequence
-                @logic_logln "Starting a top-level op..."
-                @logic_tab_in()
-                markov_algo_run(op, algo, algo_state, (), ())
-                @logic_tab_out()
-            end
-            @logic_logln "Finishing algorithm of size " size(algo_state.grid)
-            @logic_tab_out()
-            markov_opalgo_tick(algo_state, TAG_ALGO_COMPLETED)
-        catch e
-            if isa(e, ErrorCancelAlgo) || isa(e, InvalidStateException)
-                @logic_logln "User canceled algorithm!"
-                # If canceled cleanly (without closing the channel),
-                #   issue a 'Canceled' tagged event through the channel.
-                (e isa ErrorCancelAlgo) && isopen(ch) && markov_opalgo_tick(algo_state, TAG_ALGO_CANCELED)
+        # Run in the standard floating-point environment, even if other tasks on this thread change theirs.
+        with_standard_float_env() do
+            initial_grid = markov_allocator_acquire_array(allocator, initial_size, UInt8)
+            if initial isa CellGrid
+                copyto!(initial_grid, initial)
             else
-                rethrow()
+                fill!(initial_grid, algo.initial_fill)
             end
-        finally
-            markov_allocator_release_array(algo_state.allocator, algo_state.grid)
+            algo_state = AlgoState(initial_grid, rng, allocator, data_store, ch, ticking, Any[ ], 0, 0, 0, 0,
+                                   length(initial_grid))
+
+            try
+                @logic_logln "Starting algorithm of size " size(algo_state.grid)
+                with_outside_float_env(() -> @bp_check(take!(ch) === 0))
+                markov_opalgo_tick(algo_state, TAG_NEW_GRID)
+                markov_opalgo_tick(algo_state, TAG_ALGO_STARTING)
+
+                @logic_tab_in()
+                for op in algo.sequence
+                    @logic_logln "Starting a top-level op..."
+                    @logic_tab_in()
+                    markov_algo_run(op, algo, algo_state, (), ())
+                    @logic_tab_out()
+                end
+                @logic_logln "Finishing algorithm of size " size(algo_state.grid)
+                @logic_tab_out()
+                markov_opalgo_tick(algo_state, TAG_ALGO_COMPLETED)
+            catch e
+                if isa(e, ErrorCancelAlgo) || isa(e, InvalidStateException)
+                    @logic_logln "User canceled algorithm!"
+                    # If canceled cleanly (without closing the channel),
+                    #   issue a 'Canceled' tagged event through the channel.
+                    (e isa ErrorCancelAlgo) && isopen(ch) && markov_opalgo_tick(algo_state, TAG_ALGO_CANCELED)
+                else
+                    rethrow()
+                end
+            finally
+                markov_allocator_release_array(algo_state.allocator, algo_state.grid)
+            end
         end
     end
 end
