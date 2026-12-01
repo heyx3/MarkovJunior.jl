@@ -1,6 +1,6 @@
 # `@within_regions`: run Ops inside each connected region
 
-Full docs: `docs/dsl.md` (*`@within_regions`*). Implementation notes are in internals.md.
+Full docs: `docs/dsl.md` (*`@within_regions`*). Implementation details are in the docstrings of `src/op_within_regions.jl`.
 
 `@within_regions [threshold] [inherit_biases] [border(N)] [along(axes...)] begin ... end [bias]`
 (or a single `colors => @op` rule in place of the block)

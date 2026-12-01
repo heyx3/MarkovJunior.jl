@@ -12,12 +12,13 @@ using MacroTools: @capture
 using Bplus; @using_bplus
 
 using ..CalcInterpreter
-using ..MarkovJunior: @logic_logln,
+using ..MarkovJunior: @logic_logln, @logic_err, @markovjunior_assert,
+                      weighted_random_array_element,
                       CELL_CODE_BY_CHAR, CELL_TYPES, CellGrid, CellIdx, UpscaleCellDest, pick_upscale_value,
                       MarkovAlgorithm, AlgoState, AbstractMarkovOp, AbstractMarkovBias, OpChangedGrid,
                       STANDARD_END_OF_OP_TICK_PRIORITY, STANDARD_MIN_COMPILE_TIME_TICK_PRIORITY, combine_op_results,
                       markov_opalgo_tick, markov_opalgo_on_subgrid, markov_opbias_update_all!,
-                      markov_allocator_acquire_array, markov_allocator_release_array,
+                      markov_allocator_acquire_array, markov_allocator_release_array, markov_allocator_with_array,
                       CALC_AXIS_CONSTANTS, CALC_BOX_AXIS_INPUTS, CalcBox, eval_calc_box,
                       MacroParserInputs, raise_parse_error, with_parser_stacktrace,
                       parse_markovjunior_block, parse_markovjunior_calc, parse_markovjunior_calc_box,
@@ -75,24 +76,29 @@ const MAX_DEPTH = 1000
 const ERROR_COLOR = CELL_CODE_BY_CHAR['M']
 
 "
-The most dimensions a grid can have under `@grammar`,
-  as sets of axes are stored with one bit per axis in a `UInt32`.
+Several places in `@grammar` implementation use a uint bit-field of axes.
+This limits the max number of grid dimensions to that many bits.
 "
 const MAX_DIMENSIONS = 8 * sizeof(UInt32)
 
 "Logs a problem with a `@grammar` during a run, without stopping the algorithm"
-log_error(msg...) = println(stderr, "@grammar error: ", msg...)
+log_error(msg...) = @logic_err("@grammar error: ", msg...)
 
 
 ##################
 #  Definitions
 
-"An invalid node name index representing 'no node; area stays unchanged'"
-const UNTOUCHED_SYMBOL_INDEX = 0
+"
+The built-in `_` node, which has no rules and leaves its region untouched.
+It's always in `MarkovOpGrammar.symbols`, right after `ROOT_SYMBOL`.
+"
+const UNTOUCHED_SYMBOL = :_
+"The index of `UNTOUCHED_SYMBOL` in `MarkovOpGrammar.symbols`"
+const UNTOUCHED_SYMBOL_INDEX = 2
 
 "A branch to a child node from certain production rules -- `split()`, `repeat()`, `inset()`"
 struct DefChild
-    symbol_index::Int # The type of node being expanded into, or `UNTOUCHED_SYMBOL_INDEX`
+    symbol_index::Int # The type of node being expanded into
     size::CalcProgram # The size of this child (usually pixel size, but depends on context and below fields)
     is_weight::Bool # If true, the 'size' is actually a relative weight for how much parent space we occupy
                     # If false, the 'size' is a literal size in pixels (usually, depending on context)
@@ -117,7 +123,8 @@ const LEFTOVER_CHILD_MODES = (DefRepeatLeftoverMode.before, DefRepeatLeftoverMod
 "Where the space left over by a `repeat()` goes"
 struct DefRepeatLeftover
     mode::E_DefRepeatLeftoverMode
-    # The extra child's symbol index (or `UNTOUCHED_SYMBOL_INDEX`), for the modes that add one.
+    # For modes that add an extra child to fill gaps,
+    #   this is that child (otherwise `UNTOUCHED_SYMBOL_INDEX`).
     symbol_index::Int
 end
 
@@ -195,7 +202,7 @@ struct ProdPlace
     inner_symbol_index::Int
     outer_symbol_index::Int
 
-    # Changes the nodes used for specific faces around the box, from the default 'shell_symbol_index'.
+    # Changes the nodes used for specific faces around the box, from the default 'outer_symbol_index'.
     shell_face_overrides::Vector{DefFaceOverride}
 end
 
@@ -287,7 +294,7 @@ struct MarkovOpGrammar <: AbstractMarkovOp
     inherit_biases::Bool
 
     # An ordered collection of the node names within this grammar.
-    # The first one is always `ROOT_SYMBOL`.
+    # The first one is always `ROOT_SYMBOL`, and the second is always `UNTOUCHED_SYMBOL`.
     symbols::Vector{Symbol}
     # For each node in 'symbols', this lists its possible production rules.
     rules::Vector{Vector{DefRule}}
@@ -410,10 +417,11 @@ struct RunState{N}
     # The results are written into `found_leaves`.
     pending_depth_first::Vector{RunPendingExpansion{N}}
 
-    # The result of the first phase of the grammar: a chronological list of leaf operations.
+    # The result of the first phase of the grammar: a chronological list of leaf operations
+    #   (and/or special composite ops that also operate at the level of pixels).
     # The last phases of the grammar execute them.
     #
-    # These operations are in the same depth-first order, so leaf-like composite ops (`mirror()`)
+    # These operations are in the same depth-first order, so special composite ops (`mirror()`)
     #    can always depend on their child leaves being done first.
     found_leaves::Vector{RunPendingApplication{N}}
 
@@ -427,6 +435,34 @@ struct RunState{N}
     child_lengths::Vector{Int} # `child_sizes` rounded to whole pixels
     child_symbol_indices::Vector{Int} # Per child of a `repeat()`, its symbol
     shell_face_symbol_indices::Vector{Int} # Per face of an `inset()` or `place()`: -x, +x, -y, +y, etc
+end
+"
+Manages the lifetime of a RunState using the given allocator,
+  executing+returning your lambda with an instance.
+"
+function do_with_run_state(to_do, alloc, ::Val{N}) where {N}
+    r = RunState{N}(
+        markov_allocator_acquire_array(alloc, (), RunPendingExpansion{N}),
+        markov_allocator_acquire_array(alloc, (), RunPendingApplication{N}),
+        markov_allocator_acquire_array(alloc, (), RunMirror{N}),
+        markov_allocator_acquire_array(alloc, (), Float64),
+        markov_allocator_acquire_array(alloc, (), Float64),
+        markov_allocator_acquire_array(alloc, (), Int),
+        markov_allocator_acquire_array(alloc, (), Int),
+        markov_allocator_acquire_array(alloc, (), Int)
+    )
+    try
+        return to_do(r)
+    finally
+        markov_allocator_release_array(alloc, r.pending_depth_first)
+        markov_allocator_release_array(alloc, r.found_leaves)
+        markov_allocator_release_array(alloc, r.found_mirrors)
+        markov_allocator_release_array(alloc, r.rule_weights)
+        markov_allocator_release_array(alloc, r.child_sizes)
+        markov_allocator_release_array(alloc, r.child_lengths)
+        markov_allocator_release_array(alloc, r.child_symbol_indices)
+        markov_allocator_release_array(alloc, r.shell_face_symbol_indices)
+    end
 end
 
 "The algorithm state while expanding a specific `RunRegion`"
@@ -471,7 +507,7 @@ function eval_axis(p::CalcProgram, ctx::RunRegionExpansion{N})::Optional{Tuple{I
 end
 
 "Extracts the given bit of a per-axis bitfield"
-has_axis(mask::UInt32, axis::Integer) = !iszero(mask & (one(UInt32) << (axis - 1)))
+has_axis(mask::UInt32, axis::Integer)::Bool = !iszero(mask & (one(UInt32) << (axis - 1)))
 
 
 ##################
@@ -484,89 +520,283 @@ function markov_algo_run(op::MarkovOpGrammar,
                          grid::CellGrid{N} = algo_state.grid,
                          alloc = algo_state.allocator
                         )::OpChangedGrid where {N}
-    # Note that `N` is static, so this check compiles away.
     if N > MAX_DIMENSIONS
         error("@grammar supports at most ", MAX_DIMENSIONS, " dimensions; the grid has ", N)
     end
 
-    run_state = RunState{N}(
-        markov_allocator_acquire_array(alloc, (), RunPendingExpansion{N}),
-        markov_allocator_acquire_array(alloc, (), RunPendingApplication{N}),
-        markov_allocator_acquire_array(alloc, (), RunMirror{N}),
-        markov_allocator_acquire_array(alloc, (), Float64),
-        markov_allocator_acquire_array(alloc, (), Float64),
-        markov_allocator_acquire_array(alloc, (), Int),
-        markov_allocator_acquire_array(alloc, (), Int),
-        markov_allocator_acquire_array(alloc, (), Int)
-    )
-    try
-        # Work out the whole layout, expanding depth-first from the root.
+    return do_with_run_state(alloc, Val(N)) do run_state::RunState{N}
+        # Phase 1: expand the whole layout depth-first, gathering all leaves and other atomic jobs.
+
         grid_size = convert(CellIdx{N}, vsize(grid))
-        push!(run_state.pending_depth_first, RunRegion{N}(1, one(CellIdx{N}), grid_size, 0))
-        n_too_deep = 0
-        too_deep_symbol_index = 0
+        push!(run_state.pending_depth_first, RunRegion{N}(
+            1,   one(CellIdx{N}), grid_size,   0
+        ))
+
+        # Keep track of any infinite-loops, for later logging.
+        n_depth_excessions::Int = 0
+        depth_exceeded_symbol_index::Int = 0
+
         while !isempty(run_state.pending_depth_first)
             next = pop!(run_state.pending_depth_first)
             if next isa RunMirrorEnd
                 finish_mirror!(run_state, run_state.found_mirrors[next.mirror_index])
             elseif next isa RunRegion{N}
-                if next.depth > MAX_DEPTH
-                    push!(run_state.found_leaves,
-                          RunLeaf{N}(next.symbol_index, ERROR_RULE_INDEX, next.min, next.max))
-                    n_too_deep += 1
-                    too_deep_symbol_index = next.symbol_index
+                if next.symbol_index == UNTOUCHED_SYMBOL_INDEX
+                    # The `_` node has no rules, so there's nothing to do
+                    #   (and no need to log that no rule applied).
+                elseif next.depth > MAX_DEPTH
+                    push!(run_state.found_leaves, RunLeaf{N}(
+                        next.symbol_index, ERROR_RULE_INDEX,
+                        next.min, next.max
+                    ))
+                    n_depth_excessions += 1
+                    depth_exceeded_symbol_index = next.symbol_index
                 else
-                    expand_region!(RunRegionExpansion{N}(op, algo_state.rng, next, grid_size,
-                                                         run_state, algo.calc_macros))
+                    ctx = RunRegionExpansion{N}(
+                        op, algo_state.rng,
+                        next, grid_size,
+                        run_state, algo.calc_macros
+                    )
+
+                    # There are 0+ possible rule productions for a given node/symbol,
+                    #   and each one may have conditions on being usable.
+                    # Start by weighing each alternative, assigning 0 to ineligible ones.
+                    rules = op.rules[next.symbol_index]
+                    weights = run_state.rule_weights
+                    resize!(weights, length(rules))
+                    for (rule_i, rule) in enumerate(rules)
+                        is_eligible::Bool = if isnothing(rule.guard)
+                            true
+                        else
+                            guard_value = eval_calc(rule.guard, ctx, false)
+                            if !isa(guard_value, Bool)
+                                log_error("Guard `", rule.guard, "` should give true or false; ",
+                                            "got `", guard_value, "`. Treating it as false")
+                                false
+                            else
+                                guard_value
+                            end
+                        end
+
+                        weights[rule_i] = is_eligible ? eval_amount(rule.weight, ctx) : 0.0
+                    end
+
+                    # Keep trying candidates until one works (or none are left).
+                    while true
+                        # Get the total weight for the RNG,
+                        #  and also check that there's at least one viable option.
+                        # Use 'fold' instead of 'sum' for determinism.
+                        total_weight = foldl(+, weights; init=0.0)
+                        if total_weight <= 0
+                            @logic_logln(
+                                "No applicable production rule for a `",
+                                op.symbols[next.symbol_index], "` region of size ",
+                                run_region_size(next), "; leaving it untouched"
+                            )
+                            break
+                        end
+
+                        # Pick a candidate with weighted-randomness.
+                        rule_i = weighted_random_array_element(weights, total_weight,
+                                                               rand(algo_state.rng, Float32))
+                        @markovjunior_assert(rule_i >= 1)
+
+                        # Try it out.
+                        if try_expand!(rules[rule_i].production, rule_i, ctx)
+                            break
+                        else
+                            weights[rule_i] = 0.0
+                        end
+                    end
                 end
             else
                 error("Unhandled: ", typeof(next))
             end
         end
-        @logic_logln("Grammar expanded into ", length(run_state.found_leaves), " leaves")
+        @logic_logln("Grammar expanded into ", length(run_state.found_leaves), " leaves/atomics")
 
         # Log once per run, as a runaway rule usually produces many regions.
-        if n_too_deep > 0
-            log_error(n_too_deep, " region(s) went past the maximum depth of ", MAX_DEPTH,
-                      " (e.g. a `", op.symbols[too_deep_symbol_index], "`); do some rules recurse forever? ",
-                      "They're painted '", CELL_TYPES[ERROR_COLOR + 1].char, "'")
-        end
+        (n_depth_excessions > 0) && log_error(
+            "Infinite loop detected! ", n_depth_excessions,
+            " region(s) went past the maximum depth of ", MAX_DEPTH,
+            ". The last one was a `", op.symbols[depth_exceeded_symbol_index], "`. ",
+            "The pixels in these regions will be painted ",
+            "'", CELL_TYPES[ERROR_COLOR + 1].char, "'"
+        )
 
-        # Paint the colors and blocks.
-        total_result::OpChangedGrid = paint_leaves!(op, algo, algo_state, grid, run_state.found_leaves,
-                                                    inherited_biases, inherited_bias_states)
-        if total_result
+
+        # Phase 2: apply the trivial leaf operations, in chronological order.
+        total_result::OpChangedGrid = (() -> begin
+            # The biases need to know what changed, so store the pixels from before.
+            markov_allocator_with_array(algo_state.allocator, size(grid), UInt8,
+                                        isempty(inherited_biases)
+                                       ) do previous_pixels::Optional{Array{UInt8, N}}
+                if exists(previous_pixels)
+                    copyto!(previous_pixels, grid)
+                end
+
+                # Fills a leaf with one color, returning whether any pixels changed.
+                function fill_leaf!(leaf, color::UInt8)::Bool
+                    leaf_changed = false
+                    for pos::CellIdx{N} in leaf.min:leaf.max
+                        if grid[pos] != color
+                            grid[pos] = color
+                            leaf_changed = true
+                        end
+                    end
+                    return leaf_changed
+                end
+                # Stretches the block over the given leaf, returning whether any pixels changed.
+                function paint_block!(leaf, block::Array{UpscaleCellDest, NBlock})::Bool where {NBlock}
+                    area_size = leaf.max - leaf.min + one(Int32)
+
+                    block_had_effects::Bool = false
+                    for pos::CellIdx{N} in leaf.min:leaf.max
+                        # Get the block index to sample, using nearest sampling
+                        #   and broadcasting over extra grid dimensions.
+                        block_idx = Vec{NBlock, Int32}() do a
+                            if a > N
+                                one(Int32)
+                            else
+                                local_pos_0 = pos[a] - leaf.min[a]
+                                sample_idx_0 = div(
+                                    local_pos_0 * convert(Int32, size(block, a)),
+                                    area_size[a]
+                                )
+                                sample_idx_0 + one(Int32)
+                            end
+                        end
+
+                        # Apply the block value.
+                        old_value = grid[pos]
+                        new_value = pick_upscale_value(block[block_idx], old_value, algo_state.rng)
+                        if new_value != old_value
+                            grid[pos] = new_value
+                            block_had_effects = true
+                        end
+                    end
+                    return block_had_effects
+                end
+
+                # Enter the main loop.
+                changed = false
+                for leaf in run_state.found_leaves
+                    if leaf isa RunMirrorCopy
+                        # Not done until the next phase.
+                    elseif leaf isa RunLeaf
+                        if leaf.rule_index == ERROR_RULE_INDEX
+                            changed |= fill_leaf!(leaf, ERROR_COLOR)
+                        else
+                            production = op.rules[leaf.symbol_index][leaf.rule_index].production
+                            if production isa ProdColor
+                                changed |= fill_leaf!(leaf, production.color)
+                            elseif production isa ProdBlock
+                                changed |= paint_block!(leaf, production.block)
+                            end
+                        end
+                    else
+                        error("Unhandled: ", typeof(leaf))
+                    end
+
+                    markov_opalgo_tick(algo_state, STANDARD_MIN_COMPILE_TIME_TICK_PRIORITY)
+                end
+
+                if changed && exists(previous_pixels)
+                    markov_opbias_update_all!(
+                        inherited_biases, inherited_bias_states,
+                        algo, algo_state,
+                        BoxI{N}(
+                            min=one(CellIdx{N}),
+                            max=convert(CellIdx{N}, vsize(grid))
+                        ),
+                        previous_pixels
+                    )
+                end
+                return changed
+            end
+        end)()
+        if total_result # Stored as a union but currently must have a bool
             markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY)
         end
 
-        # Run the Op leaves.
-        # Pixel mirror copies are in here too, after their source's leaves,
-        #   so they copy the source after its Ops ran.
+
+        # Phase 3: apply the nontrivial leaf operations, in chronological order.
         for leaf in run_state.found_leaves
             if leaf isa RunMirrorCopy
-                if copy_mirror!(algo, algo_state, grid, leaf, inherited_biases, inherited_bias_states)
+                pixels_changed::Bool = (() -> begin
+                    (source_min, source_max) = mirror_source(leaf)
+                    leaf_axis_ranges = ntuple(axis -> leaf.min[axis]:leaf.max[axis], Val(N))
+
+                    # The biases need to know what changed, so remember the pixels from before.
+                    markov_allocator_with_array(algo_state.allocator, length.(leaf_axis_ranges), UInt8,
+                                                isempty(inherited_biases)) do previous_pixels
+                        if exists(previous_pixels)
+                            previous_pixels .= @view grid[leaf_axis_ranges...]
+                        end
+
+                        # Pixels outside the source get reflected into it.
+                        changed = false
+                        for pos::CellIdx{N} in leaf.min:leaf.max
+                            source_pos = CellIdx{N}() do axis
+                                if in(pos[axis], source_min[axis]:source_max[axis])
+                                    pos[axis]
+                                else
+                                    leaf.min[axis] + leaf.max[axis] - pos[axis]
+                                end
+                            end
+
+                            if grid[pos] != grid[source_pos]
+                                grid[pos] = grid[source_pos]
+                                changed = true
+                            end
+                        end
+
+                        # Update biases.
+                        changed && exists(previous_pixels) && markov_opbias_update_all!(
+                            inherited_biases, inherited_bias_states,
+                            algo, algo_state,
+                            BoxI{N}(min=leaf.min, max=leaf.max),
+                            previous_pixels
+                        )
+
+                        return changed
+                    end
+                end)()
+
+                if pixels_changed
                     total_result = combine_op_results(total_result, true)
                     markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY)
                 end
+
                 continue
-            elseif leaf.rule_index == ERROR_RULE_INDEX
+            elseif leaf isa RunLeaf{N}
+                # Continue to the code below
+            else
+                error("Unhandled: ", typeof(leaf), "(", leaf, ")")
+            end
+            # At this point we know the leaf is a RunLeaf.
+
+            # Skip trivial ops that were done in the previous phase.
+            if leaf.rule_index == ERROR_RULE_INDEX
                 continue
             end
-
             production = op.rules[leaf.symbol_index][leaf.rule_index].production
             if !isa(production, ProdOps)
                 continue
             end
-            @logic_logln("Running ", length(production.ops), " ops for `", op.symbols[leaf.symbol_index],
-                         "` within ", leaf.min, " to ", leaf.max)
-            sub_grid = view(grid, ntuple(i -> leaf.min[i]:leaf.max[i], Val(N))...)
+
+            # This must be a set of Ops to run in the leaf, so do that.
+            @logic_logln("Running ", length(production.ops), " ops for `",
+                           op.symbols[leaf.symbol_index],
+                           "` within ", leaf.min, " to ", leaf.max)
             leaf_result::OpChangedGrid = markov_opalgo_on_subgrid(
                 algo, algo_state,
-                sub_grid, BoxI{N}(min=leaf.min, max=leaf.max),
+                view(grid, ntuple(i -> leaf.min[i]:leaf.max[i], Val(N))...),
+                BoxI{N}(min=leaf.min, max=leaf.max),
                 op.inherit_biases, inherited_biases, inherited_bias_states
             ) do inner_biases, inner_bias_states
                 # Note that since the grid can't be reallocated in here,
-                #   the bias states never get replaced and are therefore type-stable.
+                #   the bias states never get re-initialized and are therefore type-stable.
                 inner_result::OpChangedGrid = nothing
                 for inner_op in production.ops
                     inner_result = combine_op_results(inner_result, markov_algo_run(
@@ -577,319 +807,117 @@ function markov_algo_run(op::MarkovOpGrammar,
                 return inner_result
             end
 
+            # Finish bookkeeping for this leaf.
             total_result = combine_op_results(total_result, leaf_result)
             markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY)
         end
 
         markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY + 1)
         return total_result
-    finally
-        # Release allocations.
-        markov_allocator_release_array(alloc, run_state.pending_depth_first)
-        markov_allocator_release_array(alloc, run_state.found_leaves)
-        markov_allocator_release_array(alloc, run_state.found_mirrors)
-        markov_allocator_release_array(alloc, run_state.rule_weights)
-        markov_allocator_release_array(alloc, run_state.child_sizes)
-        markov_allocator_release_array(alloc, run_state.child_lengths)
-        markov_allocator_release_array(alloc, run_state.child_symbol_indices)
-        markov_allocator_release_array(alloc, run_state.shell_face_symbol_indices)
     end
 end
 
 # Inner Ops are forbidden from reallocating, which is checked at parse-time.
 markov_op_reallocates_grid(::MarkovOpGrammar) = false
 
-"
-Picks one of the region's alternatives and applies it.
-Alternatives whose guard fails are skipped, and so are alternatives which don't fit, without backtracking.
-If none are left, the region is untouched.
-"
-function expand_region!(ctx::RunRegionExpansion)
-    rules = ctx.op.rules[ctx.region.symbol_index]
-
-    # Weigh each alternative, giving 0 to the ones whose guard fails.
-    weights = ctx.run_state.rule_weights
-    resize!(weights, length(rules))
-    for (rule_i, rule) in enumerate(rules)
-        guard_passed::Bool = if isnothing(rule.guard)
-            true
-        else
-            guard_value = eval_calc(rule.guard, ctx, false)
-            if !isa(guard_value, Bool)
-                log_error("Guard `", rule.guard, "` should give true or false; got `", guard_value,
-                            "`. Treating it as false")
-                false
-            else
-                guard_value
-            end
-        end
-        weights[rule_i] = guard_passed ? eval_amount(rule.weight, ctx) : 0.0
-    end
-
-    # Try alternatives until one fits.
-    while true
-        total_weight = foldl(+, weights; init=0.0) # Unlike `sum`, always adds in the same order
-        if !(total_weight > 0)
-            @logic_logln("No alternative fits a `", ctx.op.symbols[ctx.region.symbol_index], "` region of size ",
-                           run_region_size(ctx.region), "; leaving it untouched")
-            return nothing
-        end
-
-        # Pick an alternative.
-        remaining_weight = rand(ctx.rng) * total_weight
-        rule_i = findlast(>(0), weights)
-        for (i, weight) in enumerate(weights)
-            remaining_weight -= weight
-            if (weight > 0) && (remaining_weight < 0)
-                rule_i = i
-                break
-            end
-        end
-
-        # Apply it, or rule it out.
-        if try_expand!(rules[rule_i].production, rule_i, ctx)
-            return nothing
-        else
-            weights[rule_i] = 0.0
-        end
-    end
-end
-
-"Paints every color and block leaf, then updates the biases. Returns whether any pixels changed."
-function paint_leaves!(op::MarkovOpGrammar, algo::MarkovAlgorithm, algo_state::AlgoState,
-                       grid::CellGrid{N}, leaves::Vector{RunPendingApplication{N}},
-                       biases::Tuple, bias_states::Tuple)::Bool where {N}
-    # The biases need to know what changed, so remember the pixels from before.
-    previous_pixels::Optional{Array{UInt8, N}} = if isempty(biases)
-        nothing
-    else
-        markov_allocator_acquire_array(algo_state.allocator, size(grid), UInt8)
-    end
-    try
-        if exists(previous_pixels)
-            copyto!(previous_pixels, grid)
-        end
-
-        # Fills a leaf with one color, returning whether any pixels changed.
-        function fill_leaf!(leaf, color::UInt8)::Bool
-            leaf_changed = false
-            for pos::CellIdx{N} in leaf.min:leaf.max
-                if grid[pos] != color
-                    grid[pos] = color
-                    leaf_changed = true
-                end
-            end
-            return leaf_changed
-        end
-
-        changed = false
-        for leaf in leaves
-            if leaf isa RunMirrorCopy
-                # Done after the Op leaves run.
-            elseif leaf.rule_index == ERROR_RULE_INDEX
-                changed |= fill_leaf!(leaf, ERROR_COLOR)
-            else
-                production = op.rules[leaf.symbol_index][leaf.rule_index].production
-                if production isa ProdColor
-                    changed |= fill_leaf!(leaf, production.color)
-                elseif production isa ProdBlock
-                    changed |= paint_block!(grid, leaf.min, leaf.max, production.block,
-                                            algo_state.rng)
-                end
-            end
-            markov_opalgo_tick(algo_state, STANDARD_MIN_COMPILE_TIME_TICK_PRIORITY)
-        end
-
-        if changed && exists(previous_pixels)
-            markov_opbias_update_all!(biases, bias_states, algo, algo_state,
-                                      BoxI{N}(min=one(CellIdx{N}), max=convert(CellIdx{N}, vsize(grid))),
-                                      previous_pixels)
-        end
-        return changed
-    finally
-        if exists(previous_pixels)
-            markov_allocator_release_array(algo_state.allocator, previous_pixels)
-        end
-    end
-end
-
-"Stretches the block over the given area of the grid, returning whether any pixels changed"
-function paint_block!(grid::CellGrid{N}, area_min::CellIdx{N}, area_max::CellIdx{N},
-                      block::Array{UpscaleCellDest, NBlock}, rng::PRNG
-                     )::Bool where {N, NBlock}
-    area_size = area_max - area_min + one(Int32)
-    changed = false
-    for pos::CellIdx{N} in area_min:area_max
-        local_pos = pos - area_min
-        # Block axes past the grid's dimensions have size 1, which is enforced while parsing.
-        block_idx = Vec{NBlock, Int32}() do a
-            if a > N
-                one(Int32)
-            else
-                convert(Int32, 1 + div(convert(Int, local_pos[a]) * size(block, a), convert(Int, area_size[a])))
-            end
-        end
-        old_value = grid[pos]
-        new_value = pick_upscale_value(block[block_idx], old_value, rng)
-        if new_value != old_value
-            grid[pos] = new_value
-            changed = true
-        end
-    end
-    return changed
-end
 
 
 ##########################
 #  Executing productions
 
 "
-Applies a production to the context's region, by pushing new regions and/or leaves.
-Returns whether it fit the region.
-"
-function try_expand! end
+Applies a production rule to the current region, pushing new regions and/or leaves onto the stack.
 
+If the rule was inapplicable to the region, does nothing and returns false.
+Otherwise returns true.
+"
+try_expand!(rule, rule_i, run_region_expansion_context) = throw(MethodError(
+    try_expand!, (rule, rule_i, run_region_expansion_context)
+))
+
+# Any leaf production rule is pretty simple -- push that leaf onto the stack.
 function try_expand!(p::Union{ProdColor, ProdBlock, ProdOps}, rule_i::Int,
                      ctx::RunRegionExpansion{N})::Bool where {N}
-    region = ctx.region
-    push!(ctx.run_state.found_leaves, RunLeaf{N}(region.symbol_index, rule_i, region.min, region.max))
+    push!(ctx.run_state.found_leaves, RunLeaf{N}(
+        ctx.region.symbol_index, rule_i,
+        ctx.region.min, ctx.region.max
+    ))
     return true
 end
 
 function try_expand!(p::ProdRename, rule_i::Int, ctx::RunRegionExpansion{N})::Bool where {N}
-    if p.symbol_index != UNTOUCHED_SYMBOL_INDEX
-        region = ctx.region
-        push!(ctx.run_state.pending_depth_first, RunRegion{N}(p.symbol_index, region.min, region.max, region.depth + 1))
-    end
+    push!(ctx.run_state.pending_depth_first, RunRegion{N}(
+        p.symbol_index,
+        ctx.region.min, ctx.region.max,
+        ctx.region.depth + 1
+    ))
     return true
 end
 
 function try_expand!(p::ProdSplit, rule_i::Int, ctx::RunRegionExpansion)::Bool
-    axis_data = eval_axis(p.axis, ctx)
-    if isnothing(axis_data)
+    # Get the axis to split along.
+    axis_calc_result = eval_axis(p.axis, ctx)
+    if isnothing(axis_calc_result)
         return false
     end
-    (axis, reversed) = axis_data
-    len = convert(Int, run_region_size(ctx.region)[axis])
+    (axis, reversed) = axis_calc_result
+    region_length = convert(Int, run_region_size(ctx.region)[axis])
 
-    # Lay out the children.
-    sizes = ctx.run_state.child_sizes
-    resize!(sizes, length(p.children))
+    # Evaluate the size term for each child.
+    child_sizes = ctx.run_state.child_sizes
+    resize!(child_sizes, length(p.children))
     for (i, child) in enumerate(p.children)
-        sizes[i] = eval_amount(child.size, ctx; len=len)
-    end
-    if !layout_split!(sizes, p.children, len)
-        return false
+        child_sizes[i] = eval_amount(child.size, ctx; len=region_length)
     end
 
-    # Push them.
-    round_sizes!(ctx.run_state.child_lengths, sizes, len, ctx.rng)
-    push_children!(ctx, axis, reversed, i -> p.children[i].symbol_index)
-    return true
-end
-
-"
-Turns the evaluated sizes of a split's children (pixels or weights)
-  into pixel sizes which add up to `total`, in place.
-Weighted children share the space left over by the pixel-sized ones;
-  if there are no weighted children, the pixel sizes are stretched to fill the space.
-Returns false if the pixel sizes are too big to fit.
-"
-function layout_split!(sizes::Vector{Float64}, children::Vector{DefChild}, total::Int)::Bool
-    total_pixels = 0.0
-    total_weight = 0.0
-    n_weighted = 0
-    for (size, child) in zip(sizes, children)
-        if child.is_weight
-            total_weight += size
-            n_weighted += 1
-        else
-            total_pixels += size
-        end
-    end
-
-    leftover = total - total_pixels
-    if leftover < -1e-6
-        return false
-    end
-    leftover = max(0.0, leftover)
-
-    if n_weighted > 0
-        for (i, child) in enumerate(children)
+    # Finalize the size of each child.
+    can_fit::Bool = (() -> begin
+        # Count the total space occupied by explicitly-sized children,
+        #   and the total weight allotted to relatively-sized children.
+        used_pixel_space::Float64 = 0.0
+        total_child_weight::Float64 = 0.0
+        n_weighted_children::Int = 0
+        for (size, child) in zip(child_sizes, p.children)
             if child.is_weight
-                sizes[i] = leftover * ((total_weight > 0) ? (sizes[i] / total_weight) : (1 / n_weighted))
+                total_child_weight += size
+                n_weighted_children += 1
+            else
+                used_pixel_space += size
             end
         end
-    elseif total_pixels > 0
-        sizes .*= total / total_pixels
-    else
-        return false
-    end
-    return true
-end
 
-"
-Rounds the sizes into integers which add up to `total`,
-  using the largest-remainder method with random tie-breaks.
-The sizes are modified in the process.
-"
-function round_sizes!(out::Vector{Int}, sizes::Vector{Float64}, total::Int, rng::PRNG)
-    resize!(out, length(sizes))
-    for i in 1:length(sizes)
-        out[i] = floor(Int, sizes[i])
-        sizes[i] -= out[i]
-    end
+        # If the explicitly-sized children already eclipse the available space, give up.
+        leftover::Float64 = region_length - used_pixel_space
+        if leftover < -1e-6
+            return false
+        end
+        leftover = max(0.0, leftover)
 
-    for _ in 1:(total - sum(out))
-        best_i = 0
-        best_remainder = -Inf
-        n_tied = 0
-        for (i, remainder) in enumerate(sizes)
-            if remainder > best_remainder
-                (best_i, best_remainder, n_tied) = (i, remainder, 1)
-            elseif remainder == best_remainder
-                # Reservoir sampling, so every tied size is equally likely.
-                n_tied += 1
-                if rand(rng, 1:n_tied) == 1
-                    best_i = i
+        # Give the extra space to the relatively-sized children, if any exist.
+        if n_weighted_children > 0
+            for (i, child) in enumerate(p.children)
+                if child.is_weight
+                    child_sizes[i] = leftover * ((total_child_weight > 0) ? (child_sizes[i] / total_child_weight) : (1 / n_weighted_children))
                 end
             end
-        end
-        out[best_i] += 1
-        sizes[best_i] = -Inf
-    end
-    return nothing
-end
-
-"
-Pushes children laid out along an axis, using the lengths in `ctx.run_state.child_lengths`.
-They're pushed in reverse, so they get expanded in order.
-Empty children, and children which are `_`, are skipped.
-"
-function push_children!(ctx::RunRegionExpansion{N}, axis::Int, reversed::Bool, get_symbol_index) where {N}
-    region = ctx.region
-    lengths = ctx.run_state.child_lengths
-
-    # Walk backwards through the children, starting from the end of the axis where the last child goes.
-    pos::Int32 = reversed ? region.min[axis] : region.max[axis]
-    for child_i in length(lengths):-1:1
-        len = convert(Int32, lengths[child_i])
-        (child_start, child_end) = if reversed
-            (pos, pos + len - one(Int32))
+            return true
+        # Otherwise spread it out across the explicitly-sized children.
+        elseif used_pixel_space > 0
+            child_sizes .*= region_length / used_pixel_space
+            return true
+        # If all childrens' sizes evaluate to 0, consider this a failed rule application.
         else
-            (pos - len + one(Int32), pos)
+            return false
         end
-        pos = reversed ? (child_end + one(Int32)) : (child_start - one(Int32))
-
-        symbol_index = get_symbol_index(child_i)
-        if (len > 0) && (symbol_index != UNTOUCHED_SYMBOL_INDEX)
-            child_min = CellIdx{N}(other_axis -> (other_axis == axis) ? child_start : region.min[other_axis])
-            child_max = CellIdx{N}(other_axis -> (other_axis == axis) ? child_end : region.max[other_axis])
-            push!(ctx.run_state.pending_depth_first, RunRegion{N}(symbol_index, child_min, child_max, region.depth + 1))
-        end
+    end)()
+    if !can_fit
+        return false
     end
 
-    return nothing
+    # Put the children on top of the stack to be processed next.
+    round_sizes!(ctx.run_state.child_lengths, child_sizes, region_length, ctx.rng)
+    push_children!(ctx, axis, reversed, i -> p.children[i].symbol_index)
+    return true
 end
 
 function try_expand!(p::ProdRepeat, rule_i::Int, ctx::RunRegionExpansion)::Bool
@@ -1058,92 +1086,11 @@ function try_expand!(p::ProdPlace, rule_i::Int, ctx::RunRegionExpansion{N})::Boo
     return true
 end
 
-"
-Pushes a core box, and a shell around it split into one box per face.
-The edges and corners of the shell go to the faces along the lowest axis.
-Faces which are empty get skipped.
-"
-function push_shell!(ctx::RunRegionExpansion{N}, core_min::CellIdx{N}, core_max::CellIdx{N},
-                     shell_symbol_index::Int, faces::Vector{DefFaceOverride}, core_symbol_index::Int) where {N}
-    region = ctx.region
-
-    # Get each face's symbol: for axis `a`, the low face is at `2a - 1` and the high face at `2a`.
-    face_symbol_indices = ctx.run_state.shell_face_symbol_indices
-    resize!(face_symbol_indices, 2 * N)
-    fill!(face_symbol_indices, shell_symbol_index)
-    for face in faces
-        axis_data = eval_axis(face.face, ctx)
-        if isnothing(axis_data)
-            continue
-        end
-        (axis, is_min_side) = axis_data
-        face_symbol_indices[(2 * axis) - (is_min_side ? 1 : 0)] = face.symbol_index
-    end
-
-    # Push in reverse order, so that the faces get expanded before the core.
-    if core_symbol_index != UNTOUCHED_SYMBOL_INDEX
-        push!(ctx.run_state.pending_depth_first, RunRegion{N}(core_symbol_index, core_min, core_max, region.depth + 1))
-    end
-    # Along axes before the face's own axis, the face is cut down to the core,
-    #    so the edges and corners go to the earlier faces.
-    face_range(axis, face_axis) = if axis < face_axis
-        (core_min[axis], core_max[axis])
-    else
-        (region.min[axis], region.max[axis])
-    end
-    for face_axis in N:-1:1
-        for is_max_side in (true, false)
-            symbol_index = face_symbol_indices[(2 * face_axis) - (is_max_side ? 0 : 1)]
-            if symbol_index == UNTOUCHED_SYMBOL_INDEX
-                continue
-            end
-
-            face_min = CellIdx{N}() do axis
-                if axis == face_axis
-                    is_max_side ? (core_max[axis] + one(Int32)) : region.min[axis]
-                else
-                    face_range(axis, face_axis)[1]
-                end
-            end
-            face_max = CellIdx{N}() do axis
-                if axis == face_axis
-                    is_max_side ? region.max[axis] : (core_min[axis] - one(Int32))
-                else
-                    face_range(axis, face_axis)[2]
-                end
-            end
-            if face_min[face_axis] <= face_max[face_axis]
-                push!(ctx.run_state.pending_depth_first, RunRegion{N}(symbol_index, face_min, face_max, region.depth + 1))
-            end
-        end
-    end
-
-    return nothing
-end
-
-"
-Gets the source part of a mirrored region: along each mirrored axis, the low half
-  (or the high half if that axis is in `source_high_axes`), rounded up so it includes any middle slice.
-"
-function mirror_source(min::CellIdx{N}, max::CellIdx{N}, axes::UInt32, source_high_axes::UInt32
-                      )::Tuple{CellIdx{N}, CellIdx{N}} where {N}
-    half(a) = convert(Int32, cld(max[a] - min[a] + 1, 2))
-    return (
-        CellIdx{N}(a -> (has_axis(axes, a) && has_axis(source_high_axes, a)) ?
-                          (max[a] - half(a) + one(Int32)) :
-                          min[a]),
-        CellIdx{N}(a -> (has_axis(axes, a) && !has_axis(source_high_axes, a)) ?
-                          (min[a] + half(a) - one(Int32)) :
-                          max[a])
-    )
-end
-
 function try_expand!(p::ProdMirror, rule_i::Int, ctx::RunRegionExpansion{N})::Bool where {N}
-    region = ctx.region
-
-    # Gather the axes as bit-masks.
-    axes = zero(UInt32)
-    source_high_axes = zero(UInt32)
+    # Each axis may or may not be part of the mirror,
+    #   and each mirrored axis may fill in the high-half or low-half as its source data.
+    mirrored_axes_bitfield = zero(UInt32)
+    high_axes_bitfield = zero(UInt32)
     for axis_calc in p.axes
         axis_data = eval_axis(axis_calc, ctx)
         if isnothing(axis_data)
@@ -1152,178 +1099,372 @@ function try_expand!(p::ProdMirror, rule_i::Int, ctx::RunRegionExpansion{N})::Bo
         (axis, reversed) = axis_data
 
         bit = one(UInt32) << (axis - 1)
-        axes |= bit
-        source_high_axes = reversed ? (source_high_axes | bit) : (source_high_axes & ~bit)
+        mirrored_axes_bitfield |= bit
+        high_axes_bitfield = reversed ? (high_axes_bitfield | bit) : (high_axes_bitfield & ~bit)
     end
 
-    # Expand the source, followed by a marker which finishes the mirror once the source is fully expanded.
-    run_state = ctx.run_state
-    push!(run_state.found_mirrors, RunMirror{N}(
-        region.symbol_index, region.min, region.max,
-        axes, source_high_axes, p.only_layout,
-        length(run_state.found_leaves) + 1
+    # Register this mirror node.
+    push!(ctx.run_state.found_mirrors, RunMirror{N}(
+        ctx.region.symbol_index, ctx.region.min, ctx.region.max,
+        mirrored_axes_bitfield, high_axes_bitfield, p.only_layout,
+        length(ctx.run_state.found_leaves) + 1
     ))
-    push!(run_state.pending_depth_first, RunMirrorEnd(
-        length(run_state.found_mirrors)
+    mirror_idx::Int = length(ctx.run_state.found_mirrors)
+
+    # We want to expand the source area, then handle the destination which it mirrors into.
+    # Remember that the 'pending' array is a stack, so push in reverse order.
+    push!(ctx.run_state.pending_depth_first, RunMirrorEnd(mirror_idx))
+    push!(ctx.run_state.pending_depth_first, RunRegion{N}(
+        p.symbol_index,
+        mirror_source(
+            ctx.region.min, ctx.region.max,
+            mirrored_axes_bitfield, high_axes_bitfield
+        )...,
+        ctx.region.depth + 1
     ))
-    if p.symbol_index != UNTOUCHED_SYMBOL_INDEX
-        (source_min, source_max) = mirror_source(region.min, region.max, axes, source_high_axes)
-        push!(run_state.pending_depth_first, RunRegion{N}(
-            p.symbol_index, source_min, source_max,
-            region.depth + 1
-        ))
-    end
+
     return true
 end
 
-"Called once a mirror's source is fully expanded, to mirror it onto the rest of the region"
-function finish_mirror!(run_state::RunState{N}, mirror::RunMirror{N}) where {N}
-    # Pixel mirrors copy the source once its Ops have run, so they're a leaf after the source's leaves.
-    if !mirror.only_layout
-        push!(run_state.found_leaves, RunMirrorCopy{N}(mirror.min, mirror.max, mirror.axes, mirror.source_high_axes))
-        return nothing
+
+"
+Rounds the `in_sizes` to integers which add up to `total`,
+  using the largest-remainder method with random tie-breaks.
+
+The input size array is modified in the process, to avoid allocating an internal buffer.
+"
+function round_sizes!(out_sizes::Vector{Int}, in_sizes::Vector{Float64},
+                      total::Int, rng::PRNG)
+    @markovjunior_assert(minimum(in_sizes) >= -1e-6)
+
+    # Floor each size into the output array, and keep the remainder in the input array.
+    resize!(out_sizes, length(in_sizes))
+    for i in 1:length(in_sizes)
+        out_sizes[i] = floor(Int, in_sizes[i])
+        in_sizes[i] -= out_sizes[i]
     end
 
-    # Layout mirrors copy the source's leaves onto each other part of the region,
-    #   where each part is the reflection along a different subset of the axes.
-    (source_min, source_max) = mirror_source(mirror.min, mirror.max, mirror.axes, mirror.source_high_axes)
-    reflect(axis, pos) = mirror.min[axis] + mirror.max[axis] - pos
-    last_source_leaf_index = length(run_state.found_leaves)
-    reflected_axes = mirror.axes
-    while !iszero(reflected_axes)
-        for leaf_i in mirror.first_leaf_index:last_source_leaf_index
-            leaf = run_state.found_leaves[leaf_i]
-            (leaf_min, leaf_max) = (leaf.min, leaf.max) # Type-stable even though `leaf` is a Union
-
-            # Reflect the leaf, then cut off any part that overlaps the source (e.g. a middle slice).
-            new_min = CellIdx{N}() do axis
-                if !has_axis(reflected_axes, axis)
-                    leaf_min[axis]
-                elseif has_axis(mirror.source_high_axes, axis)
-                    reflect(axis, leaf_max[axis])
-                else
-                    max(reflect(axis, leaf_max[axis]), source_max[axis] + one(Int32))
+    # Apply remainders as necessary to reach the `total` size.
+    remaining_spaces::Int = total - sum(out_sizes)
+    for _ in 1:remaining_spaces
+        # Get the largest remainder(s).
+        # Reservoir sampling allows us to randomly pick among them
+        #   without building an explicit list of options.
+        best_i::Int = 0
+        best_count::Int = 0
+        best_value::Float64 = -Inf
+        for (i, remainder) in enumerate(in_sizes)
+            if remainder > best_value
+                (best_i, best_value, best_count) = (i, remainder, 1)
+            elseif remainder == best_value
+                best_count += 1
+                if rand(rng, 1:best_count) == 1
+                    best_i = i
                 end
-            end
-            new_max = CellIdx{N}() do axis
-                if !has_axis(reflected_axes, axis)
-                    leaf_max[axis]
-                elseif has_axis(mirror.source_high_axes, axis)
-                    min(reflect(axis, leaf_min[axis]), source_min[axis] - one(Int32))
-                else
-                    reflect(axis, leaf_min[axis])
-                end
-            end
-
-            # Only the layout is reflected, not the pixels, so a normal leaf just moves.
-            # A pixel mirror's source side is part of the layout though, so it gets reflected.
-            if all(axis -> new_min[axis] <= new_max[axis], 1:N)
-                push!(run_state.found_leaves, if leaf isa RunMirrorCopy
-                    RunMirrorCopy{N}(new_min, new_max, leaf.axes, leaf.flipped_axes ⊻ reflected_axes)
-                else
-                    RunLeaf{N}(leaf.symbol_index, leaf.rule_index, new_min, new_max)
-                end)
             end
         end
 
-        # Move on to the next subset of the axes.
-        reflected_axes = (reflected_axes - one(UInt32)) & mirror.axes
+        # Apply the remainder.
+        out_sizes[best_i] += 1
+        in_sizes[best_i] = -Inf # Guaranteed to never be an option in future iterations
     end
 
     return nothing
 end
 
-"Copies a pixel mirror's source onto the rest of its region, returning whether any pixels changed"
-function copy_mirror!(algo::MarkovAlgorithm, algo_state::AlgoState,
-                      grid::CellGrid{N}, mirror_copy::RunMirrorCopy{N},
-                      biases::Tuple, bias_states::Tuple)::Bool where {N}
-    (source_min, source_max) = mirror_source(mirror_copy.min, mirror_copy.max,
-                                            mirror_copy.axes, mirror_copy.flipped_axes)
+"
+Pushes a run of new sibling nodes onto the grammar's DFS stack (used in phase 1 of execution).
 
-    # The biases need to know what changed, so remember the pixels from before.
-    box_ranges = ntuple(axis -> mirror_copy.min[axis]:mirror_copy.max[axis], Val(N))
-    previous_pixels::Optional{Array{UInt8, N}} = if isempty(biases)
-        nothing
-    else
-        markov_allocator_acquire_array(algo_state.allocator, length.(box_ranges), UInt8)
-    end
-    try
-        if exists(previous_pixels)
-            previous_pixels .= @view grid[box_ranges...]
+The children are to be laid out along axis `axis` through the current region,
+   with their lengths pulled from the buffer `ctx.run_state.child_lengths`.
+Child order can be conditionally reversed too.
+
+The symbol representing each child's type is given implicitly,
+  through the lambda `get_symbol_index(child_i)`.
+
+Note that children are not pushed to the stack if their size is 0.
+"
+function push_children!(ctx::RunRegionExpansion{N}, axis::Int, reversed::Bool, get_symbol_index) where {N}
+    next_pos::Int32 = reversed ? ctx.region.min[axis] : ctx.region.max[axis]
+    for child_i in length(ctx.run_state.child_lengths):-1:1
+        len = ctx.run_state.child_lengths[child_i]
+        if len < 1
+            continue
         end
 
-        # Pixels outside the source get reflected into it.
-        changed = false
-        for pos::CellIdx{N} in mirror_copy.min:mirror_copy.max
-            source_pos = CellIdx{N}() do axis
-                if (pos[axis] < source_min[axis]) || (pos[axis] > source_max[axis])
-                    mirror_copy.min[axis] + mirror_copy.max[axis] - pos[axis]
+        (child_start, child_end) = convert.(Ref(Int32),
+            if reversed
+                (next_pos,
+                 next_pos + len - 1)
+            else
+                (next_pos - len + 1,
+                 next_pos)
+            end
+        )
+        next_pos = reversed ? (child_end + one(Int32)) : (child_start - one(Int32))
+
+        child_min = CellIdx{N}() do other_axis
+            if other_axis == axis
+                child_start
+            else
+                ctx.region.min[other_axis]
+            end
+        end
+        child_max = CellIdx{N}() do other_axis
+            if other_axis == axis
+                child_end
+            else
+                ctx.region.max[other_axis]
+            end
+        end
+
+        push!(ctx.run_state.pending_depth_first, RunRegion{N}(
+            get_symbol_index(child_i),
+            child_min, child_max,
+            ctx.region.depth + 1
+        ))
+    end
+
+    return nothing
+end
+
+"
+Pushes child nodes within the current region for a 'core' box, and surrounding 'shells'.
+
+If a shell is size-0 (because the core goes all the way to the edge on one axis),
+  it is skipped.
+Shell edges and corners go to the faces along the lowest axis (so X shells tend to be largest).
+"
+function push_shell!(ctx::RunRegionExpansion{N},
+                     core_min::CellIdx{N}, core_max::CellIdx{N},
+                     shell_symbol_index::Int,
+                     face_overrides::Vector{DefFaceOverride},
+                     core_symbol_index::Int) where {N}
+    # Define our standard for indexing data by face.
+    FACE_COUNT = N * 2
+    face_idx(axis::Integer, is_min_side::Bool)::Int = (2 * convert(Int, axis)) - convert(Int, is_min_side)
+
+    # Get the node name ("symbol") for each shell face -- by default all the same.
+    face_symbol_indices = ctx.run_state.shell_face_symbol_indices
+    resize!(face_symbol_indices, FACE_COUNT)
+    fill!(face_symbol_indices, shell_symbol_index)
+    for face in face_overrides
+        axis_data = eval_axis(face.face, ctx)
+        if isnothing(axis_data)
+            continue
+        end
+
+        (axis, is_min_side) = axis_data
+        face_symbol_indices[face_idx(axis, is_min_side)] = face.symbol_index
+    end
+
+    # Push in reverse order, so that the faces get expanded before the core.
+    push!(ctx.run_state.pending_depth_first, RunRegion{N}(
+        core_symbol_index,
+        core_min, core_max,
+        ctx.region.depth + 1
+    ))
+    # Priority goes to earlier axes when splitting up the shell -- for each shell face,
+    #   earlier axes sit inside the core bounds and later axes spread across the whole region.
+    axis_range_on_face(face, axis)::NTuple{2, Int32} = if axis < face
+        (core_min[axis], core_max[axis])
+    else
+        (ctx.region.min[axis], ctx.region.max[axis])
+    end
+    for face_axis in N:-1:1
+        for is_max_side in (true, false)
+            symbol_index = face_symbol_indices[face_idx(face_axis, !is_max_side)]
+
+            face_min = CellIdx{N}() do axis
+                if axis != face_axis
+                    axis_range_on_face(face_axis, axis)[1]
+                elseif is_max_side
+                    core_max[axis] + one(Int32)
                 else
-                    pos[axis]
+                    ctx.region.min[axis]
                 end
             end
-            if grid[pos] != grid[source_pos]
-                grid[pos] = grid[source_pos]
-                changed = true
+            face_max = CellIdx{N}() do axis
+                if axis != face_axis
+                    axis_range_on_face(face_axis, axis)[2]
+                elseif is_max_side
+                    ctx.region.max[axis]
+                else
+                    core_min[axis] - one(Int32)
+                end
+            end
+
+            if face_min[face_axis] <= face_max[face_axis]
+                push!(ctx.run_state.pending_depth_first, RunRegion{N}(
+                    symbol_index,
+                    face_min, face_max,
+                    ctx.region.depth + 1
+                ))
             end
         end
+    end
 
-        if changed && exists(previous_pixels)
-            markov_opbias_update_all!(biases, bias_states, algo, algo_state,
-                                      BoxI{N}(min=mirror_copy.min, max=mirror_copy.max), previous_pixels)
+    return nothing
+end
+
+"
+Gets the source part of a mirrored region: along each mirrored axis, the low or high half.
+Rounded up so it includes any middle slice.
+"
+function mirror_source(min::CellIdx{N}, max::CellIdx{N},
+                       mirrored_axes::UInt32, source_high_axes::UInt32
+                      )::Tuple{CellIdx{N}, CellIdx{N}} where {N}
+    total_size = max - min + Int32(1)
+    larger_half_size = CellIdx{N}(i -> cld(total_size[i], Int32(2)))
+
+    return (
+        CellIdx{N}() do a
+            if has_axis(mirrored_axes, a) && has_axis(source_high_axes, a)
+                max[a] - larger_half_size[a] + one(Int32)
+            else
+                min[a]
+            end
+        end,
+        CellIdx{N}() do a
+            if has_axis(mirrored_axes, a) && !has_axis(source_high_axes, a)
+                min[a] + larger_half_size[a] - one(Int32)
+            else
+                max[a]
+            end
         end
-        return changed
-    finally
-        if exists(previous_pixels)
-            markov_allocator_release_array(algo_state.allocator, previous_pixels)
+    )
+end
+mirror_source(rmc::RunMirrorCopy) = mirror_source(rmc.min, rmc.max, rmc.axes, rmc.flipped_axes)
+
+"Applies a mirror op after its source region is finished, during the first grammar phase (layout)"
+function finish_mirror!(run_state::RunState{N}, mirror::RunMirror{N}) where {N}
+    # Pixel mirrors are leaf-like ops, running in a later phase.
+    if !mirror.only_layout
+        push!(run_state.found_leaves, RunMirrorCopy{N}(
+            mirror.min, mirror.max,
+            mirror.axes, mirror.source_high_axes
+        ))
+        return nothing
+    end
+
+    # Layout mirrors copy all leaf nodes from the source-half to the destination-half.
+    # Mirrored axes are unfolded one at a time,
+    #  each one duplicating *every* leaf gathered so far in this process.
+
+    (source_min, source_max) = mirror_source(mirror.min, mirror.max,
+                                             mirror.axes, mirror.source_high_axes)
+    reflect_across_region(axis, pos) = mirror.min[axis] + mirror.max[axis] - pos
+
+    for axis in 1:N
+        if !has_axis(mirror.axes, axis)
+            continue
+        end
+        axis_bit::UInt32 = one(UInt32) << (axis - 1)
+        is_source_high::Bool = has_axis(mirror.source_high_axes, axis)
+
+        # Don't reflect the copies made along this same axis.
+        last_leaf_index::Int = length(run_state.found_leaves)
+        for leaf_i in mirror.first_leaf_index:last_leaf_index
+            leaf = run_state.found_leaves[leaf_i]
+            (leaf_min, leaf_max) = (leaf.min, leaf.max) # Type-stable even though `leaf` is a Union
+
+            # Find the coordinates of the reflected leaf.
+            # For regions of odd length, exclude the shared middle-slice between source and dest.
+            new_axis_min = reflect_across_region(axis, leaf_max[axis])
+            new_axis_max = reflect_across_region(axis, leaf_min[axis])
+            if is_source_high
+                new_axis_max = min(new_axis_max, source_min[axis] - one(Int32))
+            else
+                new_axis_min = max(new_axis_min, source_max[axis] + one(Int32))
+            end
+            if new_axis_min > new_axis_max # Was the leaf 1-wide?
+                continue
+            end
+            new_min = CellIdx{N}(a -> (a == axis) ? new_axis_min : leaf_min[a])
+            new_max = CellIdx{N}(a -> (a == axis) ? new_axis_max : leaf_max[a])
+
+            # Recreate a mirrored version of this leaf.
+            push!(run_state.found_leaves, if leaf isa RunMirrorCopy
+                RunMirrorCopy{N}(new_min, new_max, leaf.axes, leaf.flipped_axes ⊻ axis_bit)
+            else
+                RunLeaf{N}(leaf.symbol_index, leaf.rule_index, new_min, new_max)
+            end)
         end
     end
+
+    return nothing
 end
 
 
 ##################
 #  DSL
 
-dsl_format_symbol(op::MarkovOpGrammar, i::Int) = if i == UNTOUCHED_SYMBOL_INDEX
-    "_"
-else
-    string(op.symbols[i])
-end
-dsl_format_child(op::MarkovOpGrammar, c::DefChild; per_copy::Bool = false) = string(
-    dsl_format_symbol(op, c.symbol_index),
+
+##  Helpers  ##
+
+"Checks if a node weighted-size expression is equivalent to the default one"
+is_default_weight(w::CalcProgram) = calc_is_constant(w) && (calc_constant_value(w) == 1)
+
+"Extracts the string of a node name, by its index in the `@grammar` Op"
+dsl_format_symbol(op::MarkovOpGrammar, i::Int) = string(op.symbols[i])
+
+"Stringifies a single child node within some production rule"
+function dsl_format_child(op::MarkovOpGrammar, c::DefChild; per_copy::Bool = false)
+    sym =  dsl_format_symbol(op, c.symbol_index)
     if c.is_weight && !per_copy && is_default_weight(c.size)
-        "" # A bare child has a weight of 1
+        return sym
     else
-        "($(c.is_weight ? "w=" : "")$(per_copy ? "each" : "")(" * string(c.size) * "))"
+        size_expr = tuple(
+            c.is_weight ? "w=" : "",
+            per_copy ? "each" : "",
+            "(", c.size, ")"
+        )
+        return "$sym($(size_expr...))"
     end
-)
-dsl_format_faces(op::MarkovOpGrammar, faces::Vector{DefFaceOverride}) = string(
-    (", ($(f.face)) => $(dsl_format_symbol(op, f.symbol_index))" for f in faces)...
-)
-"Formats one value per axis (as a list), or one value for all of them"
-dsl_format_per_axis(values::Vector, is_list::Bool) = if is_list
-    string("[", iter_join(Iterators.map(dsl_format_value, values), ", ")..., "]")
-else
-    dsl_format_value(values[1])
 end
+
+"Builds an iterable to stringify a set of per-face overrides, e.g. for `inset`"
+dsl_format_face_overrides(op::MarkovOpGrammar, faces::Vector{DefFaceOverride}) = iter_join(
+    ("($(f.face)) => $(dsl_format_symbol(op, f.symbol_index))"
+       for f in faces),
+    ", "
+)
+
+"Builds an iterable to stringify a list -- or a single-element which broadcasts as the list"
+dsl_format_list_or_singleton(values, is_list::Bool) = if is_list
+    tuple("[", iter_join(values, ", ")..., "]")
+else
+    tuple(first(values))
+end
+
+"Stringifies various calculator expression bits"
 dsl_format_value(c::CalcProgram) = "($c)"
 dsl_format_value(a::DefInsetAmount) = if isnothing(a.max)
     "($(a.min))"
 else
     "[($(a.min)), ($(a.max))]"
 end
-dsl_format_production(op::MarkovOpGrammar, p::ProdSplit) = string(
-    "split((", p.axis, "), ",
-    iter_join(Iterators.map(c -> dsl_format_child(op, c), p.children), ", ")...,
-    ")"
-)
-dsl_format_production(op::MarkovOpGrammar, p::ProdRepeat) = string(
-    "repeat((", p.axis, "), ", dsl_format_child(op, p.repeated_child; per_copy=p.eval_child_size_per_copy),
+
+
+##  Production rules  ##
+
+dsl_format_production(op::MarkovOpGrammar, p::ProdSplit) = string("split(",
+    "(", p.axis, "), ",
+    iter_join(
+        (dsl_format_child(op, c) for c in p.children),
+        ","
+    )...,
+")" )
+
+dsl_format_production(op::MarkovOpGrammar, p::ProdRepeat) = string("repeat(",
+    "(", p.axis, "), ",
+    dsl_format_child(op, p.repeated_child; per_copy=p.eval_child_size_per_copy),
     if isnothing(p.separator)
-        ""
+        ()
     else
-        string(", ", dsl_format_child(op, p.separator; per_copy=p.eval_separator_size_per_copy))
-    end,
+        (", ", dsl_format_child(op, p.separator; per_copy=p.eval_separator_size_per_copy))
+    end...,
+
     if p.leftover.mode == DefRepeatLeftoverMode.stretch
         ""
     elseif p.leftover.mode in LEFTOVER_CHILD_MODES
@@ -1331,42 +1472,44 @@ dsl_format_production(op::MarkovOpGrammar, p::ProdRepeat) = string(
     else
         "; leftover=$(p.leftover.mode)"
     end,
-    ")"
-)
-dsl_format_production(op::MarkovOpGrammar, p::ProdInset) = string(
-    "inset(",
-    dsl_format_per_axis(p.amounts, p.per_axis),
+")" )
+
+dsl_format_production(op::MarkovOpGrammar, p::ProdInset) = string("inset(",
+    dsl_format_list_or_singleton(
+        Iterators.map(dsl_format_value, p.amounts),
+        p.per_axis
+    )...,
     ", ", dsl_format_symbol(op, p.shell_symbol_index),
     ", ", dsl_format_symbol(op, p.core_symbol_index),
-    dsl_format_faces(op, p.shell_face_overrides),
-    ")"
-)
-dsl_format_production(op::MarkovOpGrammar, p::ProdPlace) = string(
-    "place(",
+    ", ", dsl_format_face_overrides(op, p.shell_face_overrides)...,
+")" )
+dsl_format_production(op::MarkovOpGrammar, p::ProdPlace) = string("place(",
     dsl_format(p.box),
     ", ", dsl_format_symbol(op, p.inner_symbol_index),
     ", ", dsl_format_symbol(op, p.outer_symbol_index),
-    dsl_format_faces(op, p.shell_face_overrides),
-    ")"
-)
-dsl_format_production(op::MarkovOpGrammar, p::ProdMirror) = string(
-    "mirror(",
-    dsl_format_per_axis(p.axes, true),
+    ", ", dsl_format_face_overrides(op, p.shell_face_overrides)...,
+")" )
+
+dsl_format_production(op::MarkovOpGrammar, p::ProdMirror) = string("mirror(",
+    dsl_format_list_or_singleton(
+        Iterators.map(dsl_format_value, p.axes),
+        true
+    )...,
     ", ", dsl_format_symbol(op, p.symbol_index),
     p.only_layout ? ", layout" : "",
-    ")"
-)
+")" )
+
 dsl_format_production(op::MarkovOpGrammar, p::ProdRename) = dsl_format_symbol(op, p.symbol_index)
 dsl_format_production(op::MarkovOpGrammar, p::ProdColor) = "'$(dsl_format(p.color))'"
-dsl_format_production(op::MarkovOpGrammar, p::ProdBlock) =
-    dsl_format_rewrite_md_array(dsl_format_rewrite_dest, p.block)
+dsl_format_production(op::MarkovOpGrammar, p::ProdBlock) = dsl_format_rewrite_md_array(dsl_format_rewrite_dest, p.block)
 dsl_format_production(op::MarkovOpGrammar, p::ProdOps) = string(
     "begin\n        ",
     iter_join(Iterators.map(dsl_format, p.ops), "\n        ")...,
     "\n    end"
 )
 
-is_default_weight(w::CalcProgram) = calc_is_constant(w) && (calc_constant_value(w) == 1)
+
+##  Top-level  ##
 
 dsl_format_rule(op::MarkovOpGrammar, symbol_index::Int, rule::DefRule) = string(
     op.symbols[symbol_index],
@@ -1390,20 +1533,33 @@ dsl_format(op::MarkovOpGrammar) = string(
 )
 
 
-"Finds the index of a symbol, or `UNTOUCHED_SYMBOL_INDEX` for `_`"
-function parse_symbol(inputs::MacroParserInputs, loc, expr, symbol_lookup::Dict{Symbol, Int})::Int
-    if expr == :_
-        return UNTOUCHED_SYMBOL_INDEX
-    elseif !isa(expr, Symbol)
-        raise_parse_error(loc, inputs, "Expected a symbol (or `_`); got `", expr, "`")
+#############
+#  Parsing
+
+##  Helpers  ##
+
+"Finds a symbol in the given lookup; failure throws a standard parsing error"
+function parse_symbol(inputs::MacroParserInputs, loc, expr,
+                      symbol_lookup::Dict{Symbol, Int}
+                     )::Int
+    if !isa(expr, Symbol)
+        raise_parse_error(loc, inputs,
+            "Expected a symbol (or `_`); got `", expr, "`"
+        )
     elseif !haskey(symbol_lookup, expr)
-        raise_parse_error(loc, inputs, "Unknown symbol `", expr, "`; every symbol needs at least one rule")
+        raise_parse_error(loc, inputs,
+            "Unknown symbol `", expr,
+            "`; either a typo or you forgot to provide rules for it"
+        )
     else
         return symbol_lookup[expr]
     end
 end
 
-"Parses a child like `Room` or `Room()` (a weight of 1), `Room(3)`, or `Room(w=2)`"
+"
+Parses a child node expression, like `Room` or `Wall(3)` or `Gap(w=2)`.
+If your
+"
 function parse_child(inputs::MacroParserInputs, loc, expr,
                      symbol_lookup::Dict{Symbol, Int}
                      ;
@@ -1413,19 +1569,21 @@ function parse_child(inputs::MacroParserInputs, loc, expr,
     sizeExpr = nothing
     if expr isa Symbol
         nameExpr = expr
-    elseif !@capture(expr, nameExpr_()) && !@capture(expr, nameExpr_(sizeExpr_))
-        raise_parse_error(loc, inputs, "Expected a child like `Room`, `Room(3)`, or `Room(w=2)`; got `", expr, "`")
+    elseif !@capture(expr, nameExpr_()) &&
+           !@capture(expr, nameExpr_(sizeExpr_))
+    #begin
+        raise_parse_error(loc, inputs, "Expected a child like `Room`, `Wall(3)`, or `Gap(w=2)`; got `", expr, "`")
     end
     symbol_index = parse_symbol(inputs, loc, nameExpr, symbol_lookup)
 
     # Interpret the size.
-    if @capture(sizeExpr, each(__))
+    (size, is_weighted) = if @capture(sizeExpr, each(__))
         raise_parse_error(loc, inputs, "Only the children of `repeat()` can use `each(...)`; got `", expr, "`")
     elseif isnothing(sizeExpr)
         if !allow_weight
             raise_parse_error(loc, inputs, "Child `", expr, "` needs a size in pixels, like `", nameExpr, "(3)`")
         end
-        return DefChild(symbol_index, calc_compile(1, CALC_SIZE_ENV), true)
+        (calc_compile(1, CALC_SIZE_ENV), true)
     elseif Base.isexpr(sizeExpr, :kw)
         if sizeExpr.args[1] != :w
             raise_parse_error(loc, inputs, "A child's weight is written `w=...`; got `", expr, "`")
@@ -1433,28 +1591,38 @@ function parse_child(inputs::MacroParserInputs, loc, expr,
             raise_parse_error(loc, inputs, "Child `", expr, "` needs a size in pixels, not a weight")
         end
         weight = parse_markovjunior_calc(inputs, loc, sizeExpr.args[2], CALC_SIZE_ENV, "Weight")
-        return DefChild(symbol_index, weight, true)
+        (weight, true)
     else
         pixel_size = parse_markovjunior_calc(inputs, loc, sizeExpr, CALC_SIZE_ENV, "Size")
-        return DefChild(symbol_index, pixel_size, false)
+        (pixel_size, false)
     end
+
+    return DefChild(symbol_index, size, is_weighted)
 end
 
 "
-Parses a `repeat()` child like `Room(3)` or `Room(each(3:5))`,
-  returning whether its size should be evaluated once per copy
+Parses a child node expression, just like `parse_child()`,
+  but with support for `each(...)` syntax in the size (like `Room(each(3:5))`).
+
+Includes a second return value for whether the `each(...)` syntax was used.
 "
-function parse_repeat_child(inputs::MacroParserInputs, loc, expr,
-                            symbol_lookup::Dict{Symbol, Int}
-                           )::Tuple{DefChild, Bool}
+function parse_child_eachable(inputs::MacroParserInputs, loc, expr,
+                              symbol_lookup::Dict{Symbol, Int}
+                             )::Tuple{DefChild, Bool}
     nameExpr = nothing
     eachArgs = nothing
     per_copy = @capture(expr, nameExpr_(each(eachArgs__)))
+
     if per_copy
         if length(eachArgs) != 1
-            raise_parse_error(loc, inputs, "Expected `each(size)`; got `", expr.args[2], "`")
+            raise_parse_error(loc, inputs, 
+                "Expected `each(...)` to have one argument; got ", length(eachArgs), ": [\n  ",
+                iter_join(eachArgs, "\n  ")...,
+                "\n]"
+            )
+        else
+            expr = Expr(:call, nameExpr, eachArgs[1])
         end
-        expr = Expr(:call, nameExpr, eachArgs[1])
     end
 
     child = parse_child(inputs, loc, expr, symbol_lookup; allow_weight=false)
@@ -1463,30 +1631,38 @@ end
 
 "
 Separates a production's arguments into positional and keyword ones,
-  checking that the keywords are allowed and not repeated
+  checking that the keywords are allowed and not repeated.
 "
-function parse_call_args(inputs::MacroParserInputs, loc, expr::Expr,
+function parse_call_args(inputs::MacroParserInputs, loc, call_expr::Expr,
                          allowed_keywords::Tuple{Vararg{Symbol}}
                         )::Tuple{Vector{Any}, Dict{Symbol, Any}}
     positional = Any[ ]
+
     keywords = Dict{Symbol, Any}()
     function add_keyword(kw)
+        # Make sure it's actually a keyword arg.
         if !Base.isexpr(kw, :kw) || !isa(kw.args[1], Symbol)
             raise_parse_error(loc, inputs, "Expected a keyword argument like `name=value`; got `", kw, "`")
         end
-
         (name, value) = kw.args
+
+        # Make sure it's unique and allowed.
         if !in(name, allowed_keywords)
-            raise_parse_error(loc, inputs, "`", expr.args[1], "()` has no `", name, "` parameter",
-                                isempty(allowed_keywords) ? "" : string(
-                                    "; it takes ", iter_join(Iterators.map(k -> "`$k`", allowed_keywords), ", ")...
-                                ))
+            raise_parse_error(loc, inputs,
+                "`", call_expr.args[1], "()` has no `", name, "` parameter",
+                isempty(allowed_keywords) ? "" : string(
+                    "; it takes ", iter_join(Iterators.map(k -> "`$k`", allowed_keywords), ", ")...
+                )
+            )
         elseif haskey(keywords, name)
             raise_parse_error(loc, inputs, "`", name, "` is given more than once")
         end
+
         keywords[name] = value
+        return nothing
     end
-    for arg in expr.args[2:end]
+
+    for arg in call_expr.args[2:end]
         if Base.isexpr(arg, :parameters)
             foreach(add_keyword, arg.args)
         elseif Base.isexpr(arg, :kw)
@@ -1499,68 +1675,87 @@ function parse_call_args(inputs::MacroParserInputs, loc, expr::Expr,
 end
 
 "Parses face overrides like `-y => Floor`"
-function parse_faces(inputs::MacroParserInputs, loc, exprs, symbol_lookup::Dict{Symbol, Int})::Vector{DefFaceOverride}
+function parse_faces(inputs::MacroParserInputs, loc, exprs,
+                     symbol_lookup::Dict{Symbol, Int}
+                    )::Vector{DefFaceOverride}
     return map(exprs) do expr
         faceExpr = nothing
         symbolExpr = nothing
-        if !@capture(expr, faceExpr_ => symbolExpr_)
-            raise_parse_error(loc, inputs, "Expected a face like `-y => Symbol`; got `", expr, "`")
+        if @capture(expr, faceExpr_ => symbolExpr_)
+            return DefFaceOverride(
+                parse_axis(inputs, loc, faceExpr),
+                parse_symbol(inputs, loc, symbolExpr, symbol_lookup)
+            )
+        else
+            raise_parse_error(loc, inputs,
+                              "Expected something like `-y => Wall`; got `", expr, "`")
         end
-        return DefFaceOverride(
-            parse_axis(inputs, loc, faceExpr),
-            parse_symbol(inputs, loc, symbolExpr, symbol_lookup)
-        )
     end
 end
 
-"Whether the expression is a list inside a `@grammar`, written like `[a, b]` or `(a, b)`"
-is_list_expr(expr) = Base.isexpr(expr, :vect) || Base.isexpr(expr, :tuple)
+"Checks for a list and/or tuple expression"
+is_list_expr(expr)::Bool = Base.isexpr(expr, :vect) || Base.isexpr(expr, :tuple)
 
 "
-Parses either one value for every axis, or a list with one value per axis,
-  returning the values and whether it was a list
+Parses a per-axis expression -- either a singleton which is broadcasted, or an explicit list.
+Executes your own lambda `parse_value` on each individual element.
+
+If the former, returns `false` with a one-element array.
+If the latter, returns `true` with a per-axis array.
 "
-function parse_per_axis(parse_value, ::Type{T}, inputs::MacroParserInputs, loc, expr
+function parse_per_axis(parse_value, ::Type{T},
+                        inputs::MacroParserInputs, loc, expr
                        )::Tuple{Vector{T}, Bool} where {T}
-    if is_list_expr(expr)
-        return (T[ parse_value(e) for e in expr.args ], true)
+    return if is_list_expr(expr)
+        (T[ parse_value(e) for e in expr.args ], true)
     else
-        return (T[ parse_value(expr) ], false)
+        (T[ parse_value(expr) ], false)
     end
 end
 
-"Parses an axis, which is a calculation; constant axes also put a floor on the grid's dimensionality"
+"Parses a calculator expression for an axis.
+If the expression is a constant value then that value puts a floor on the algo's dimensionality.
+"
 function parse_axis(inputs::MacroParserInputs, loc, expr)::CalcProgram
     axis = parse_markovjunior_calc(inputs, loc, expr, CALC_ENV, "Axis")
+
     if calc_is_constant(axis)
         v = calc_constant_value(axis)
-        if !isa(v, Int) || iszero(v)
+        if (v isa Int) && !iszeroe(v)
+            inputs.min_dims = max(inputs.min_dims, abs(v))
+        else
             raise_parse_error(loc, inputs,
-                              "Axis should be a non-zero Int, like `x`, `-y`, or `3`; got `", expr, "` = ", v)
+                "Expected an axis value like `x`, `-y`, or `3`; got `",
+                    expr, "` = ", v
+            )
         end
-        inputs.min_dims = max(inputs.min_dims, abs(v))
     end
     return axis
 end
 
-function parse_production(inputs::MacroParserInputs, loc, expr,
-                          symbol_lookup::Dict{Symbol, Int}
-                         )::Production
-    axisExpr = nothing
-    childExprs = nothing
+
+##  Top-level  ##
+
+function parse_production_rule(inputs::MacroParserInputs, loc, expr,
+                               symbol_lookup::Dict{Symbol, Int}
+                              )::Production
+    axisExpr = nothing    # @capture local vars as part of a chain of 'if' statements
+    childExprs = nothing  #   apparently need to be declared beforehand.
+
     if expr isa Char
-        if !haskey(CELL_CODE_BY_CHAR, expr)
+        if haskey(CELL_CODE_BY_CHAR, expr)
+            return ProdColor(CELL_CODE_BY_CHAR[expr])
+        else
             raise_parse_error(loc, inputs, "Unsupported color value '", expr, "'")
         end
-        return ProdColor(CELL_CODE_BY_CHAR[expr])
-    elseif expr == :_
-        return ProdRename(UNTOUCHED_SYMBOL_INDEX)
     elseif expr isa Symbol
         return ProdRename(parse_symbol(inputs, loc, expr, symbol_lookup))
     elseif @capture(expr, split(axisExpr_, childExprs__))
         if isempty(childExprs)
-            raise_parse_error(loc, inputs, "Expected `split(axis, children...)` with at least one child; got `",
-                                expr, "`")
+            raise_parse_error(loc, inputs,
+                "Expected `split(axis, children...)` with at least one child; got `",
+                expr, "`"
+            )
         end
         return ProdSplit(
             parse_axis(inputs, loc, axisExpr),
@@ -1572,16 +1767,21 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
     elseif @capture(expr, repeat(__))
         (args, keywords) = parse_call_args(inputs, loc, expr, (:leftover, ))
         if !in(length(args), 2:3)
-            raise_parse_error(loc, inputs, "Expected `repeat(axis, DefChild(size)[, Separator(size)][; leftover=...])`",
-                                "; got `", expr, "`")
+            raise_parse_error(loc, inputs,
+                "Expected `repeat(axis, DefChild(size)[, Separator(size)][; leftover=...])`",
+                "; got `", expr, "`"
+            )
         end
-        (child, eval_child_size_per_copy) = parse_repeat_child(inputs, loc, args[2], symbol_lookup)
+
+        (child, eval_child_size_per_copy) = parse_child_eachable(inputs, loc, args[2],
+                                                                 symbol_lookup)
         (separator, eval_separator_size_per_copy) = if length(args) >= 3
-            parse_repeat_child(inputs, loc, args[3], symbol_lookup)
+            parse_child_eachable(inputs, loc, args[3], symbol_lookup)
         else
             (nothing, false)
         end
 
+        # Extract the leftover expression, if one exists.
         leftover_expr = get(keywords, :leftover, :stretch)
         leftoverMode = nothing
         leftoverSymbol = nothing
@@ -1590,13 +1790,16 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
         elseif @capture(leftover_expr, leftoverMode_Symbol(leftoverSymbol_))
             tryparse(E_DefRepeatLeftoverMode, leftoverMode)
         else
-            nothing
+            nothing # Invalid format; throw an error in a few lines
         end
-        # Note that the modes which add a child must name it, and the others must not.
-        leftover_has_child = leftover_mode in LEFTOVER_CHILD_MODES
+
+        # Parse the leftover expression.
+        leftover_has_child::Bool = leftover_mode in LEFTOVER_CHILD_MODES
         if isnothing(leftover_mode) || (leftover_has_child != exists(leftoverSymbol))
-            raise_parse_error(loc, inputs, "Expected `leftover=` to be `stretch`, `spread`, `before(Symbol)`, ",
-                                "`after(Symbol)`, or `around(Symbol)`; got `", leftover_expr, "`")
+            raise_parse_error(loc, inputs,
+                "Expected `leftover=` to be `stretch`, `spread`, `before(Symbol)`, ",
+                "`after(Symbol)`, or `around(Symbol)`; got `", leftover_expr, "`"
+            )
         end
         leftover = DefRepeatLeftover(
             leftover_mode,
@@ -1607,7 +1810,7 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
             end
         )
         if (leftover.mode == DefRepeatLeftoverMode.spread) && isnothing(separator)
-            raise_parse_error(loc, inputs, "`leftover=spread` grows the separators, so it needs a separator")
+            raise_parse_error(loc, inputs, "`leftover=spread` mode requires a separator symbol")
         end
 
         return ProdRepeat(
@@ -1617,17 +1820,28 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
             leftover
         )
     elseif @capture(expr, inset(__))
+        # Extract the arguments.
         (args, _) = parse_call_args(inputs, loc, expr, ())
         if length(args) < 3
-            raise_parse_error(loc, inputs, "Expected `inset(amount, Shell, Core, faces...)`; got `", expr, "`")
+            raise_parse_error(loc, inputs,
+                "Expected `inset(amount, Shell, Core, faces...)`; got only ",
+                length(args), " parameters"
+            )
         end
+
+        # Parse the inset amounts.
+        # Each axis can have one value or a tuple of (min, max).
         parse_amount(a) = parse_markovjunior_calc(inputs, loc, a, CALC_ENV, "Inset amount")
         (amounts, per_axis) = parse_per_axis(DefInsetAmount, inputs, loc, args[1]) do a
-            if is_list_expr(a) && (length(a.args) == 2)
-                DefInsetAmount(parse_amount(a.args[1]), parse_amount(a.args[2]))
-            elseif is_list_expr(a)
-                raise_parse_error(loc, inputs, "Expected an inset amount, or a `[low, high]` pair of them; got `",
-                                    a, "`")
+            if is_list_expr(a)
+                if length(a.args) == 2
+                    DefInsetAmount(parse_amount(a.args[1]), parse_amount(a.args[2]))
+                else
+                    raise_parse_error(loc, inputs,
+                        "Expected an inset amount or `[low, high]` pair of them; got `",
+                        a, "`"
+                    )
+                end
             else
                 DefInsetAmount(parse_amount(a), nothing)
             end
@@ -1635,6 +1849,7 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
         if isempty(amounts)
             raise_parse_error(loc, inputs, "`inset()` needs an amount")
         end
+
         return ProdInset(
             amounts, per_axis,
             parse_symbol(inputs, loc, args[2], symbol_lookup),
@@ -1642,10 +1857,12 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
             parse_faces(inputs, loc, args[4:end], symbol_lookup)
         )
     elseif @capture(expr, place(__))
+        # Extract the arguments.
         (args, _) = parse_call_args(inputs, loc, expr, ())
         if length(args) < 3
             raise_parse_error(loc, inputs, "Expected `place(box, Inner, Outer, faces...)`; got `", expr, "`")
         end
+
         return ProdPlace(
             parse_markovjunior_calc_box(inputs, loc, args[1], CALC_BOX_ENV),
             parse_symbol(inputs, loc, args[2], symbol_lookup),
@@ -1657,12 +1874,14 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
         if !in(length(args), 2:3) || ((length(args) == 3) && (args[3] != :layout))
             raise_parse_error(loc, inputs, "Expected `mirror(axes, Source[, layout])`; got `", expr, "`")
         end
+
         (axes, axes_is_list) = parse_per_axis(CalcProgram, inputs, loc, args[1]) do a
             parse_axis(inputs, loc, a)
         end
         if isempty(axes)
             raise_parse_error(loc, inputs, "`mirror()` needs at least one axis")
         end
+
         return ProdMirror(
             axes,
             parse_symbol(inputs, loc, args[2], symbol_lookup),
@@ -1680,8 +1899,10 @@ function parse_production(inputs::MacroParserInputs, loc, expr,
         return ProdOps(ops)
     else
         raise_parse_error(loc, inputs,
-                          "Expected `split()`, `repeat()`, `inset()`, `place()`, `mirror()`, another symbol, a 'C' color, `_`, ",
-                            "a `[ ... ]` block, or Ops; got `", expr, "`")
+            "Expected `split()`, `repeat()`, `inset()`, `place()`, `mirror()`, ",
+            "another symbol, a 'C' color, `_`, a `[ ... ]` block, or Ops; got `",
+            expr, "`"
+        )
     end
 end
 
@@ -1697,9 +1918,9 @@ function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInp
     rules_expr = rules_expr[1]
 
     # Find every rule's symbol first, so rules can refer to symbols that are defined later.
-    # The root symbol always comes first, wherever its rules are.
-    symbols = Symbol[ ROOT_SYMBOL ]
-    symbol_lookup = Dict{Symbol, Int}(ROOT_SYMBOL => 1)
+    # The root symbol always comes first, wherever its rules are, followed by the built-in `_`.
+    symbols = Symbol[ ROOT_SYMBOL, UNTOUCHED_SYMBOL ]
+    symbol_lookup = Dict{Symbol, Int}(ROOT_SYMBOL => 1, UNTOUCHED_SYMBOL => UNTOUCHED_SYMBOL_INDEX)
     rule_sources = Tuple{Any, Int, Any, Any}[ ] # Location, symbol index, guard, and right-hand side
     parse_markovjunior_block(rules_expr.args) do rule_loc, line
         rule_loc = something(rule_loc, loc)
@@ -1724,7 +1945,7 @@ function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInp
                                   "Expected a symbol, optionally with a guard like `Room(size_min() > 3)`; got `",
                                     lhsExpr, "`")
             end
-            if nameExpr == :_
+            if nameExpr == UNTOUCHED_SYMBOL
                 raise_parse_error(rule_loc, inputs, "`_` means 'leave untouched', and can't have rules")
             end
 
@@ -1771,7 +1992,7 @@ function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInp
                 end
 
                 weight = parse_markovjunior_calc(inputs, rule_loc, weight_expr, CALC_ENV, "Weight")
-                production = parse_production(inputs, rule_loc, productionExpr, symbol_lookup)
+                production = parse_production_rule(inputs, rule_loc, productionExpr, symbol_lookup)
                 push!(rules[symbol_index], DefRule(guard, weight, production))
             end
         end

@@ -25,8 +25,7 @@ This file is for **writing algorithms**. Other files, read only when needed:
 * [references/ipc.md](references/ipc.md): integrating the IPC executable into another program (e.g. C++/Unreal), and the named-pipe protocol.
 
 *Developing the library:*
-* [references/extending.md](references/extending.md): conventions for editing `src/`; custom Ops, Biases, Priorities.
-* [references/internals.md](references/internals.md): how the built-in Ops are implemented (the source is the authority).
+* [references/extending.md](references/extending.md): a map of `src/`, cross-file contracts (scoped Ops, run state), conventions; custom Ops, Biases, Priorities. Per-Op details are in the source docstrings.
 
 ## Where to look
 

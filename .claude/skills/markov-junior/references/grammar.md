@@ -1,7 +1,7 @@
 # `@grammar`: split grammar over the whole current grid
 
 Full docs: `docs/dsl.md` (*`@grammar`*), plus the heavily-commented `scenes/` that use it
-(`HighLevelStructure.jl`). Implementation notes are in internals.md.
+(`HighLevelStructure.jl`). Implementation details are in the docstrings of `src/op_grammar.jl`.
 
 `@grammar [inherit_biases] begin ... end`: each rule rewrites a symbol into a way of splitting up its region.
 

@@ -1,7 +1,41 @@
 # Extending MarkovJunior.jl
 
 Conventions and extension points for **modifying `src/`** or adding custom Ops, Biases and Priorities.
-For how the built-in Ops are implemented, see internals.md; for embedding the library, see julia-api.md.
+For embedding the library, see julia-api.md.
+How each built-in Op works is in the docstrings and comments of its source file, which are the authority;
+this file only covers what no single file tells you.
+
+## Where things live
+
+| Subsystem | Start reading at |
+|---|---|
+| DSL parser, `@calc` definitions, `dsl_format` | `src/dsl.jl` |
+| `AlgoState`, `markov_algo_*`, scoping helpers (`markov_opalgo_*`) | `src/algo.jl` |
+| Op / Bias interfaces, `markov_opbias_*` helpers | `src/algo_interfaces.jl` |
+| One Op each | `src/op_<name>.jl` (`@grammar` is the sub-module `OpGrammar`) |
+| Biases | `src/bias_field.jl`, `src/bias_temperature.jl` |
+| Calculator language (thresholds, boxes, grammar sizes, `@calc`) | `src/CalcInterpreter.jl`; its users are `thresholds.jl`, `boxes.jl`, `op_grammar.jl` |
+| Cell types, areas | `src/cells.jl` |
+| GUI tool, IPC server, C++ client | `src/tool_*.jl`, `src/ipc_interface.jl`, `src_cpp/` |
+
+## Scoped Ops and run state
+
+Contracts shared by `@within_box`, `@within_regions` and `@grammar`'s Op leaves, plus anything you write that runs Ops on part of the grid:
+
+* They call `markov_opalgo_on_subgrid` (algo.jl), which swaps `algo_state.grid` for a view and runs the inner Ops on it.
+  Everything size-relative inside (thresholds, `uv` boxes) is therefore relative to the view.
+* **Biases:** outer bias states are updated with the view's changes but never replaced, so `grid_generation` doesn't
+  change inside a scope. With `inherit_biases` the inner Ops get separate states, initialized on entry and cleaned up on exit.
+* **No reallocation inside a scope:** rejected at parse time via `markov_op_reallocates_grid`, and at run time via
+  `algo_state.scope_depth` (just the nesting depth).
+* **Identifying a view:** `grid_view_id` is 0 for the whole grid, gets a fresh run-wide ID on entering each scope's view,
+  and is restored on exit. `data_store` is never reset (not on reallocation, not on scope entry), so grid-dependent data
+  must be keyed by `(grid_generation, grid_view_id)`.
+* **`area`:** thresholds' `area` is `AlgoState.grid_area` (`size_prod()` normally), set via
+  `markov_opalgo_on_subgrid(...; n_cells)`. Pass `n_cells` if your view contains cells that aren't really "yours".
+
+**Calculator environments:** a new one must be built with `CalcEnvironment(...; macros = true)` to accept user `@calc`
+functions, and its evaluations must be passed `algo.calc_macros`. Reuse `CALC_AXIS_CONSTANTS` for `x y z w`.
 
 ## Conventions
 
@@ -16,6 +50,13 @@ For how the built-in Ops are implemented, see internals.md; for embedding the li
   and sum floats with plain loops or `foldl`, not Base `sum`/`prod` or Statistics `mean`/`std` (SIMD reorders them by
   vector width). Integer math is always fine. `DeterministicMath.check_determinism()` runs at precompile and load;
   `scripts/check_determinism.jl` compares whole scenes across CPU targets.
+* **The CPU float environment is enforced per run.** Each algorithm run executes inside
+  `with_standard_float_env()` (round-to-nearest, subnormals kept), because rounding mode and flush-to-zero are
+  per-thread CPU state that other tasks/native code can change. So during a run, anything that can yield to other
+  tasks (`put!`/`take!`, printing, waiting on locks) must go inside `with_outside_float_env()`; print problems with
+  `@logic_err`, never `println(stderr, ...)`. Tasks don't switch during dispatch, JIT, or GC.
+  Don't enable flush-to-zero for speed: it isn't IEEE, and x86 and ARM flush differently. No scene currently
+  produces subnormals; if a hot spot ever does, flush them in software at that spot.
 * **Ops return only `OpChangedGrid`.** Bias states are mutable and updated in place:
   Ops that change pixels call `markov_opbias_update_all!`, and Ops that own biases wrap their body in
   `markov_opbias_with_new_biases` (the states also live in `algo_state.bias_state_stack`, for cleanup).
@@ -77,7 +118,7 @@ depth_i::Int = algo_state.data_store[:my_custom_n_applications]
 It's a type-unstable `Dict{Symbol, Any}`, so always annotate what you pull out, and consider wrapping
 values in a `RefValue` so they can mutate without boxing.
 It's never reset, so grid-dependent data should be keyed by `(grid_generation, grid_view_id)`
-(see internals.md, *Run-state keying*).
+(see *Scoped Ops and run state*).
 
 ## Allocators
 
