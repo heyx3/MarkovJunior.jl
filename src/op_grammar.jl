@@ -92,9 +92,9 @@ log_error(msg...) = @logic_err("@grammar error: ", msg...)
 The built-in `_` node, which has no rules and leaves its region untouched.
 It's always in `MarkovOpGrammar.symbols`, right after `ROOT_SYMBOL`.
 "
-const UNTOUCHED_SYMBOL = :_
-"The index of `UNTOUCHED_SYMBOL` in `MarkovOpGrammar.symbols`"
-const UNTOUCHED_SYMBOL_INDEX = 2
+const NOOP_SYMBOL = :_
+"The index of `NOOP_SYMBOL` in `MarkovOpGrammar.symbols`"
+const NOOP_SYMBOL_INDEX = 2
 
 "A branch to a child node from certain production rules -- `split()`, `repeat()`, `inset()`"
 struct DefChild
@@ -124,7 +124,7 @@ const LEFTOVER_CHILD_MODES = (DefRepeatLeftoverMode.before, DefRepeatLeftoverMod
 struct DefRepeatLeftover
     mode::E_DefRepeatLeftoverMode
     # For modes that add an extra child to fill gaps,
-    #   this is that child (otherwise `UNTOUCHED_SYMBOL_INDEX`).
+    #   this is that child (otherwise `NOOP_SYMBOL_INDEX`).
     symbol_index::Int
 end
 
@@ -136,7 +136,7 @@ For rules like `inset` and `place`, specifies that a particular face against the
 struct DefFaceOverride
     # The affected face, given by magnitude and sign
     face::CalcProgram
-    # The child rule that should cover this face
+    # The symbol to use within this face
     symbol_index::Int
 end
 
@@ -228,7 +228,6 @@ end
 
 "Expands into a different symbol covering the same region (possibly the no-op symbol)"
 struct ProdRename
-    # If equal to `UNTOUCHED_SYMBOL_INDEX` then this node leaves its region unchanged.
     symbol_index::Int
 end
 
@@ -294,13 +293,15 @@ struct MarkovOpGrammar <: AbstractMarkovOp
     inherit_biases::Bool
 
     # An ordered collection of the node names within this grammar.
-    # The first one is always `ROOT_SYMBOL`, and the second is always `UNTOUCHED_SYMBOL`.
+    # The first one is always `ROOT_SYMBOL`, and the second is always `NOOP_SYMBOL`.
     symbols::Vector{Symbol}
     # For each node in 'symbols', this lists its possible production rules.
     rules::Vector{Vector{DefRule}}
 end
 "The symbol whose box covers the whole grid"
 const ROOT_SYMBOL = :ROOT
+"The index of `ROOT_SYMBOL` in `MarkovOpGrammar.symbols`"
+const ROOT_SYMBOL_INDEX = 1
 
 
 ##################
@@ -496,11 +497,15 @@ function eval_amount(p::CalcProgram, ctx::RunRegionExpansion; len::Int = 0)::Flo
     return isfinite(v) ? max(0.0, v) : 0.0
 end
 "Evaluates an axis index, returning it and whether it's reversed, or `nothing` if it's invalid"
-function eval_axis(p::CalcProgram, ctx::RunRegionExpansion{N})::Optional{Tuple{Int, Bool}} where {N}
+function eval_axis(p::CalcProgram, ctx::RunRegionExpansion{N},
+                   err_prefix::String = " Leaving the `",
+                   err_suffix::String = "` region untouched"
+                  )::Optional{Tuple{Int, Bool}} where {N}
     v = eval_calc(p, ctx, 0)
     if !isa(v, Int) || !in(abs(v), 1:N)
         log_error("Axis `", p, "` should be an Int from 1 to ", N, " (or negated); got `", v,
-                    "`. Leaving the `", ctx.op.symbols[ctx.region.symbol_index], "` region untouched")
+                    "`.",
+                    err_prefix, ctx.op.symbols[ctx.region.symbol_index], err_suffix)
         return nothing
     end
     return (abs(v), v < 0)
@@ -529,7 +534,7 @@ function markov_algo_run(op::MarkovOpGrammar,
 
         grid_size = convert(CellIdx{N}, vsize(grid))
         push!(run_state.pending_depth_first, RunRegion{N}(
-            1,   one(CellIdx{N}), grid_size,   0
+            ROOT_SYMBOL_INDEX,   one(CellIdx{N}), grid_size,   0
         ))
 
         # Keep track of any infinite-loops, for later logging.
@@ -541,7 +546,7 @@ function markov_algo_run(op::MarkovOpGrammar,
             if next isa RunMirrorEnd
                 finish_mirror!(run_state, run_state.found_mirrors[next.mirror_index])
             elseif next isa RunRegion{N}
-                if next.symbol_index == UNTOUCHED_SYMBOL_INDEX
+                if next.symbol_index == NOOP_SYMBOL_INDEX
                     # The `_` node has no rules, so there's nothing to do
                     #   (and no need to log that no rule applied).
                 elseif next.depth > MAX_DEPTH
@@ -628,7 +633,7 @@ function markov_algo_run(op::MarkovOpGrammar,
         # Phase 2: apply the trivial leaf operations, in chronological order.
         total_result::OpChangedGrid = (() -> begin
             # The biases need to know what changed, so store the pixels from before.
-            markov_allocator_with_array(algo_state.allocator, size(grid), UInt8,
+            markov_allocator_with_array(alloc, size(grid), UInt8,
                                         isempty(inherited_biases)
                                        ) do previous_pixels::Optional{Array{UInt8, N}}
                 if exists(previous_pixels)
@@ -728,7 +733,7 @@ function markov_algo_run(op::MarkovOpGrammar,
                     leaf_axis_ranges = ntuple(axis -> leaf.min[axis]:leaf.max[axis], Val(N))
 
                     # The biases need to know what changed, so remember the pixels from before.
-                    markov_allocator_with_array(algo_state.allocator, length.(leaf_axis_ranges), UInt8,
+                    markov_allocator_with_array(alloc, length.(leaf_axis_ranges), UInt8,
                                                 isempty(inherited_biases)) do previous_pixels
                         if exists(previous_pixels)
                             previous_pixels .= @view grid[leaf_axis_ranges...]
@@ -1249,7 +1254,8 @@ function push_shell!(ctx::RunRegionExpansion{N},
     resize!(face_symbol_indices, FACE_COUNT)
     fill!(face_symbol_indices, shell_symbol_index)
     for face in face_overrides
-        axis_data = eval_axis(face.face, ctx)
+        axis_data = eval_axis(face.face, ctx,
+                              " Using the default symbol for that face of the `", "` region")
         if isnothing(axis_data)
             continue
         end
@@ -1377,7 +1383,7 @@ function finish_mirror!(run_state::RunState{N}, mirror::RunMirror{N}) where {N}
             else
                 new_axis_min = max(new_axis_min, source_max[axis] + one(Int32))
             end
-            if new_axis_min > new_axis_max # Was the leaf 1-wide?
+            if new_axis_min > new_axis_max # Was the leaf 1-wide and on the middle slice?
                 continue
             end
             new_min = CellIdx{N}(a -> (a == axis) ? new_axis_min : leaf_min[a])
@@ -1452,7 +1458,7 @@ dsl_format_production(op::MarkovOpGrammar, p::ProdSplit) = string("split(",
     "(", p.axis, "), ",
     iter_join(
         (dsl_format_child(op, c) for c in p.children),
-        ","
+        ", "
     )...,
 ")" )
 
@@ -1481,13 +1487,15 @@ dsl_format_production(op::MarkovOpGrammar, p::ProdInset) = string("inset(",
     )...,
     ", ", dsl_format_symbol(op, p.shell_symbol_index),
     ", ", dsl_format_symbol(op, p.core_symbol_index),
-    ", ", dsl_format_face_overrides(op, p.shell_face_overrides)...,
+    isempty(p.shell_face_overrides) ? "" : ", ",
+      dsl_format_face_overrides(op, p.shell_face_overrides)...,
 ")" )
 dsl_format_production(op::MarkovOpGrammar, p::ProdPlace) = string("place(",
     dsl_format(p.box),
     ", ", dsl_format_symbol(op, p.inner_symbol_index),
     ", ", dsl_format_symbol(op, p.outer_symbol_index),
-    ", ", dsl_format_face_overrides(op, p.shell_face_overrides)...,
+    isempty(p.shell_face_overrides) ? "" : ", ",
+      dsl_format_face_overrides(op, p.shell_face_overrides)...,
 ")" )
 
 dsl_format_production(op::MarkovOpGrammar, p::ProdMirror) = string("mirror(",
@@ -1540,28 +1548,25 @@ dsl_format(op::MarkovOpGrammar) = string(
 
 "Finds a symbol in the given lookup; failure throws a standard parsing error"
 function parse_symbol(inputs::MacroParserInputs, loc, expr,
-                      symbol_lookup::Dict{Symbol, Int}
+                      symbol_idx_lookup::Dict{Symbol, Int}
                      )::Int
     if !isa(expr, Symbol)
         raise_parse_error(loc, inputs,
             "Expected a symbol (or `_`); got `", expr, "`"
         )
-    elseif !haskey(symbol_lookup, expr)
+    elseif !haskey(symbol_idx_lookup, expr)
         raise_parse_error(loc, inputs,
             "Unknown symbol `", expr,
             "`; either a typo or you forgot to provide rules for it"
         )
     else
-        return symbol_lookup[expr]
+        return symbol_idx_lookup[expr]
     end
 end
 
-"
-Parses a child node expression, like `Room` or `Wall(3)` or `Gap(w=2)`.
-If your
-"
+"Parses a child node expression, like `Room` or `Wall(3)` or `Gap(w=2)`"
 function parse_child(inputs::MacroParserInputs, loc, expr,
-                     symbol_lookup::Dict{Symbol, Int}
+                     symbol_idx_lookup::Dict{Symbol, Int}
                      ;
                      allow_weight::Bool)::DefChild
     # Split the name from the size.
@@ -1574,7 +1579,7 @@ function parse_child(inputs::MacroParserInputs, loc, expr,
     #begin
         raise_parse_error(loc, inputs, "Expected a child like `Room`, `Wall(3)`, or `Gap(w=2)`; got `", expr, "`")
     end
-    symbol_index = parse_symbol(inputs, loc, nameExpr, symbol_lookup)
+    symbol_index = parse_symbol(inputs, loc, nameExpr, symbol_idx_lookup)
 
     # Interpret the size.
     (size, is_weighted) = if @capture(sizeExpr, each(__))
@@ -1607,7 +1612,7 @@ Parses a child node expression, just like `parse_child()`,
 Includes a second return value for whether the `each(...)` syntax was used.
 "
 function parse_child_eachable(inputs::MacroParserInputs, loc, expr,
-                              symbol_lookup::Dict{Symbol, Int}
+                              symbol_idx_lookup::Dict{Symbol, Int}
                              )::Tuple{DefChild, Bool}
     nameExpr = nothing
     eachArgs = nothing
@@ -1625,7 +1630,7 @@ function parse_child_eachable(inputs::MacroParserInputs, loc, expr,
         end
     end
 
-    child = parse_child(inputs, loc, expr, symbol_lookup; allow_weight=false)
+    child = parse_child(inputs, loc, expr, symbol_idx_lookup; allow_weight=false)
     return (child, per_copy)
 end
 
@@ -1676,7 +1681,7 @@ end
 
 "Parses face overrides like `-y => Floor`"
 function parse_faces(inputs::MacroParserInputs, loc, exprs,
-                     symbol_lookup::Dict{Symbol, Int}
+                     symbol_idx_lookup::Dict{Symbol, Int}
                     )::Vector{DefFaceOverride}
     return map(exprs) do expr
         faceExpr = nothing
@@ -1684,7 +1689,7 @@ function parse_faces(inputs::MacroParserInputs, loc, exprs,
         if @capture(expr, faceExpr_ => symbolExpr_)
             return DefFaceOverride(
                 parse_axis(inputs, loc, faceExpr),
-                parse_symbol(inputs, loc, symbolExpr, symbol_lookup)
+                parse_symbol(inputs, loc, symbolExpr, symbol_idx_lookup)
             )
         else
             raise_parse_error(loc, inputs,
@@ -1721,7 +1726,7 @@ function parse_axis(inputs::MacroParserInputs, loc, expr)::CalcProgram
 
     if calc_is_constant(axis)
         v = calc_constant_value(axis)
-        if (v isa Int) && !iszeroe(v)
+        if (v isa Int) && !iszero(v)
             inputs.min_dims = max(inputs.min_dims, abs(v))
         else
             raise_parse_error(loc, inputs,
@@ -1737,7 +1742,7 @@ end
 ##  Top-level  ##
 
 function parse_production_rule(inputs::MacroParserInputs, loc, expr,
-                               symbol_lookup::Dict{Symbol, Int}
+                               symbol_idx_lookup::Dict{Symbol, Int}
                               )::Production
     axisExpr = nothing    # @capture local vars as part of a chain of 'if' statements
     childExprs = nothing  #   apparently need to be declared beforehand.
@@ -1749,7 +1754,7 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
             raise_parse_error(loc, inputs, "Unsupported color value '", expr, "'")
         end
     elseif expr isa Symbol
-        return ProdRename(parse_symbol(inputs, loc, expr, symbol_lookup))
+        return ProdRename(parse_symbol(inputs, loc, expr, symbol_idx_lookup))
     elseif @capture(expr, split(axisExpr_, childExprs__))
         if isempty(childExprs)
             raise_parse_error(loc, inputs,
@@ -1760,7 +1765,7 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
         return ProdSplit(
             parse_axis(inputs, loc, axisExpr),
             DefChild[
-                parse_child(inputs, loc, c, symbol_lookup; allow_weight=true)
+                parse_child(inputs, loc, c, symbol_idx_lookup; allow_weight=true)
                   for c in childExprs
             ]
         )
@@ -1768,15 +1773,15 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
         (args, keywords) = parse_call_args(inputs, loc, expr, (:leftover, ))
         if !in(length(args), 2:3)
             raise_parse_error(loc, inputs,
-                "Expected `repeat(axis, DefChild(size)[, Separator(size)][; leftover=...])`",
+                "Expected `repeat(axis, Child(size)[, Separator(size)][; leftover=...])`",
                 "; got `", expr, "`"
             )
         end
 
         (child, eval_child_size_per_copy) = parse_child_eachable(inputs, loc, args[2],
-                                                                 symbol_lookup)
+                                                                 symbol_idx_lookup)
         (separator, eval_separator_size_per_copy) = if length(args) >= 3
-            parse_child_eachable(inputs, loc, args[3], symbol_lookup)
+            parse_child_eachable(inputs, loc, args[3], symbol_idx_lookup)
         else
             (nothing, false)
         end
@@ -1804,9 +1809,9 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
         leftover = DefRepeatLeftover(
             leftover_mode,
             if leftover_has_child
-                parse_symbol(inputs, loc, leftoverSymbol, symbol_lookup)
+                parse_symbol(inputs, loc, leftoverSymbol, symbol_idx_lookup)
             else
-                UNTOUCHED_SYMBOL_INDEX
+                NOOP_SYMBOL_INDEX
             end
         )
         if (leftover.mode == DefRepeatLeftoverMode.spread) && isnothing(separator)
@@ -1852,9 +1857,9 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
 
         return ProdInset(
             amounts, per_axis,
-            parse_symbol(inputs, loc, args[2], symbol_lookup),
-            parse_symbol(inputs, loc, args[3], symbol_lookup),
-            parse_faces(inputs, loc, args[4:end], symbol_lookup)
+            parse_symbol(inputs, loc, args[2], symbol_idx_lookup),
+            parse_symbol(inputs, loc, args[3], symbol_idx_lookup),
+            parse_faces(inputs, loc, args[4:end], symbol_idx_lookup)
         )
     elseif @capture(expr, place(__))
         # Extract the arguments.
@@ -1865,9 +1870,9 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
 
         return ProdPlace(
             parse_markovjunior_calc_box(inputs, loc, args[1], CALC_BOX_ENV),
-            parse_symbol(inputs, loc, args[2], symbol_lookup),
-            parse_symbol(inputs, loc, args[3], symbol_lookup),
-            parse_faces(inputs, loc, args[4:end], symbol_lookup)
+            parse_symbol(inputs, loc, args[2], symbol_idx_lookup),
+            parse_symbol(inputs, loc, args[3], symbol_idx_lookup),
+            parse_faces(inputs, loc, args[4:end], symbol_idx_lookup)
         )
     elseif @capture(expr, mirror(__))
         (args, _) = parse_call_args(inputs, loc, expr, ())
@@ -1884,7 +1889,7 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
 
         return ProdMirror(
             axes,
-            parse_symbol(inputs, loc, args[2], symbol_lookup),
+            parse_symbol(inputs, loc, args[2], symbol_idx_lookup),
             length(args) == 3
         )
     elseif any(h -> Base.isexpr(expr, h), (:hcat, :vcat, :ncat, :vect))
@@ -1908,72 +1913,93 @@ end
 
 function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInputs,
                                loc, expr_args, expr_line)
-    # Validate.
-    args = collect(Any, expr_args)
-    inherit_biases = !isempty(args) && (args[1] == :inherit_biases)
-    rules_expr = inherit_biases ? args[2:end] : args
-    if (length(rules_expr) != 1) || !Base.isexpr(rules_expr[1], :block)
+    # Extract the different kinds of arguments and validate.
+    expr_args = collect(Any, expr_args)
+    inherit_biases::Bool = !isempty(expr_args) && (expr_args[1] == :inherit_biases)
+    if !in(length(expr_args), (1 + inherit_biases):2)
         raise_parse_error(loc, inputs, "Expected `@grammar [inherit_biases] begin ... end`")
     end
-    rules_expr = rules_expr[1]
+    rule_defs::Vector = begin
+        block = expr_args[1 + inherit_biases]
+        if Base.isexpr(block, :block)
+            block.args
+        else
+            raise_parse_error(loc, inputs, "Main grammar section must be a `begin ... end` block")
+        end
+    end
 
-    # Find every rule's symbol first, so rules can refer to symbols that are defined later.
-    # The root symbol always comes first, wherever its rules are, followed by the built-in `_`.
-    symbols = Symbol[ ROOT_SYMBOL, UNTOUCHED_SYMBOL ]
-    symbol_lookup = Dict{Symbol, Int}(ROOT_SYMBOL => 1, UNTOUCHED_SYMBOL => UNTOUCHED_SYMBOL_INDEX)
-    rule_sources = Tuple{Any, Int, Any, Any}[ ] # Location, symbol index, guard, and right-hand side
-    parse_markovjunior_block(rules_expr.args) do rule_loc, line
+    # Scan the rule definitions; extract their parts and grab all defined symbols.
+    symbol_idx_lookup = Dict{Symbol, Int}(
+        ROOT_SYMBOL => ROOT_SYMBOL_INDEX,
+        NOOP_SYMBOL => NOOP_SYMBOL_INDEX
+    )
+    symbols = [ Symbol(), Symbol() ]
+    symbols[ROOT_SYMBOL_INDEX] = ROOT_SYMBOL
+    symbols[NOOP_SYMBOL_INDEX] = NOOP_SYMBOL
+    rule_sources = Vector{@NamedTuple{loc::Any, symbol_idx::Int, guard::Any, rhs::Any}}()
+    parse_markovjunior_block(rule_defs) do rule_loc, line
         rule_loc = something(rule_loc, loc)
+
+        # First handle @calc statements -- users may keep them among our rules for convenience.
         if try_parse_markovjunior_calc!(inputs, rule_loc, line)
             return nothing
         end
 
+        # Otherwise it's a real rule, like `Node => split(...)`.
         with_parser_stacktrace(inputs, "Rule $(length(rule_sources) + 1)") do
             lhsExpr = nothing
             rhsExpr = nothing
             if !@capture(line, lhsExpr_ => rhsExpr_)
-                raise_parse_error(rule_loc, inputs, "Expected a rule like `Name => production`; got `", line, "`")
+                raise_parse_error(rule_loc, inputs,
+                                  "Expected a rule like `Name => production`; got `", line, "`")
             end
 
-            # The left side is a symbol, optionally with a guard.
+            # The left side should be `Node` or `Node(guard)`.
             nameExpr = nothing
             guardExpr = nothing
-            if lhsExpr isa Symbol
+            if @capture(lhsExpr, nameExpr_Symbol(guardExpr_))
+                # (local vars already captured)
+            elseif lhsExpr isa Symbol
                 nameExpr = lhsExpr
-            elseif !@capture(lhsExpr, nameExpr_Symbol(guardExpr_))
+            else
                 raise_parse_error(rule_loc, inputs,
-                                  "Expected a symbol, optionally with a guard like `Room(size_min() > 3)`; got `",
-                                    lhsExpr, "`")
+                    "Expected a symbol, optionally with a guard like `Room(size_min() > 3)`; got ",
+                    "`", lhsExpr, "`"
+                )
             end
-            if nameExpr == UNTOUCHED_SYMBOL
-                raise_parse_error(rule_loc, inputs, "`_` means 'leave untouched', and can't have rules")
+            if nameExpr == NOOP_SYMBOL
+                raise_parse_error(rule_loc, inputs,
+                                  "`_` is a special name which can't have custom rules")
             end
 
-            symbol_index = get!(symbol_lookup, nameExpr) do
+            # Extract this rule definition.
+            symbol_index = get!(symbol_idx_lookup, nameExpr) do
                 push!(symbols, nameExpr)
                 length(symbols)
             end
-            push!(rule_sources, (rule_loc, symbol_index, guardExpr, rhsExpr))
+            push!(rule_sources, (loc=rule_loc, symbol_idx=symbol_index, guard=guardExpr, rhs=rhsExpr))
         end
     end
-    if !any(((_, symbol_index, _, _), ) -> (symbol_index == 1), rule_sources)
-        raise_parse_error(loc, inputs, "`@grammar` needs a `", ROOT_SYMBOL, "` rule, for the whole grid")
+    if !any(r -> (r.symbol_idx == ROOT_SYMBOL_INDEX), rule_sources)
+        raise_parse_error(loc, inputs,
+                          "`@grammar` needs a `", ROOT_SYMBOL, "` rule, for the whole grid")
     end
 
-    # Parse each rule.
-    # Without inherited biases, Op leaves shouldn't be validated against the outer biases either.
-    rules = [ DefRule[ ] for _ in symbols ]
+    # Now that we have all the metadata, parse each rule.
+    # Hide the existing bias stack for the duration of this grammar,
+    #    unless 'inherit_biases' is true.
+    rules_per_symbol = [ DefRule[ ] for _ in symbols ]
     outer_bias_stack = inputs.bias_stack
     if !inherit_biases
         inputs.bias_stack = Stack{Vector{AbstractMarkovBias}}(16)
     end
     try
-        for (rule_i, (rule_loc, symbol_index, guard_expr, rhs)) in enumerate(rule_sources)
-            with_parser_stacktrace(inputs, "Rule $rule_i `$(symbols[symbol_index])`") do
-                guard = if isnothing(guard_expr)
+        for (rule_i, rule) in enumerate(rule_sources)
+            with_parser_stacktrace(inputs, "Rule $rule_i, for `$(symbols[rule.symbol_idx])`") do
+                guard = if isnothing(rule.guard)
                     nothing
                 else
-                    parse_markovjunior_calc(inputs, rule_loc, guard_expr, CALC_ENV, "Guard")
+                    parse_markovjunior_calc(inputs, rule.loc, rule.guard, CALC_ENV, "Guard")
                 end
 
                 # Separate the weight (a trailing `*N` or `/N`) from the production.
@@ -1982,25 +2008,30 @@ function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInp
                 productionExpr = nothing
                 weightExprs = nothing
                 divisorExpr = nothing
-                weight_expr = if @capture(rhs, *(productionExpr_, weightExprs__)) && !isempty(weightExprs)
-                    (length(weightExprs) == 1) ? weightExprs[1] : Expr(:call, :*, weightExprs...)
-                elseif @capture(rhs, productionExpr_ / divisorExpr_)
+                weight_expr = if @capture(rule.rhs, *(productionExpr_, weightExprs__)) && !isempty(weightExprs)
+                    if length(weightExprs) == 1
+                        weightExprs[1]
+                    else
+                        Expr(:call, :*, weightExprs...)
+                    end
+                elseif @capture(rule.rhs, productionExpr_ / divisorExpr_)
                     :( 1 / $divisorExpr )
                 else
-                    productionExpr = rhs
+                    productionExpr = rule.rhs
                     1
                 end
 
-                weight = parse_markovjunior_calc(inputs, rule_loc, weight_expr, CALC_ENV, "Weight")
-                production = parse_production_rule(inputs, rule_loc, productionExpr, symbol_lookup)
-                push!(rules[symbol_index], DefRule(guard, weight, production))
+                # Parse and store.
+                weight = parse_markovjunior_calc(inputs, rule.loc, weight_expr, CALC_ENV, "Weight")
+                production = parse_production_rule(inputs, rule.loc, productionExpr, symbol_idx_lookup)
+                push!(rules_per_symbol[rule.symbol_idx], DefRule(guard, weight, production))
             end
         end
     finally
         inputs.bias_stack = outer_bias_stack
     end
 
-    return MarkovOpGrammar(inherit_biases, symbols, rules)
+    return MarkovOpGrammar(inherit_biases, symbols, rules_per_symbol)
 end
 
 
