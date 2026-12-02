@@ -13,6 +13,54 @@ You could also think of it as defining an *animation*,
 You can turn a parsed algorithm back into a DSL string with `dsl_format(algo)`.
 However the result looks much worse than the original -- whitespace, comments and other niceties are lost!
 
+## Table of Contents
+
+- [`@markovjunior` DSL syntax](#markovjunior-dsl-syntax)
+  - [Table of Contents](#table-of-contents)
+  - [Notes about Julia](#notes-about-julia)
+  - [Grid pixels](#grid-pixels)
+  - [Parameters](#parameters)
+  - [Main Sequence](#main-sequence)
+  - [Calculations](#calculations)
+  - [`@pragma`](#pragma)
+  - [`@calc`](#calc)
+  - [`@event`](#event)
+  - [`@rewrite`](#rewrite)
+    - [Rewrite rules](#rewrite-rules)
+    - [Multiple rules](#multiple-rules)
+    - [Priority](#priority)
+    - [Threshold](#threshold)
+    - [Symmetry](#symmetry)
+    - [Bias and Weights](#bias-and-weights)
+      - [Weighted rules](#weighted-rules)
+      - [Bias: Field](#bias-field)
+      - [Bias: Solve](#bias-solve)
+      - [Bias: Temperature](#bias-temperature)
+    - [Multidimensional matches](#multidimensional-matches)
+    - [Multidimensional symmetry](#multidimensional-symmetry)
+      - [Grouping axes](#grouping-axes)
+      - [No-flipping axes](#no-flipping-axes)
+      - [Symmetry macros](#symmetry-macros)
+  - [`@fill`](#fill)
+  - [`@sequence`](#sequence)
+  - [`@within_box`](#within_box)
+  - [`@within_regions`](#within_regions)
+    - [Args](#args)
+    - [Color sets](#color-sets)
+    - [Non-square regions](#non-square-regions)
+  - [`@grammar`](#grammar)
+    - [Rule syntax](#rule-syntax)
+    - [Production rules](#production-rules)
+      - [`split()`](#split)
+      - [`repeat()`](#repeat)
+      - [`inset()`](#inset)
+      - [`place()`](#place)
+      - [`mirror()`](#mirror)
+  - [`@upscale`](#upscale)
+  - [`@downscale`](#downscale)
+  - [`@convolve`](#convolve)
+  - [`@not_animated`](#not_animated)
+
 ## Notes about Julia
 
 The DSL parser is written on top of Julia's own built-in ability to parse Julia code.
@@ -1039,140 +1087,256 @@ It's supposed to represent the total number of pixels being operated on,
 
 ## `@grammar`
 
+A "split grammar" which recursively divides the grid into named regions, forming a tree.
+The leaf nodes of this tree fill their space with a single color, a block (using Nearest sampling),
+  or a complex sequence of Ops!
+
 ````julia
-# A tower of floors, each one with walls (and maybe a door) around some rooms.
+# Sample grammar for a 2D sidescrolling space.
 @grammar begin
-    ROOT => split(y, Ground(3), Floors, Roof(0.15len))
-    Floors => repeat(y, Floor(6))
-    Floor => inset(1, Wall, Interior)
-    Wall => split(size_max_axis(), Solid, Door(1), Solid)  /2
-    Wall => Solid
+    # Split the world vertically into ground, then floors, then roof.
+    # Ground is always 3 pixels tall; roof is 15% of the total area height;
+    #   floors take everything else.
+    ROOT => split(y, Ground(3), Floors, Roof(0.15 * len))
+
+    # The Floors area splits into floors of randomized height, at least 4 pixels each.
+    Floors => repeat(y, Floor(each(4:6)))
+    # Without the 'each(...)', a random height would be chosen once and re-used for every floor!
+
+    # Each floor is an Interior surrounded on all sides by a 1-pixel wall.
+    Floor => inset(1, Solid, Interior)
+
+    # Define the colors used for different parts of the scene.
     Solid => 'N'
-    Door => 'b'
-    Interior(size_max() > 12) => split(size_max_axis(), Room(w=1:3), Interior(w=2))
-    Interior => Room
+    Empty => 'b'
+    Door => 'G'
+
+    # Each interior is usually one room; large-enough interiors might be split into several.
+    Interior                  => Room
+    Interior(size(x) > 12) => split(x,
+        # This child node has a relative size of 1-3.
+        # The below Interior has a relative size of 2,
+        #   so this Room ranges from 1/3 to 3/5 of the interior space.
+        Room(w=1:3),
+
+        # Doorway takes up exactly one pixel of the interior space.
+        # The other relatively-sized nodes do not include this 1 pixel.
+        Doorway(1),
+
+        # Interior takes up a relative size of 2,
+        #   against the Room node's randomized 1-3.
+        Interior(w=2)
+    )
+
+    # A doorway is at least 2 pixels tall, and ideally leaves some space above it for Solid.
+    Doorway => split(y,
+        Door(
+            # We define a random range of allowed heights,
+            #   then curve its distribution downward with 'curve(range, 3)'.
+            # The value '3' is an exponent (so 0-1 values would curve upwards);
+            #   most doors will have the minimum height of 2.
+            curve(2 : max(2, size(y)-1),
+                  3)
+        ),
+        Solid
+    )
+
+    # Rooms are usually filled with empty space.
+    # If they are tall enough, they sometimes have stuff hanging from the ceiling.
     Room => 'b'
-    Room => begin
-        @fill 'Y' uv(center=0.5, size=texel)
-        @rewrite Yb => YY
-    end  *3
-    Ground => [ G ; N ]
+    Room(size(y) > 3) => begin
+        # Mark the walkable bottom area of the room with Yellow.
+        @fill 'Y' pixel(min=1, size=(len, 2))
+        # Fill the rest with some hanging details.
+        @sequence ((size(x) / 4) + (0:3)) begin
+            @rewrite 1 b => N
+            @rewrite bN => NN \[ +y ]
+        end
+        # Undo the markings.
+        @rewrite Y => b
+    end  /3
+
+    # Ground consists of grass sitting on top of rock.
+    # This hard-coded 1-wide 2-tall block is stretched across every Ground region.
+    Ground => [ S ; G ]
+
+    # Roof areas are left unchanged.
     Roof => _
 end
 ````
 
-The op `@grammar [inherit_biases] begin ... end` is a *split grammar*.
-Starting with the whole grid, it recursively divides boxes into smaller boxes,
-  then paints the final boxes and runs operations within them.
+The syntax is `@grammar [inherit_biases] begin ... end`.
+Inside the block are a set of rules.
+Each rule describes how a specific node may paint its area or break down into smaller nodes:
+  `Node => production`.
 
-Each rule is `Symbol => production`. Symbols are bare names, unlike colors which are written as `'C'`.
-The box covering the whole grid is named `ROOT`, and the grammar must have at least one rule for it.
-Like any other symbol, it can have several rules anywhere in the grammar, and other rules may refer to it.
-A symbol with several rules picks one of them at random, using the weights `*N` and `/N` like rewrite rules.
-A rule may have a *guard* in parentheses on the left, e.g. `Interior(size_max() > 12)`,
-  which must be true for the rule to be picked.
-If a rule doesn't fit the box (see below), another one is picked instead;
-  if none of them work, the box is left untouched.
-Rules may be recursive, but a box nested more than 1000 rules deep (e.g. from `A => B` and `B => A`)
-  is painted magenta instead, with an error printed to `stderr`.
+Like other Ops, `@grammar` supports [calculator expressions](#calculations) --
+  random ranges, region size queries (`size(x)`, `size_max_axis()`, `size_average()`), etc.
+In some places (mentioned below) you can surround a whole expression with `each(...)`,
+  to force it to be recomputed each time it's needed.
+Special calculator values are as follows:
 
-The productions that divide a box:
+* The usual `size` operations, normally telling you the resolution of the grid,
+  now tell you the resolution of the current region within the grammar.
+* A similar group of operations named `grid_size` tell you the resolution of the whole grid.
+* `depth` counts how many rules led to this box (starting at 0 for `ROOT`).
 
-* `split(axis, children...)` splits the box along an axis into a row of children.
-* `repeat(axis, Child(size)[, Separator(size)][; leftover=...])` fits as many copies of the child as possible,
-  with a separator between each pair of copies if one is given (e.g. `repeat(x, Room(6), Wall(1))`).
-  Both sizes are in pixels.
-  Wrap a size in `each(...)` to evaluate it again for every copy, so random sizes differ from copy to copy
-    (e.g. `Room(each(4:8))`); otherwise it's evaluated once and every copy gets the same size.
-  Copies are added until the next one doesn't fit, and `leftover` says where the rest of the space goes:
-  * `stretch` (the default): the copies grow to fill it.
-  * `spread`: the separators grow instead, e.g. for evenly spaced fence posts `repeat(x, Post(1), _(4); leftover=spread)`.
-  * `before(Symbol)`, `after(Symbol)`, or `around(Symbol)`: an extra child takes it,
-      at the start, the end, or split between both ends. The symbol can be `_`.
-  It doesn't fit if not even one copy fits.
-* `inset(amount, Shell, Core, faces...)` splits the box into a shell `amount` pixels thick, and the core inside it.
-  The shell is one box per face, so a 2D box has four shell boxes.
-  The corners go to the faces along the lowest axis (e.g. the left and right walls take the full height).
-  `amount` can also be a list with a separate amount per axis, e.g. `[1, 0]`; missing axes get 0.
-  A per-axis amount can be a `[low, high]` pair, for different amounts on each side:
-    `inset([1, [0, 2]], ...)` has no shell on the top and a 2-pixel shell on the bottom.
-  It doesn't fit if the core would be empty.
-* `place(box, Inner, Outer, faces...)` covers a box inside this one with `Inner`,
-    and splits the rest into one box per face for `Outer`, exactly like `inset()`'s shell.
-  The box is written like the boxes of [`@fill`](#fill), but relative to this box,
-    and its values are calculations (see below), so they can be random or depend on the box's size:
-    `place(uv(center=[0.2:0.8, 1], size=0.4), House, Yard)` or `place(pixel(min=2, size=size_min() - 2), Room, Wall)`.
-  * `uv` values go from 0 (this box's low edge) to 1 (its high edge); `pixel` values count from 1.
-  * Like `@fill`, a value can be one number for every axis (shared by every axis, unless it's wrapped in `each(...)`)
-      or a list with one per axis, and axes past the end of a list cover the whole box.
-  * Values can also use `len`, `center`, and `texel` for their axis, as with `@fill`.
-  * The box's edges are rounded to the nearest pixel and clamped to this box.
-      If that leaves it empty, the alternative doesn't fit.
-  Faces that end up empty are skipped, so if the inner box touches an edge
-    (or covers an axis entirely), no outer box is made there.
-* `mirror(axes, Source[, layout])` expands `Source` within half of the box,
-    then mirrors it onto the other half, making the box symmetric.
-  `axes` is one axis or a list of them; with several axes, `Source` gets one corner,
-    which is mirrored into every other corner (e.g. 4-way symmetry with `[x, y]`).
-  The source is the low half along each axis, or the high half for a negative axis (like `-y`),
-    and if the length is odd it includes the middle slice.
-  * By default the source's final pixels are copied, once everything inside it has finished
-      (including its operations), so the result is exactly symmetric.
-    Anything that runs afterwards (operations in other boxes, or later in the algorithm) can still break the symmetry.
-    A `Source` of `_` mirrors whatever is already in the grid.
-  * With `layout`, only the boxes are mirrored: each box in the source is copied (reflected) onto the other side,
-      then painted and run separately. Colors match, but blocks aren't reflected,
-      and operations and random picks happen independently on each side,
-      e.g. a symmetric floor plan with different furniture in each room.
-    Copied boxes are cut short where they'd overlap the source's middle slice.
 
-`inset()` and `place()` can cover individual faces with other symbols (or `_`), written like `-y => Floor`
-  where `-y` is the face at the low end of the y axis and `y` is the one at the high end.
-  For example, `inset(1, Wall, Room, -z => Floor, z => Roof)` gives a 3D room a different floor and ceiling.
-  Any face that isn't listed gets the shell or outer symbol.
+### Rule syntax
 
-The axis is `x`, `y`, `z`, `w`, or a number, and a minus sign (like `-y`) lays the children out in reverse.
+The root node of the grid has the special name `ROOT`, and there must be at least one rule for it.
 
-Lists, such as `mirror()` axes, `inset()` amounts, and `place()` box values, can be written with brackets or parentheses:
-  `[x, -y]` and `(x, -y)` are the same.
-A list of one needs brackets (`[2]`) or a trailing comma (`(2,)`), since `(2)` is just the number 2.
+Each kind of node can have *several* rule options, which are chosen randomly.
+The random choice can be weighted by adding `*n` or `/n` at the end of a production rule
+  to make it `n` times more or less likely respectively.
 
-Each child of a `split()` is a symbol with an optional size:
-* `Room(3)` is exactly 3 pixels long.
-You can also use calculator expressions, e.g. `Room(2:4)` randomly selects 2, 3, or 4.
-* `Room` or `Room()` gives this room the space leftover after other nodes with explicit sizes have been processed.
-* If you have multiple nodes which should each take some leftover space,
-you can give them relative weightings: `Room(w=2), Hallway(w=3)`.
-  `Room` and `Room()` are short for `Room(w=1)`, and like sizes, weights can be calculations (e.g. `Room(w=1:3)`).
+Rules can be conditional on a "guard", for example `Node(size(x) > 5) => production`
+  only applies to areas that are more than 5 pixels wide on the X axis.
+If no options fit a particular region, it's left alone (a.k.a. the `_` production rule).
 
-If there are no weighted children, the explicit pixel sizes are stretched to fill the box.
-If the explicit pixel sizes are too *big*, the rule doesn't fit.
-Sizes are rounded to whole pixels in a way that always fills the box exactly.
-`_` is a child that's left untouched, e.g. `split(x, Room, _(1), Room)`.
+### Production rules
 
-The productions that end the recursion:
+The simplest rule is to replace a node with another node: `X => Y`.
+This is pointless on its own, but makes sense when it's only one option among several for node `X`.
+You can also make a fractal grammar by redirecting nodes to `ROOT`!
 
-* Another symbol, to cover the same box (e.g. `Interior => Room`).
-* A color `'C'`, which fills the box.
-* `_`, which leaves the box untouched.
-* A block of colors like `[ G ; N ]`, which is stretched over the box (written like [`@upscale`](#upscale) blocks).
-  Cells can be a color, a `{...}` set (random pick per pixel), or `_` (leave that pixel alone).
-* One operation, or a `begin ... end` block of them, which run within the box exactly like [`@within_box`](#within_box).
-  The same goes for biases, with `inherit_biases` applying to every one of these boxes.
+The next simplest rules are those which directly write to their region's pixels:
 
-The whole layout is decided first, then every color and block is painted, then the operations are run in order.
+* The underscore leaves a region unchanged: `WIPArea => _`.
+* A color character is used to fill the region: `Ground => 'N'`.
+* A hard-coded block of pixels is spread across the region using Nearest sampling, with support for sets (random selection) and underscore:
+````julia
+GroundLevel => [
+    # Stone below.
+    S S S
+    # Dirt above the stone.
+    N N N
+    # Grass/leaves on top.
+    G {GL} G
+]
+````
+* An Op can do arbitrary complex operations in the region. If you want outside biases to pass through to these ops,
+  add `inherit_biases` to the grammar like `@grammar inherit_biases begin ... end`.
+````julia
+Maze => @sequence begin
+    @rewrite 1 b => w
+    @rewrite wbb => wgw
+    @rewrite g => w
+end
+````
 
-Sizes, weights, guards, axes, faces, inset amounts, and `place()` boxes are all [calculations](#Calculations).
-They can use the following information about the box being expanded:
+The remaining rules divide their region into smaller nodes in various ways, listed below.
 
-* `size`: the box's size, as an array.
-  Use `size(2)` for one axis, or `size_min()`, `size_max()`, `size_min_axis()`, `size_max_axis()`,
-    `size_sum()`, `size_prod()`, `size_average()`, `size_median()`, and `size_len()` (or just `ndims`).
-* `grid_size`: the whole grid's size, with the same functions as `size` (`grid_size(1)`, `grid_size_max()`, etc).
-* `depth`: how many rules led to this box (0 for `ROOT`).
-* `x`, `y`, `z`, `w`: the numbers 1 to 4, so `size(y)` works and `-y` is just `-2`.
-* `len` (only in child sizes): the length of the box along the axis being split.
-  Because a size is always in pixels, a fraction of the box is written like `0.15len`.
+> *The Underscore `_` is actually a built-in node name, so you can use it directly inside rules as a child node!*
+
+> *Lists, such as `mirror()` axes, `inset()` amounts, and `place()` box values,*
+> *can be written with brackets or parentheses: `[x, -y]` and `(x, -y)` are the same.*
+> *However a paren-list of one element needs an extra comma at the end, `(2, )`,*
+> *because `(2)` parses as just the number 2.*
+
+#### `split()`
+
+`split(axis, children...)` splits a region along one axis into a specific sequence of children.
+
+Each child may set a specific size along that axis `ChildA(3)`, or a size expression `ChildB(2:5)`.
+If a child would have size <= 0, it is skipped,
+  however if *all* children have size <= 0 then the production rule is not used.
+Similarly if the children are too large to fit the region, then the production rule is not used.
+
+Children may also use "weighted size", to spread themselves across the region dynamically
+  after the other children are accounted for.
+For example `ChildA(3), ChildB(w=0:4), ChildC(len/6), ChildD(w=1)` will use 3 pixels for A,
+  1/6 the region length for child C,
+  then the remaining length is distributed between B and D based on their weights.
+
+A child may have weighted size <=0, causing it to be skipped.
+But for convenience, if *all* weighted children have weight <=0, they are treated as having weight 1 instead.
+If there are no weighted children, then extra space is spread among the explicitly-sized children.
+
+If no size expression is used for a child, it implicitly has `w=1`.
+
+#### `repeat()`
+
+`repeat(axis, Child(size), ...)` splits along an axis and fits as many copies of `Child` as possible.
+If the region isn't big enough to fit even a single child, this production rule is not available to this region.
+
+If you want each child to have a different size, use `each`: `repeat(z, Story(each(3:6)))`.
+If you just do `repeat(z, Story(3:6))` then a single randomized size is reused for *all* children!
+
+You can provide a second "separator" node that sits in-between each pair of `Child`:
+  `repeat(x, Room(6), Wall(each(1:3)))`.
+
+Often a bit of extra space is left over, not enough for another child,
+  and you can control where it goes by adding `leftover=mode`.
+The following modes are available:
+
+* `stretch` **(the default)**: extra space is distributed to child nodes.
+* `spread`: extra space is distributed to the separators (make sure to provide a separator!)
+* `before(Symbol)`, `after(Symbol)`, and `around(Symbol)`:
+  the space is given to one extra child node at the region start, end, or both.
+
+#### `inset()`
+
+`inset(amount, Shell, Core)` splits the region into a Shell of pixel thickness `amount`,
+  and a Core inside it.
+If the shell is too large (the core would be empty), this rule is not available to this region.
+
+The inset `amount` can be one value (used for every axis),
+  or a list of amounts per-axis (`[1, 0]` insets along X but not along Y).
+Missing axes implicitly use 0, meaning a 2D inset on a 3D grid does not have shells on the Z faces.
+
+The shell is divided into one node per face, for example a 2D `inset` has up to four shell nodes.
+Shell priority goes to the lowest axes, meaning the X faces are largest and in 3D the Z faces are smallest.
+You can change the shell node for specific faces by appending them to the end of the rule:
+  `inset(1, Walls, Inside,   -z => Ground, z => Roof)`.
+
+If using different inset amounts per-axis, you can go further and provide different values
+  for each side of an axis: `[low, high]`.
+For example `inset([1, [0, 2]], Shell, Core)` has 1-pixel shell on the sides, no shell on bottom,
+  and 2-pixel shell on top.
+
+#### `place()`
+  
+`place(box, Inner, Outer)` is very similar to `inset`, adding a box within the region
+  and assigning a different node to the shell around it.
+However the box is placed using explicit coordinates, with the same syntax as [`@fill`](#fill).
+
+````julia
+# Place a house along the top of the area, surrounded by Yard:
+place(uv(center=[0.2:0.8, 1], size=0.4),
+      House, Yard)
+
+# Place a square room that takes up most of the space, walled in:
+place(pixel(min=2, size=size_min() - 2),
+      Room, Wall)
+````
+
+The box's edges are rounded to the nearest pixel and clamped to the legal space.
+If that leaves it empty, this rule is not available to this region.
+
+A quick refresher on how the fill box syntax works:
+* In `uv` space, values go from 0 (this region's low edge) to 1 (its high edge).
+* In `pixel` space, values go from 1 to `len` (or for any specific axis `a`, `size(a)`).
+* The box is defined with any pair of parameters `min`, `max`, `center`, and `size`.
+* A parameter's value can be one number, shared for every axis (using `each(...)` to recompute it per-axis),
+  or a list of per-axis expressions.
+  * You can use the special per-axis variables `len`, `center`, and `texel`, in which case the expression is implicitly `each(...)`.
+* If the box is lower-dimensional than the actual grid, it stretches all the way across those extra axes.
+
+#### `mirror()`
+
+`mirror(axes, Source[, layout])` splits the region in half along each named axis,
+  uses `Source` in the half-region, then flips the results into the other half.
+
+`axes` is either a lone axis (`x`, `3`, etc.) or a list of them (`[x, z]`).
+Normally the min-half is used as the source, and max-half as the destination,
+  but you can flip this by negating particular axes (`-x`).
+
+If you only want to mirror the node layout rather than individual pixels, add `layout` to the end.
+This produces a symmetric overall structure, but with unique details wherever you sample blocks or execute Ops.
+Blocks themselves are not mirrored, so they introduce a fundamental asymmetry.
+You can manually introduce boundaries where the layout stops being mirrored any deeper,
+  by using a nested `@grammar` Op for that region.
 
 
 ## `@upscale`
