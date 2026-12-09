@@ -6,14 +6,15 @@ Inside the block are a set of rules.
 Each rule describes how a specific node may paint its area or break down into smaller nodes:
   `Node => production`.
 
-Like other Ops, `@grammar` supports [calculator expressions](#calculations) --
+Like other Ops, `@grammar` supports [calculator expressions](dsl.md#calculations) --
   random ranges, region size queries (`size(x)`, `size_max_axis()`, `size_average()`), etc.
 In some places (mentioned below) you can surround a whole expression with `each(...)`,
   to force it to be recomputed each time it's needed.
 Special calculator values are as follows:
 
 * The usual `size` operations, normally telling you the resolution of the grid,
-  now tell you the resolution of the current region within the grammar.
+  now tell you the resolution of the current region within the grammar
+  (and `area` is the region's cell count).
 * A similar group of operations named `grid_size` tell you the resolution of the whole grid.
 * `depth` counts how many rules led to this box (starting at 0 for `ROOT`).
 

@@ -17,7 +17,7 @@ function markov_algo_run(op::MarkovOpWithinBox,
         return nothing
     end
 
-    area = eval_calc_box(op.box, grid, algo_state.rng, algo.calc_macros)
+    area = eval_calc_box(op.box, AlgoCalcInputs(algo, algo_state, grid))
     if isnothing(area)
         @logic_logln("@within_box's area is empty")
         markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY + 1)

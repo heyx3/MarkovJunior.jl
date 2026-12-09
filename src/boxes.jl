@@ -49,20 +49,8 @@ Use of any of these in a scalar parameter causes it to get evaluated once per-ax
 "
 const CALC_BOX_AXIS_INPUTS = (:len, :center, :texel)
 
-"
-What `@fill` and `@within_box` box calculations can reference:
-  * The axis inputs (see `CALC_BOX_AXIS_INPUTS`).
-  * `size`: the resolution of the current grid -- an array of integers.
-  * `ndims`: the number of dimensions, i.e. `size_len()`.
-  * The axis names `x`, `y`, `z`, and `w` (see `CALC_AXIS_CONSTANTS`).
-  * The algorithm's user functions (from `@calc`).
-"
-const CALC_BOX_ENV = CalcEnvironment(
-    constants = CALC_AXIS_CONSTANTS,
-    inputs = (:ndims, CALC_BOX_AXIS_INPUTS...),
-    arrays = (:size, ),
-    macros = true
-)
+"`@fill` and `@within_box` box calculations get the algorithm's common inputs plus the axis inputs"
+const CALC_BOX_ENV = algo_calc_env(inputs = CALC_BOX_AXIS_INPUTS)
 
 "Logs a problem with box calculation during a run, without stopping the algorithm"
 box_log_error(msg...) = @logic_err("Box error: ", msg...)
@@ -187,22 +175,16 @@ function eval_calc_box(evaluate, log_error, b::CalcBox, area_size::Vec{N, <:Inte
     end
 end
 
-"Calculates a box for the given grid, returning the pixels it covers or `nothing` if it's empty"
-function eval_calc_box(b::CalcBox, grid::CellGrid{N}, rng::PRNG, calc_macros::CalcMacros)::Optional{BoxI{N}} where {N}
-    grid_size = size(grid)
-    return eval_calc_box(box_log_error, b, Vec{N, Int}(grid_size...), calc_macros) do calc, axis_inputs
-        calc_evaluate(
-            calc, rng,
-            e -> begin
-                box_log_error(e.msg, "; using 0")
-                0
-            end,
-            calc_macros
-            ;
-            size = grid_size,
-            ndims = N,
-            axis_inputs...
-        )
+"Calculates a box within the grid space cached in `calc_inputs`,
+  returning the pixels it covers or `nothing` if it's empty.
+"
+function eval_calc_box(b::CalcBox, calc_inputs::AlgoCalcInputs{N})::Optional{BoxI{N}} where {N}
+    area_size = Vec{N, Int}(calc_inputs.size...)
+    return eval_calc_box(box_log_error, b, area_size, calc_inputs.calc_macros) do calc, axis_inputs
+        algo_calc_evaluate(calc, calc_inputs; axis_inputs...) do e
+            box_log_error(e.msg, "; using 0")
+            0
+        end
     end
 end
 

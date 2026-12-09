@@ -26,6 +26,7 @@ module DeterministicMath
 export det_exp, det_exp2, det_log, det_log2, det_log10, det_pow,
        det_sin, det_cos, det_tan, det_sind, det_cosd, det_tand, det_sin_turns, det_cos_turns,
        sequential_sum, sequential_prod, sequential_mean, sequential_std,
+       det_perlin,
        with_standard_float_env, with_outside_float_env
 
 
@@ -417,6 +418,101 @@ function sequential_std(a)
 end
 
 
+###########
+#  Noise
+
+"
+How far Perlin noise in 2 or more dimensions can reach past `(N-1)/2` (see `det_perlin()`).
+Found numerically, by giving every corner of a cell its most extreme gradient:
+  it's 0.03528 in 2D and grows toward 0.03665 as N increases,
+  at a point near the middle of the cell except for one axis about 0.357 of the way across.
+"
+const PERLIN_RANGE_EXCESS = 0.0367
+
+"Mixes the bits of a 64-bit number (the finalizer from MurmurHash3)"
+function hash_mix(h::UInt64)::UInt64
+    h ⊻= h >> 33
+    h *= 0xff51afd7ed558ccd
+    h ⊻= h >> 33
+    h *= 0xc4ceb9fe1a85ec53
+    return h ⊻ (h >> 33)
+end
+"Hashes a seed and a lattice point together, in a way that doesn't depend on Julia's `hash()`"
+function lattice_hash(seed::Int, point::NTuple{N, Int})::UInt64 where {N}
+    h = hash_mix(seed % UInt64)
+    for i in point
+        h = hash_mix(h ⊻ (i % UInt64))
+    end
+    return h
+end
+
+"
+Dots `d` with a lattice point's pseudo-random gradient, picked using its hash.
+In 1D the gradient is ±1.
+Otherwise it points from the middle of a hypercube to the middle of one of its edges:
+  one axis is 0 and the rest are ±1 (like Perlin's 'Improved Noise').
+"
+function perlin_gradient_dot(h::UInt64, d::NTuple{N, Float64})::Float64 where {N}
+    if N == 1
+        return isodd(h) ? d[1] : -d[1]
+    end
+    zero_axis = Int(h % UInt64(N)) + 1
+    sign_bits = h ÷ UInt64(N)
+    total = 0.0
+    for axis in 1:N
+        if axis != zero_axis
+            total += isodd(sign_bits >> (axis - 1)) ? d[axis] : -d[axis]
+        end
+    end
+    return total
+end
+
+"Perlin's 'Improved Noise' fade curve, `6t^5 - 15t^4 + 10t^3`, whose first two derivatives are 0 at 0 and 1"
+perlin_fade(t::Float64)::Float64 = t * t * t * ((t * ((t * 6.0) - 15.0)) + 10.0)
+
+"
+Perlin noise in any number of dimensions (one per coordinate), from 0 to 1 with an average of 0.5.
+The same seed and coordinates always give the same bits.
+
+Every integer point gives exactly 0.5, and features are about one unit wide,
+  so scale the coordinates down for larger features (e.g. `det_perlin(seed, x / 8, y / 8)`).
+In more dimensions, values far from 0.5 get rarer.
+
+Non-finite or enormous coordinates (beyond the range of `Int`) throw an `InexactError`.
+"
+# A Float32 version was measured and isn't worth it: it was no faster (scalar Float32 and Float64 math cost
+#    the same on x86 outside of SIMD), and calculations use Float64 anyway.
+det_perlin(seed::Integer, pos::Real...)::Float64 = det_perlin(convert(Int, seed), map(p -> convert(Float64, p), pos))
+function det_perlin(seed::Int, pos::NTuple{N, Float64})::Float64 where {N}
+    if N < 1
+        throw(ArgumentError("Perlin noise needs at least one coordinate"))
+    end
+
+    # Find the lattice cell, and the fade curve along each axis.
+    # Note that `floor()` turns -0.0 into the integer 0, so it gives the same noise as +0.0.
+    cell = map(p -> floor(Int, p), pos)
+    offset = ntuple(axis -> pos[axis] - cell[axis], Val(N))
+    fade = map(perlin_fade, offset)
+
+    # Blend the noise from each corner of the cell, always in the same order.
+    total = 0.0
+    for corner_bits in 0:((1 << N) - 1)
+        weight = 1.0
+        for axis in 1:N
+            weight *= isodd(corner_bits >> (axis - 1)) ? fade[axis] : (1.0 - fade[axis])
+        end
+        step = ntuple(axis -> Int((corner_bits >> (axis - 1)) & 1), Val(N))
+        d = ntuple(axis -> offset[axis] - step[axis], Val(N))
+        total += weight * perlin_gradient_dot(lattice_hash(seed, cell .+ step), d)
+    end
+
+    # Map from the noise's possible range to 0-1.
+    # The clamp is only a guard, as the range was found numerically (see `PERLIN_RANGE_EXCESS`).
+    max_magnitude = (N == 1) ? 0.5 : ((0.5 * (N - 1)) + PERLIN_RANGE_EXCESS)
+    return clamp(0.5 + (0.5 * (total / max_magnitude)), 0.0, 1.0)
+end
+
+
 #################################
 #  Floating-point environment
 
@@ -572,6 +668,8 @@ end
 const SELF_CHECK_ARITHMETIC_INPUTS = Float64[ 1.0 + 2.0^-30, 1.0e16 ]
 "The inputs for checking the rounding mode and subnormals: one, its ulp, and the smallest normal number"
 const SELF_CHECK_ENVIRONMENT_INPUTS = Float64[ 1.0, eps(1.0), floatmin(Float64) ]
+"`det_perlin()` with its seed given as a float, so it fits in `SELF_CHECK_CASES`"
+seeded_perlin(seed::Float64, pos::Float64...)::Float64 = det_perlin(Int(seed), pos...)
 "
 Each function's inputs, and the exact bits of its result as recorded from this implementation.
 If any differ, this machine (or Julia version) would generate different results from everyone else.
@@ -599,7 +697,11 @@ const SELF_CHECK_CASES = Tuple{Any, Vector{Float64}, UInt64}[
     (det_cosd, [ -1234.5 ], 0xbfece1fa88c445bb),
     (det_tand, [ 89.0 ], 0x404ca51d76749a71),
     (det_sin_turns, [ 0.3 ], 0x3fee6f0e13445500),
-    (det_cos_turns, [ -2.71 ], 0xbfcfd511fa1c079e)
+    (det_cos_turns, [ -2.71 ], 0xbfcfd511fa1c079e),
+    (seeded_perlin, [ 7.0, 0.3 ], 0x3fe461a60d4562e0),
+    (seeded_perlin, [ 7.0, 0.3, 1.7 ], 0x3fe756409ff2ece6),
+    (seeded_perlin, [ -12345.0, -4.25, 2.5, 100.125 ], 0x3fe4aab5313fa2c2),
+    (seeded_perlin, [ 99.0, 0.1, 0.2, 0.3, 0.4 ], 0x3fdbc591db041e58)
 ]
 
 "

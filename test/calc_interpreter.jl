@@ -72,6 +72,14 @@ check_calc(:(k * 2), ENV_GRID, 6)
 check_calc(:(pi), CI.CalcEnvironment(constants = Dict(:pi => 3)), 3)
 check_calc(:(-Inf < 0), true)
 
+# Character literals, if the environment gives them values.
+ENV_CHARS = CI.CalcEnvironment(inputs = (:cell, ), chars = Dict('b' => 0, 'w' => 1, 'r' => 2.5))
+check_calc(:('w'), ENV_CHARS, 1)
+check_calc(:('r' * 2), ENV_CHARS, 5.0)
+check_calc(:(cell == 'b' ? 'w' : 'b'), ENV_CHARS, 1; cell = 0)
+check_calc_fails(:('x'), ENV_CHARS)
+check_calc_fails(:('b'))
+
 # Built-in functions.
 check_calc(:(clamp(15, 0, 10)), 10)
 check_calc(:(sqrt(16)), 4.0)
@@ -103,6 +111,12 @@ end
 check_calc_fails(:(log(-1)))
 check_calc_fails(:((-8.0) ^ 0.5))
 check_calc(:(iseven(4)), true)
+check_calc(:(perlin(7, 0.3, 1.7)), MJ.DeterministicMath.det_perlin(7, 0.3, 1.7))
+check_calc(:(perlin(7, area / 8, 2)), ENV_GRID, MJ.DeterministicMath.det_perlin(7, 0.5, 2); area = 4)
+check_calc(:(perlin(true, 1, 2, 3)), 0.5) # Integer points are the middle of the range
+check_calc_fails(:(perlin(1)))
+check_calc_fails(:(perlin(1.5, 0.3)))
+check_calc_fails(:(perlin(1, area)), ENV_GRID; area = Inf)
 
 # User functions, including one replacing a built-in.
 env_funcs = CI.CalcEnvironment(functions = (double = CI.CalcFunction(x -> 2x, 1),
@@ -406,6 +420,11 @@ check_macros_fail(:( bad_axis() ), macros_of("bad_axis() = grid_size(5)");
 check_macros_fail(:( forever(1) ), macros_of("forever(a) = forever(a + 1)"))
 # Without `macros = true`, unknown functions stay a compile error.
 check_calc_fails(:( half(1) ), ENV_GRID)
+# Character literals work in user functions' bodies, using the caller's environment.
+let env = CI.CalcEnvironment(chars = Dict('w' => 1), macros = true)
+    @bp_check(CI.calc_evaluate(CI.calc_compile(:( white() ), env), PRNG(1), CI.calc_throw,
+                               macros_of("white() = 'w'")) === 1)
+end
 
 println("calc_interpreter tests passed")
 

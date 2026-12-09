@@ -11,6 +11,7 @@ Values are `Bool`, `Int`, or `Float64` (see `CalcValue`), with Julia's own arith
 Supported syntax:
 * Number and `Bool` literals
 * Named constants, either built-in (like `pi`) or injected by the user
+* Character literals like `'b'`, if the user gives each one a value (see `CalcEnvironment`)
 * Named inputs, whose values are given each time the calculation is evaluated
 * Function calls, either built-in (like `clamp` and `sqrt`) or injected by the user.
   `floor`, `ceil`, `round`, and `trunc` also accept `Int` as their first argument, like in Julia.
@@ -114,13 +115,16 @@ else
     string(first(n_args), " to ", last(n_args))
 end
 
+"The errors which a function called by a calculation may throw, which become a `CalcError`"
+const CalcFunctionErrors = Union{DomainError, DivideError, InexactError, OverflowError,
+                                 ArgumentError, BoundsError, MethodError, ErrorException}
+
 "Calls a function from inside a calculation, turning its common errors into `CalcError`"
 function call_calc_function(f::CalcFunction, name::Symbol, args::CalcValue...)::CalcValue
     result = try
         f.f(args...)
     catch e
-        if e isa Union{DomainError, DivideError, InexactError, OverflowError,
-                       ArgumentError, BoundsError, MethodError, ErrorException}
+        if e isa CalcFunctionErrors
             calc_error("`", name, "(", join(args, ", "), ")` failed: ", sprint(showerror, e))
         else
             rethrow()
@@ -184,6 +188,9 @@ const BUILTIN_FUNCTIONS = Dict{Symbol, CalcFunction}(
     :tan => CalcFunction(det_tand, 1),
     :sinT => CalcFunction(det_sin_turns, 1),
     :cosT => CalcFunction(det_cos_turns, 1),
+
+    # Noise, as `perlin(seed, x, y, ...)` in any number of dimensions:
+    :perlin => CalcFunction(det_perlin, 2, VARIADIC),
 
     # Bitwise, on Ints (or on Bools, as logic which doesn't short-circuit):
     :& => CalcFunction(&, 2),
@@ -320,8 +327,11 @@ They may replace built-in functions like `clamp`.
 * `inputs`: names of the values which are given each time the calculation is evaluated.
 * `arrays`: names of the 1D arrays which are given each time the calculation is evaluated.
 Each array also offers some generated functions (see `ARRAY_QUERIES`), whose names must not clash with anything.
+* `chars`: the value of each allowed character literal (e.g. `Dict('b' => 0)`).
+Other character literals are a compile error.
 
-`constants` and `functions` can be given as a `NamedTuple`, a `Dict`, or a collection of `Pair`s.
+`constants` and `functions` can be given as a `NamedTuple`, a `Dict`, or a collection of `Pair`s;
+  `chars` as a `Dict` or a collection of `Pair`s.
 
 If `macros` is true, calling an unknown function isn't an error while compiling:
   it's assumed to be a user function (see `CalcMacro`), looked up when the call is evaluated.
@@ -334,6 +344,7 @@ struct CalcEnvironment
     arrays::Set{Symbol}
     # Each generated array function, mapped to its array and query (`nothing` for element access).
     array_functions::Dict{Symbol, Tuple{Symbol, Any}}
+    chars::Dict{Char, CalcValue}
     macros::Bool
 end
 "
@@ -346,9 +357,11 @@ calc_macro_body_env(env::CalcEnvironment, params::Vector{Symbol}) = CalcEnvironm
     union(env.inputs, params),
     env.arrays,
     env.array_functions,
+    env.chars,
     env.macros
 )
-function CalcEnvironment(; constants = (), functions = (), inputs = (), arrays = (), macros::Bool = false)
+function CalcEnvironment(; constants = (), functions = (), inputs = (), arrays = (), chars = (),
+                           macros::Bool = false)
     all_constants = copy(BUILTIN_CONSTANTS)
     for (name, value) in named_pairs(constants)
         all_constants[Symbol(name)] = to_calc_value(value, "constant `$name`")
@@ -388,7 +401,13 @@ function CalcEnvironment(; constants = (), functions = (), inputs = (), arrays =
         end
     end
 
-    return CalcEnvironment(all_constants, all_functions, input_set, array_set, array_functions, macros)
+    char_values = Dict{Char, CalcValue}()
+    for (c, value) in chars
+        char_values[c] = to_calc_value(value, "character `$(repr(c))`")
+    end
+
+    return CalcEnvironment(all_constants, all_functions, input_set, array_set, array_functions,
+                           char_values, macros)
 end
 
 "Iterates over `name => value` pairs, from a `NamedTuple`, a `Dict`, or a collection of `Pair`s"
@@ -484,15 +503,16 @@ end
 #    note that the same source compiled in different environments compares equal.
 Base.:(==)(a::CalcProgram, b::CalcProgram) = (a.expr == b.expr)
 Base.hash(p::CalcProgram, h::UInt) = hash(p.expr, hash(CalcProgram, h))
-Base.print(io::IO, p::CalcProgram) = print(io, p.expr)
-Base.show(io::IO, p::CalcProgram) = print(io, "CalcProgram(`", p.expr, "`)")
+# `show_unquoted()` prints source code, even for a bare literal (e.g. a `Char` keeps its quotes).
+Base.print(io::IO, p::CalcProgram) = Base.show_unquoted(io, p.expr)
+Base.show(io::IO, p::CalcProgram) = print(io, "CalcProgram(`", p, "`)")
 
 "Whether the calculation always gives the same value (which is then available from `calc_constant_value()`)"
 calc_is_constant(p::CalcProgram)::Bool = p.root isa CalcNodeConst
 calc_constant_value(p::CalcProgram)::CalcValue = if calc_is_constant(p)
     p.root.value
 else
-    error("Calculation `", p.expr, "` isn't constant")
+    error("Calculation `", p, "` isn't constant")
 end
 
 "
@@ -590,6 +610,11 @@ function compile_node(compiler::CalcCompiler, name::Symbol)
     else
         calc_error("Unknown name `", name, "`")
     end
+end
+compile_node(compiler::CalcCompiler, c::Char) = if haskey(compiler.env.chars, c)
+    CalcNodeConst(compiler.env.chars[c])
+else
+    calc_error("Unknown character literal ", repr(c))
 end
 compile_node(::CalcCompiler, x) = calc_error("Unsupported value in a calculation: `", x, "` (a ", typeof(x), ")")
 
@@ -786,7 +811,7 @@ function calc_evaluate(program::CalcProgram, rng::AbstractRNG = Random.default_r
         if !isa(e, CalcError)
             rethrow()
         end
-        return to_calc_value(on_error(CalcError(string("In `", program.expr, "`: ", e.msg))),
+        return to_calc_value(on_error(CalcError(string("In `", program, "`: ", e.msg))),
                              "the error handler")
     end
 end
@@ -818,22 +843,25 @@ end
 
 eval_node(node::CalcNodeConst, state)::CalcValue = node.value
 eval_node(node::CalcNodeInput, state::CalcEvalState)::CalcValue = state.input_values_by_slot[node.slot]
-function eval_node(node::CalcNodeArrayElement, state::CalcEvalState)::CalcValue
-    array = state.array_values_by_slot[node.slot]
-    axis = eval_node(node.axis, state)
+eval_node(node::CalcNodeArrayElement, state::CalcEvalState)::CalcValue =
+    array_element(state.array_values_by_slot[node.slot], eval_node(node.axis, state), node.name)
+eval_node(node::CalcNodeArrayQuery, state::CalcEvalState)::CalcValue =
+    array_query(state.array_values_by_slot[node.slot], node.query, node.name)
+
+# Array access, shared with `CalcPrecompiled`:
+function array_element(array, axis::CalcValue, fn_name::Symbol)::CalcValue
     if !isa(axis, Int)
-        calc_error("`", node.name, "(axis)` needs an Int axis; got `", axis, "`")
+        calc_error("`", fn_name, "(axis)` needs an Int axis; got `", axis, "`")
     elseif !in(axis, 1:length(array))
-        calc_error("`", node.name, "(", axis, ")` is out of range; the array has ", length(array), " elements")
+        calc_error("`", fn_name, "(", axis, ")` is out of range; the array has ", length(array), " elements")
     end
     return array[axis]
 end
-function eval_node(node::CalcNodeArrayQuery, state::CalcEvalState)::CalcValue
-    array = state.array_values_by_slot[node.slot]
+function array_query(array, query, fn_name::Symbol)::CalcValue
     if isempty(array)
-        calc_error("`", node.name, "()` can't be used on an empty array")
+        calc_error("`", fn_name, "()` can't be used on an empty array")
     end
-    return to_calc_value(node.query(array), "function `$(node.name)`")
+    return to_calc_value(query(array), "function `$fn_name`")
 end
 function eval_node(node::CalcNodeCall, state)::CalcValue
     # Avoid allocating for the common argument counts.
@@ -900,9 +928,13 @@ end
 function eval_node(node::CalcNodeCurvedInterval, state::CalcEvalState)::CalcValue
     end_a = eval_node(node.a, state)
     end_b = eval_node(node.b, state)
+    return sample_curved_interval(end_a, end_b, eval_node(node.power, state), state.rng)
+end
+"Picks a random value from `a` to `b` which leans toward one end (see `curve()` in the calculator language)"
+function sample_curved_interval(end_a::CalcValue, end_b::CalcValue, power::CalcValue, rng::AbstractRNG)::CalcValue
     check_interval_types(end_a, end_b)
-    power = check_curve_power(eval_node(node.power, state))
-    return sample_curved(end_a, end_b, det_pow(rand(state.rng, Float64), power))
+    power_f = check_curve_power(power)
+    return sample_curved(end_a, end_b, det_pow(rand(rng, Float64), power_f))
 end
 
 function eval_node(node::CalcNodeMacroCall, state::CalcEvalState)::CalcValue
@@ -986,9 +1018,9 @@ sample_curved(a::Bool, b::Bool, t::Float64)::Bool = Bool(sample_curved(Int(a), I
         string(program)
     end
 
-    macro_env = CalcEnvironment(inputs = (:x, ), arrays = (:a, ), macros = true)
+    macro_env = CalcEnvironment(inputs = (:x, ), arrays = (:a, ), chars = Dict('b' => 0), macros = true)
     macros = Dict(calc_macro_parse(:( half(v) = v / 2 )),
-                  calc_macro_parse("k() = half(a_sum()) + 1"))
+                  calc_macro_parse("k() = half(a_sum()) + 'b'"))
     program = calc_compile(:( half(x) * k() ), macro_env)
     calc_evaluate(program, Random.Xoshiro(1), calc_throw, macros; x = 3, a = (1, 2, 3))
     string(calc_macro_expr(:half, macros[:half]))

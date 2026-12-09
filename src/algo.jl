@@ -224,6 +224,9 @@ mutable struct AlgoState{MinCompileTimeTickPriority}
     rng::PRNG
     allocator::AbstractMarkovAllocator
 
+    # A global non-negative integer, available to calculator expressions (e.g. for perlin noise),
+    #    chosen at the start of the run by the RNG.
+    run_seed::Int
     # Custom data for the whole run (see docs/add_ons.md).
     # It's never reset, even when the grid is reallocated or a scoped Op swaps in a view;
     #   grid-dependent data should check `grid_generation` and `grid_view_id`.
@@ -255,6 +258,71 @@ mutable struct AlgoState{MinCompileTimeTickPriority}
     # Usually it's the whole grid, but some ops (`@within_regions`) work on a subset of that.
     grid_area::Int
 end
+
+
+#################################
+##  Calculator inputs
+
+"The named axes, available to every calculation in the algorithm, e.g. `size(y)`"
+const CALC_AXIS_CONSTANTS = (x=1, y=2, z=3, w=4)
+
+# The names every calculation in the algorithm can reference (see `algo_calc_values()` and docs/dsl.md).
+const ALGO_CALC_INPUTS = (:area, :ndims, :seed)
+const ALGO_CALC_ARRAYS = (:size, )
+
+"A calculator environment with the algorithm's common names, plus any specific to this calculation"
+algo_calc_env(; inputs = (), arrays = ()) = CalcEnvironment(
+    constants = CALC_AXIS_CONSTANTS,
+    inputs = (ALGO_CALC_INPUTS..., inputs...),
+    arrays = (ALGO_CALC_ARRAYS..., arrays...),
+    chars = CELL_CODE_BY_CHAR,
+    macros = true
+)
+
+"The values of the algorithm's common calculation inputs, plus what's needed to evaluate a calculation"
+struct AlgoCalcInputs{N}
+    rng::PRNG
+    calc_macros::CalcMacros
+    size::NTuple{N, Int}
+    area::Int
+    ndims::Int
+    seed::Int
+end
+"
+Gathers the common calculation inputs for the given grid.
+`size` defaults to the grid's resolution, `area` to `AlgoState.grid_area`
+  (or to the product of `size`, if that was overridden), and `ndims` to the length of `size`.
+"
+function AlgoCalcInputs(algo::MarkovAlgorithm, algo_state::AlgoState, grid::CellGrid{N}
+                        ;
+                        size::Optional{NTuple{N, <:Integer}} = nothing,
+                        area::Optional{Int} = nothing,
+                        ndims::Optional{Int} = nothing
+                       ) where {N}
+    final_size::NTuple{N, Int} = isnothing(size) ? Base.size(grid) : convert(NTuple{N, Int}, size)
+    final_area::Int = if exists(area)
+        area
+    elseif isnothing(size)
+        algo_state.grid_area
+    else
+        prod(final_size)
+    end
+    final_ndims::Int = exists(ndims) ? ndims : length(final_size)
+    return AlgoCalcInputs{N}(algo_state.rng, algo.calc_macros,
+                             final_size, final_area, final_ndims,
+                             algo_state.run_seed)
+end
+
+"The common inputs' values, keyed by the names in `ALGO_CALC_INPUTS` and `ALGO_CALC_ARRAYS`"
+algo_calc_values(c::AlgoCalcInputs) = (size = c.size, area = c.area, ndims = c.ndims, seed = c.seed)
+
+"Evaluates a calculation with the algorithm's common inputs, plus any specific to it"
+algo_calc_evaluate(on_error, p::CalcProgram, c::AlgoCalcInputs; inputs...) = calc_evaluate(
+    p, c.rng, on_error, c.calc_macros
+    ;
+    algo_calc_values(c)...,
+    inputs...
+)
 
 
 #################################
@@ -534,8 +602,10 @@ function markov_algo_run(algo::MarkovAlgorithm,
             else
                 fill!(initial_grid, algo.initial_fill)
             end
-            algo_state = AlgoState(initial_grid, rng, allocator, data_store, ch, ticking, Any[ ], 0, 0, 0, 0,
-                                   length(initial_grid))
+            algo_state = AlgoState(initial_grid, rng, allocator,
+                                   rand(rng, 0:typemax(Int)), data_store,
+                                   ch, ticking,
+                                   Any[ ], 0, 0, 0, 0, length(initial_grid))
 
             try
                 @logic_logln "Starting algorithm of size " size(algo_state.grid)

@@ -225,7 +225,7 @@ function markov_algo_run(op::MarkovOpWithinRegions,
         n_to_run = if isnothing(op.threshold)
             length(regions)
         else
-            get_threshold(op.threshold, grid, algo_state.grid_area, algo_state.rng, algo.calc_macros)
+            get_threshold(op.threshold, AlgoCalcInputs(algo, algo_state, grid))
         end
 
         # Execute.

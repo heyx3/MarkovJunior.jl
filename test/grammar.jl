@@ -118,6 +118,8 @@ s = run_1D("ROOT => split(x, A(5), B(5))" * ABC, 8)
 @bp_check(run_1D("ROOT(size_max() == grid_size(1)) => split(x, ROOT, ROOT)\n ROOT(size_max() < grid_size(1)) => A" * ABC, 4) == "RRRR")
 # `depth` counts the expansions.
 @bp_check(run_1D("ROOT => T\n T(depth == 1) => A\n T(depth != 1) => B" * ABC, 3) == "RRR")
+# `area` is the current region's cell count.
+@bp_check(run_1D("ROOT => split(x, T(1), T(2))\n T(area == 2) => A\n T(area != 2) => B" * ABC, 3) == "GRR")
 # Zero weights are never picked.
 @bp_check(run_1D("ROOT => A *0\n ROOT => B" * ABC, 3) == "GGG")
 @bp_check(run_1D("ROOT => A *(depth)\n ROOT => B" * ABC, 3) == "GGG")

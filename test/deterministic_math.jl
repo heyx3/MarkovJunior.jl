@@ -61,6 +61,29 @@ end
 @bp_check(DM.det_pow(2, 10) === 1024) # Integer powers stay exact
 @bp_check(DM.det_pow(0.5f0, 2.0f0) === 0.25f0)
 
+# Perlin noise.
+let rng = PRNG(0x4321)
+    for n_dims in 1:5
+        points = [ ntuple(_ -> rand(rng, -100:100) + rand(rng, Float64), n_dims) for _ in 1:20_000 ]
+        values = [ DM.det_perlin(3, p...) for p in points ]
+        @bp_check(all(v -> 0 <= v <= 1, values), n_dims, "D: ", extrema(values))
+        # Continuous across cell boundaries.
+        for p in points[1:2000]
+            boundary = map(x -> floor(x) - 1e-9, p)
+            (a, b) = (DM.det_perlin(3, boundary...), DM.det_perlin(3, (boundary .+ 2e-9)...))
+            @bp_check(abs(a - b) < 1e-7, n_dims, "D: jumps from ", a, " to ", b, " at ", boundary)
+        end
+    end
+end
+@bp_check(all(DM.det_perlin(5, x, y) == 0.5 for x in -3:3 for y in -3:3)) # Integer points
+@bp_check(DM.det_perlin(5, -0.0, 0.3) === DM.det_perlin(5, 0.0, 0.3))
+@bp_check(DM.det_perlin(5, 2, 3.5) === DM.det_perlin(5, 2.0, 3.5))
+@bp_check(DM.det_perlin(5, 0.3, 0.6) != DM.det_perlin(6, 0.3, 0.6)) # The seed matters
+for bad in (NaN, Inf, 1e300)
+    @bp_check(outcome(DM.det_perlin, 1, bad, 0.5) == InexactError, bad)
+end
+@bp_check(outcome(DM.det_perlin, 1) == ArgumentError)
+
 # The real point: identical bits under different CPU targets, with and without FMA.
 # The module has no dependencies, so it can be loaded standalone in a fresh process with any target.
 if Sys.ARCH == :x86_64
@@ -75,7 +98,8 @@ if Sys.ARCH == :x86_64
                       det_log10(t * 1e300), det_pow(t * 3.0, -20 + 40t), det_pow(-2.5 * t, Float64(i % 41 - 20)),
                       Float64(det_pow(Float32(t), 0.52f0)), det_sin(-1e6 + 2e6t), det_cos(-10 + 20t),
                       det_tan(-10 + 20t), det_sind(-1e9 + 2e9t), det_cosd(-720 + 1440t), det_tand(-720 + 1440t),
-                      det_sin_turns(-1e3 + 2e3t), det_cos_turns(-10 + 20t))
+                      det_sin_turns(-1e3 + 2e3t), det_cos_turns(-10 + 20t),
+                      det_perlin(i, -50 + 100t), det_perlin(-i, 30t, -7t), det_perlin(i % 7, t, 2t, -3t, 4t))
                 global h = hash(reinterpret(UInt64, v), h)
             end
         end

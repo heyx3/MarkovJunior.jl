@@ -33,6 +33,14 @@ end
 @bp_check(count_white("@calc wanted() = 7\n@rewrite (wanted()) b => w") == 7)
 @bp_check(count_white("@calc wanted() = 7\n@rewrite wanted() b => w") == 7) # No parentheses needed without spaces
 @bp_check(count_white("@calc wanted() = 7\n@rewrite threshold(wanted()) b => w") == 7)
+# Cell types can be written as character literals, which are their integer codes.
+@bp_check(count_white("@rewrite ('w' == $(MJ.CELL_CODE_BY_CHAR['w']) ? 3 : 0) b => w") == 3)
+@bp_check(count_white("@calc white() = 'w'\n@rewrite (white() == 'w' ? 4 : 0) b => w") == 4)
+# `seed` is fixed for the whole run, but differs between runs.
+for s in 1:10
+    @bp_check(count_white("@rewrite ((seed % 7) + 2) b => w\n@rewrite ((seed % 7) + 1) w => b"; seed = s) == 1, s)
+end
+@bp_check(length(Set(count_white("@rewrite ((seed % 7) + 1) b => w"; seed = s) for s in 1:30)) > 1)
 # The rules-then-biases form is still recognized.
 @bp_check(count_white("@rewrite b => w temperature(0.5)") == 20)
 @bp_check(count_white("@rewrite begin\n b => w\n end temperature(0.5)") == 20)

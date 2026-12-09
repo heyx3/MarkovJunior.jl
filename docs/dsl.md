@@ -187,21 +187,37 @@ The built-in functions and constants are:
 | Logic | `!`, `&&`, `\|\|`, `a ? b : c` (or `if`/`else`), and comparisons `== != < <= > >=` (also `≠ ≤ ≥`). These can be chained like `0 < x <= 10` |
 | Bitwise | `&`, `\|`, `xor` (or `⊻`), `~`, `<<`, `>>`, `>>>`, on `Int`s (or on `Bool`s, as logic without short-circuiting) |
 | Randomness | `a:b`, `curve(a:b, p)` (see above) |
+| Noise | `perlin(seed, x, ...)`: Perlin noise from 0 to 1 (averaging 0.5), in as many dimensions as you give coordinates. The seed is an `Int`; usually you want the built-in `seed` input (see below), as a random one like `1:1000` would be re-rolled every time the calculation runs. Features are about 1 unit wide and every integer point is exactly 0.5, so scale coordinates down for bigger features, e.g. `perlin(seed, x / 8, y / 8)`. In more dimensions, values far from 0.5 get rarer |
 | Constants | `pi` (or `π`), `ℯ` (or `exp(1)` give or take float error), `Inf`, `true`, `false` |
+| Cell types | Character literals like `'b'` are that cell type's integer code (other characters are an error) |
 
 The trigonometry functions are accurate for any angle, and exact at every quarter turn
   (e.g. `sin(180)` and `cosT(0.25)` are exactly 0).
 Other trigonometry, like `asin` or `atan`, isn't available yet.
 
-Most places that take a calc expression also offer custom input, for example `area` is the voxel count.
-Array inputs exist, and come with a specific group of functions to query them.
-Below are those array functions in terms of the ubiquitous input `size`, which stores grid resolution:
+Every calculation can reference these inputs:
 
-* `size(i)` retrieves the `i`th component.
+* `size`: the resolution of the current grid, as an array (see below).
+  A few places give a different size instead, such as `@grammar` giving the current region's size.
+* `area`: how many pixels/voxels are being worked on.
+  Usually that's `size_prod()`, but inside [`@within_regions`](#within_regions)
+    it only counts the region's own cells, not the dummy cells filling out its bounding box.
+* `ndims`: the number of dimensions, i.e. `size_len()`.
+* `seed`: a random non-negative `Int` picked at the start of the run.
+  It's mainly for noise, e.g. `perlin(seed, x / 8, y / 8)`,
+    though you could also use it to fix a random axis (`(seed%3)+1`).
+
+Many places that take a calc expression also offer custom inputs specific to that context.
+
+Array inputs exist, and come with a specific group of functions to query them.
+Using `size` as an example, here are the functions you may call for an array input:
+
+* `size(i)` retrieves the `i`th component. Feel free to use the axis names `x`, `y`, `z`, `w`.
 * `size_len()` retrieves the number of elements.
-  For `size` specifically, `ndims` is a shortcut for this.
+  Note that in the specific case of `size`, you can instead use the constant `ndims`.
 * `size_min()`/`size_max()` and `size_min_axis()`/`size_max_axis()` get the smallest/largest element, or its index, respectively.
 * `size_sum()`, `size_prod()`, `size_average()`, and `size_median()`, calculate a value based on every element in `size`.
+  Note that in the specific case of `size`, you can instead use the constant `area`.
 
 ## `@pragma`
 
@@ -427,12 +443,11 @@ For example `-RGB` means to affect every pixel in the box except Red Green and B
 
 Each parameter value is a [calculation](#calculations), evaluated every time the Op runs.
 This means it can be random(`pixel(min=3, size=1:10)`), use [`@calc`](#calc) functions,
-  and reference one of these built-in inputs:
+  and reference the [usual inputs](#calculations) plus these ones:
 * `len`: the length of the grid-axis being considered, always in pixels. For example `pixel(min=2, max=len-1)` covers everything but a one-pixel border.
 * `center`: the exact middle of the grid along the axis being considered: 0.5 for `uv`, and `len/2.0` for `pixel`.
 * `texel`: the size of one pixel, always in `uv` space -- `1/len`.
   For example `uv(center=0.5, size=texel)` perfectly covers the middle pixel, while `uv(min=(0, 1-texel), max=1)` covers the last row of a 2D grid.
-* `size`: the pixel size of the current grid along each axis, for example `size(2)` or `size(y)` is the number of pixels along the y axis, and `size_prod()` is the total number of pixels.
 
 A single value is normally evaluated once and shared by every axis,
   for example `pixel(min=3, size=1:10)` always generates a square from 1x1 to 10x10.

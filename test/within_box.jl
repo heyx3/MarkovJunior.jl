@@ -136,6 +136,10 @@ end
 filled = run_on(markov_algo_parse("@markovjunior 1 begin\n @calc margin() = 2\n @fill 'w' pixel(min=margin()+1, max=len-margin())\nend"),
                 fill(c('b'), 8))
 @bp_check(findall(==(c('w')), filled) == collect(3:6), filled)
+# `seed` is available.
+filled = run_on(markov_algo_parse("@markovjunior 1 begin\n @fill 'w' pixel(min=(seed % 8) + 1, size=1)\nend"),
+                fill(c('b'), 8))
+@bp_check(count(==(c('w')), filled) == 1, filled)
 let seen = Set(findfirst(==(c('w')), run_on(markov_algo_parse("@markovjunior 1 begin\n @fill 'w' pixel(min=1:8, size=1)\nend"),
                                             fill(c('b'), 8); seed=s))
                for s in 1:60)

@@ -1,21 +1,7 @@
 # Thresholds are an expression indicating how many times some Op should run.
 
-"
-What a threshold calculation can reference:
-  * `size`: the size of the current grid, as an array,
-      so `size_prod()` is its number of cells and `size_average()` its average side length.
-  * `area`: how many cells are being worked on. Usually that's `size_prod()`,
-      but sometimes (e.g. `@within_regions`) we are working on a non-rectangular subset of the grid.
-  * `ndims`: the number of dimensions, i.e. `size_len()`.
-  * The axis names `x`, `y`, `z`, and `w` (see `CALC_AXIS_CONSTANTS`).
-  * The algorithm's user functions (from `@calc`), looked up whenever they're called.
-"
-const THRESHOLD_CALC_ENV = CalcEnvironment(
-    constants = CALC_AXIS_CONSTANTS,
-    inputs = (:area, :ndims),
-    arrays = (:size, ),
-    macros = true
-)
+"Threshold calculations only get the algorithm's common inputs (see `algo_calc_env()`)"
+const THRESHOLD_CALC_ENV = algo_calc_env()
 
 "
 How many times something should happen (e.g. how many rewrites, or how many sequence repetitions).
@@ -36,25 +22,12 @@ dsl_format(th::Threshold) = string("threshold(", th.calc, ")")
 "Logs a problem with a threshold during a run, without stopping the algorithm"
 threshold_log_error(msg...) = @logic_err("Threshold error: ", msg...)
 
-"
-Evaluates the threshold for the given grid, where `area` is how many of its cells are being worked on
-  (see `AlgoState.grid_area`).
-Errors are logged, and the threshold falls back to 1.
-"
-function get_threshold(th::Threshold, grid::CellGrid, area::Int, rng::PRNG,
-                       calc_macros::CalcMacros)::Int
-    raw = calc_evaluate(
-        th.calc, rng,
-        e -> begin
-            threshold_log_error(e.msg, "; using 1")
-            1
-        end,
-        calc_macros
-        ;
-        size = size(grid),
-        area = area,
-        ndims = ndims(grid)
-    )
+"Evaluates the threshold. Errors are logged, and the threshold falls back to 1."
+function get_threshold(th::Threshold, calc_inputs::AlgoCalcInputs)::Int
+    raw = algo_calc_evaluate(th.calc, calc_inputs) do e
+        threshold_log_error(e.msg, "; using 1")
+        1
+    end
     if (raw isa Bool) || !isfinite(raw)
         threshold_log_error("`", th.calc, "` should give a finite number; got `", raw, "`. Using 1")
         return 1

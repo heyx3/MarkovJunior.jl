@@ -1097,7 +1097,7 @@ function markov_algo_run(rewrite::MarkovOpRewrite{TRules, TBias, TPriority},
     threshold = if isnothing(rewrite.threshold)
         nothing
     else
-        get_threshold(rewrite.threshold, grid, algo_state.grid_area, algo_state.rng, algo.calc_macros)
+        get_threshold(rewrite.threshold, AlgoCalcInputs(algo, algo_state, grid))
     end
 
     desirability_overall = RewriteGroupDesirability()

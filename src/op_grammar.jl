@@ -19,7 +19,8 @@ using ..MarkovJunior: @logic_logln, @logic_err, @markovjunior_assert,
                       STANDARD_END_OF_OP_TICK_PRIORITY, STANDARD_MIN_COMPILE_TIME_TICK_PRIORITY, combine_op_results,
                       markov_opalgo_tick, markov_opalgo_on_subgrid, markov_opbias_update_all!,
                       markov_allocator_acquire_array, markov_allocator_release_array, markov_allocator_with_array,
-                      CALC_AXIS_CONSTANTS, CALC_BOX_AXIS_INPUTS, CalcBox, eval_calc_box,
+                      AlgoCalcInputs, algo_calc_env, algo_calc_evaluate,
+                      CALC_BOX_AXIS_INPUTS, CalcBox, eval_calc_box,
                       MacroParserInputs, raise_parse_error, with_parser_stacktrace,
                       parse_markovjunior_block, parse_markovjunior_calc, parse_markovjunior_calc_box,
                       try_parse_markovjunior_calc!, parse_markovjunior_rewrite_block,
@@ -36,36 +37,15 @@ export MarkovOpGrammar
 #  Calculations
 
 "
-What a `@grammar` calculation can reference.
-
-* `size`: the current region's resolution, as an array (so `size(y)`, `size_max()`, `size_max_axis()`, etc).
-* `ndims`: the number of dimensions, i.e. `size_len()`.
-* `grid_size`: the whole grid's size, as an array (so `grid_size(y)`, `grid_size_max()`, `grid_size_min_axis()`, etc).
-* `depth`: how many expansions led to the current region (0 for the start symbol).
-* The axis names `x`, `y`, `z`, and `w` (see `CALC_AXIS_CONSTANTS`).
-* The algorithm's user functions (from `@calc`), looked up whenever they're called.
+`@grammar` calculations get the algorithm's common inputs, with `size` (and so `area`) being the current region's,
+  plus `grid_size` (the whole grid's size) and `depth` (how many expansions led to the current region).
 "
-const CALC_ENV = CalcEnvironment(
-    constants = CALC_AXIS_CONSTANTS,
-    inputs = (:depth, :ndims),
-    arrays = (:size, :grid_size),
-    macros = true
-)
+const CALC_ENV = algo_calc_env(inputs = (:depth, ), arrays = (:grid_size, ))
 "The calculations for a child's size also get `len`, the length of the parent region along the axis"
-const CALC_SIZE_ENV = CalcEnvironment(
-    constants = CALC_AXIS_CONSTANTS,
-    inputs = (:depth, :ndims, :len),
-    arrays = (:size, :grid_size),
-    macros = true
-)
+const CALC_SIZE_ENV = algo_calc_env(inputs = (:depth, :len), arrays = (:grid_size, ))
 
 "`place()` boxes get the same inputs as other `@grammar` calculations, plus the box inputs for each axis"
-const CALC_BOX_ENV = CalcEnvironment(
-    constants = CALC_AXIS_CONSTANTS,
-    inputs = (:depth, :ndims, CALC_BOX_AXIS_INPUTS...),
-    arrays = (:size, :grid_size),
-    macros = true
-)
+const CALC_BOX_ENV = algo_calc_env(inputs = (:depth, CALC_BOX_AXIS_INPUTS...), arrays = (:grid_size, ))
 
 "
 Regions nested deeper than this become errors, painted with `ERROR_COLOR`,
@@ -469,25 +449,21 @@ end
 "The algorithm state while expanding a specific `RunRegion`"
 struct RunRegionExpansion{N}
     op::MarkovOpGrammar
-    rng::PRNG
     region::RunRegion{N}
     grid_size::CellIdx{N}
     run_state::RunState{N}
-    calc_macros::OrderedDict{Symbol, CalcMacro}
+    calc_inputs::AlgoCalcInputs{N} # `size` is the region's
 end
 
 "Evaluates a calculation for the current region; errors are logged and replaced with `fallback`"
-eval_calc(p::CalcProgram, ctx::RunRegionExpansion, fallback::CalcValue; extra_inputs...) = calc_evaluate(
-    p, ctx.rng,
+eval_calc(p::CalcProgram, ctx::RunRegionExpansion, fallback::CalcValue; extra_inputs...) = algo_calc_evaluate(
     e -> begin
         log_error(e.msg, "; using ", fallback)
         fallback
     end,
-    ctx.calc_macros
+    p, ctx.calc_inputs
     ;
-    size = run_region_size(ctx.region).data,
     grid_size = ctx.grid_size.data,
-    ndims = length(ctx.grid_size),
     depth = ctx.region.depth,
     extra_inputs...
 )
@@ -558,9 +534,8 @@ function markov_algo_run(op::MarkovOpGrammar,
                     depth_exceeded_symbol_index = next.symbol_index
                 else
                     ctx = RunRegionExpansion{N}(
-                        op, algo_state.rng,
-                        next, grid_size,
-                        run_state, algo.calc_macros
+                        op, next, grid_size, run_state,
+                        AlgoCalcInputs(algo, algo_state, grid; size = run_region_size(next).data)
                     )
 
                     # There are 0+ possible rule productions for a given node/symbol,
@@ -920,7 +895,7 @@ function try_expand!(p::ProdSplit, rule_i::Int, ctx::RunRegionExpansion)::Bool
     end
 
     # Put the children on top of the stack to be processed next.
-    round_sizes!(ctx.run_state.child_lengths, child_sizes, region_length, ctx.rng)
+    round_sizes!(ctx.run_state.child_lengths, child_sizes, region_length, ctx.calc_inputs.rng)
     push_children!(ctx, axis, reversed, i -> p.children[i].symbol_index)
     return true
 end
@@ -1027,7 +1002,7 @@ function try_expand!(p::ProdRepeat, rule_i::Int, ctx::RunRegionExpansion)::Bool
     end
 
     # Push the children.
-    round_sizes!(ctx.run_state.child_lengths, sizes, len, ctx.rng)
+    round_sizes!(ctx.run_state.child_lengths, sizes, len, ctx.calc_inputs.rng)
     push_children!(ctx, axis, reversed, i -> symbol_indices[i])
     return true
 end
@@ -1076,7 +1051,7 @@ function try_expand!(p::ProdPlace, rule_i::Int, ctx::RunRegionExpansion{N})::Boo
     region_size = run_region_size(region)
 
     # Calculate the box, relative to this region.
-    local_box = eval_calc_box(log_error, p.box, region_size, ctx.calc_macros) do calc, axis_inputs
+    local_box = eval_calc_box(log_error, p.box, region_size, ctx.calc_inputs.calc_macros) do calc, axis_inputs
         eval_calc(calc, ctx, 0; axis_inputs...)
     end
     if isnothing(local_box)

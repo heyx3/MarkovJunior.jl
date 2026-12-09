@@ -104,17 +104,11 @@ They can also force the rewrite op to end immediately,
 By default `@rewrite` will apply its rules forever -- until there are no matches left.
 However you can provide a *threshold* as the first argument, to limit this.
 
-The threshold is a [calculation](#calculations), evaluated each time the Op starts,
+The threshold is a [calculation](dsl.md#calculations), evaluated each time the Op starts,
   then rounded to the nearest integer.
 A threshold of 0 or less means the Op does nothing (write e.g. `max(1, size_prod()/100)` if you need at least 1).
-Besides the usual math, it can use:
-* `size`: the size of the grid, as an array.
-  For example `size_prod()` is its total number of pixels/voxels, `size_average()` is its average length along each axis,
-    and `size(1)` (or `size(x)`) is its length along the x axis (see [the array functions](#calculations)).
-* `area`: the number of pixels/voxels being worked on.
-  That's usually the same as `size_prod()`, but inside [`@within_regions`](#within_regions)
-    it only counts the region's own cells, not the dummy cells filling out its bounding box.
-* The algorithm's [`@calc`](#calc) functions.
+It can use the [usual inputs](dsl.md#calculations), such as `size_prod()` for the grid's total number of pixels/voxels,
+  and the algorithm's [`@calc`](dsl.md#calc) functions.
 
 ````julia
 @rewrite 10 R=>G                       # A hard-coded number of matches
