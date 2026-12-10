@@ -7,12 +7,51 @@ const CI = MJ.CalcInterpreter
 ENV_GRID = CI.CalcEnvironment(inputs = (:area, :scale), arrays = (:grid_size, ),
                               constants = (k = 3, ))
 
-"Compiles and evaluates the given expression, checking that its source survives a round-trip"
+"Gets a calculation's result, or `:error` if it raised a `CalcError` (`on_error` isn't used, to test the raw behavior)"
+function calc_result(to_do)
+    try
+        return to_do()
+    catch e
+        if e isa CI.CalcError
+            return :error
+        else
+            rethrow()
+        end
+    end
+end
+"
+Checks that the precompiled version of a calculation gives the same result (or error),
+  and leaves the RNG in the same state, as the interpreter did.
+`rng_before` is a copy of the RNG from before the interpreter ran, and `rng_after` is the one it used.
+"
+function check_precompiled(program, macros, interpreted_result, rng_before, rng_after; inputs...)
+    rng_precompiled = copy(rng_before)
+    precompiled_result = calc_result(() -> CI.calc_evaluate(CI.calc_precompile(program, macros),
+                                                            rng_precompiled; inputs...))
+    @bp_check(precompiled_result === interpreted_result,
+              "`", program, "`: precompiled gave ", precompiled_result, " (", typeof(precompiled_result), "), ",
+              "interpreter gave ", interpreted_result, " (", typeof(interpreted_result), ")")
+    if interpreted_result !== :error
+        @bp_check(rand(copy(rng_precompiled), UInt64) == rand(copy(rng_after), UInt64),
+                  "`", program, "`: precompiled version used the RNG differently")
+    end
+end
+
+"
+Compiles and evaluates the given expression, checking that its source survives a round-trip
+  and that its precompiled version behaves identically
+"
 function calc(expr, env = CI.CalcEnvironment(); rng = PRNG(0x1234), inputs...)
     program = CI.calc_compile(expr, env)
     @bp_check(CI.calc_compile(Meta.parse(string(program)), env) == program,
               "Round-trip failed: ", program, " vs ", Meta.parse(string(program)))
-    return CI.calc_evaluate(program, rng; inputs...)
+    rng_before = copy(rng)
+    result = calc_result(() -> CI.calc_evaluate(program, rng; inputs...))
+    check_precompiled(program, CI.NO_CALC_MACROS, result, rng_before, rng; inputs...)
+    if result === :error
+        CI.calc_evaluate(program, copy(rng_before); inputs...) # Re-throw the error
+    end
+    return result
 end
 "Checks the value and its exact type (allowing for float error)"
 function check_calc(expr, env::CI.CalcEnvironment, expected; kw...)
@@ -21,15 +60,22 @@ function check_calc(expr, env::CI.CalcEnvironment, expected; kw...)
               "`", expr, "` gave ", actual, " (", typeof(actual), "), expected ", expected, " (", typeof(expected), ")")
 end
 check_calc(expr, expected; kw...) = check_calc(expr, CI.CalcEnvironment(), expected; kw...)
-"Checks that compiling or evaluating fails with a `CalcError` (but not its message, which may change)"
+"
+Checks that compiling or evaluating fails with a `CalcError` (but not its message, which may change),
+  for both the interpreter and the precompiled version
+"
 function check_calc_fails(expr, env = CI.CalcEnvironment(); inputs...)
-    try
-        CI.calc_evaluate(CI.calc_compile(expr, env), PRNG(0x1234); inputs...)
+    program = try
+        CI.calc_compile(expr, env)
     catch e
         @bp_check(e isa CI.CalcError, "Expected a CalcError from `", expr, "`, got: ", sprint(showerror, e))
         return nothing
     end
-    error("Should have failed: `", expr, "`")
+    rng = PRNG(0x1234)
+    rng_before = copy(rng)
+    result = calc_result(() -> CI.calc_evaluate(program, rng; inputs...))
+    @bp_check(result === :error, "Should have failed: `", expr, "`")
+    check_precompiled(program, CI.NO_CALC_MACROS, result, rng_before, rng; inputs...)
 end
 
 
@@ -314,18 +360,20 @@ end
 ENV_MACROS = CI.CalcEnvironment(inputs = (:area, :scale), arrays = (:grid_size, ),
                                 constants = (k = 3, ), macros = true)
 macros_of(defs...) = Dict{Symbol, CI.CalcMacro}(CI.calc_macro_parse.(defs)...)
-"Compiles in `ENV_MACROS` and evaluates with the given user functions"
-eval_macros(expr, macros; rng = PRNG(0x1234), inputs...) =
-    CI.calc_evaluate(CI.calc_compile(expr, ENV_MACROS), rng, CI.calc_throw, macros; inputs...)
-function check_macros_fail(expr, macros; inputs...)
-    try
-        eval_macros(expr, macros; inputs...)
-    catch e
-        @bp_check(e isa CI.CalcError, "Expected a CalcError from `", expr, "`, got: ", sprint(showerror, e))
-        return nothing
-    end
-    error("Should have failed: `", expr, "`")
+"
+Compiles in `ENV_MACROS` and evaluates with the given user functions
+  (checking that the precompiled version behaves identically).
+Returns `:error` if evaluation raises a `CalcError`.
+"
+function eval_macros(expr, macros; rng = PRNG(0x1234), inputs...)
+    program = CI.calc_compile(expr, ENV_MACROS)
+    rng_before = copy(rng)
+    result = calc_result(() -> CI.calc_evaluate(program, rng, CI.calc_throw, macros; inputs...))
+    check_precompiled(program, macros, result, rng_before, rng; inputs...)
+    return result
 end
+check_macros_fail(expr, macros; inputs...) =
+    @bp_check(eval_macros(expr, macros; inputs...) === :error, "Should have failed: `", expr, "`")
 
 # Parsing a definition, from an expression or a string, and printing it back.
 let (name, m) = CI.calc_macro_parse(:( half(a) = a / 2 ))
@@ -425,6 +473,32 @@ let env = CI.CalcEnvironment(chars = Dict('w' => 1), macros = true)
     @bp_check(CI.calc_evaluate(CI.calc_compile(:( white() ), env), PRNG(1), CI.calc_throw,
                                macros_of("white() = 'w'")) === 1)
 end
+
+
+#################
+# Precompiled
+
+# Most of `CalcPrecompiled`'s behavior is checked against the interpreter by the helpers above.
+# Errors are passed to the handler, whose result must be a number.
+let program = CI.calc_compile(:( div(area, 0) ), ENV_GRID)
+    @bp_check(CI.calc_evaluate(CI.calc_precompile(program), PRNG(1), e -> -1; area = 3) === -1)
+    @bp_check(CI.calc_evaluate(CI.calc_precompile(program), PRNG(1), e -> -1) === -1) # Missing input
+    @bp_check(calc_result(() -> CI.calc_evaluate(CI.calc_precompile(program), PRNG(1), e -> "oops"; area = 3))
+                === :error)
+end
+# Recursive user functions can't be inlined.
+@bp_check(calc_result(() -> CI.calc_precompile(CI.calc_compile(:( loops(1) ), ENV_MACROS),
+                                               macros_of("loops(a) = a > 0 ? loops(a - 1) : 0")))
+            === :error)
+# User functions are inlined when precompiling, so later changes to the table don't affect it.
+let table = macros_of("bonus() = 1")
+    precompiled = CI.calc_precompile(CI.calc_compile(:( 1 + bonus() ), ENV_MACROS), table)
+    push!(table, CI.calc_macro_parse("bonus() = 10"))
+    @bp_check(CI.calc_evaluate(precompiled, PRNG(1)) === 2)
+end
+# Calculations which differ only in their numbers share compiled code.
+@bp_check(typeof(CI.calc_precompile(CI.calc_compile(:( area * 2 + 1.5 ), ENV_GRID))) ==
+            typeof(CI.calc_precompile(CI.calc_compile(:( area * 7 + 0.5 ), ENV_GRID))))
 
 println("calc_interpreter tests passed")
 

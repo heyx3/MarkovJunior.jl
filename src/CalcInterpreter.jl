@@ -31,6 +31,9 @@ Supported syntax:
     by name each time they're evaluated, in a table given to `calc_evaluate()`.
 
 Compile with `calc_compile(expr, env)`, then evaluate with `calc_evaluate(program, rng[, on_error[, macros]]; inputs...)`.
+For a calculation evaluated very many times (e.g. once per pixel), `calc_precompile()` turns it into
+  specialized Julia code: far faster to evaluate, at the cost of invoking Julia's compiler once
+  (see `CalcPrecompiled`).
 
 Printing a `CalcProgram` gives source which behaves the same, but isn't necessarily the original text.
 "
@@ -45,7 +48,8 @@ export CalcValue, CalcError,
        CalcFunction, CalcEnvironment, CalcProgram,
        CalcMacro, CalcMacros, calc_macro_parse, calc_macro_expr,
        calc_compile, calc_evaluate, calc_throw,
-       calc_is_constant, calc_constant_value, calc_mentions
+       calc_is_constant, calc_constant_value, calc_mentions,
+       CalcPrecompiled, calc_precompile
 
 
 #########################
@@ -995,6 +999,342 @@ sample_curved(a::Bool, b::Bool, t::Float64)::Bool = Bool(sample_curved(Int(a), I
 
 
 #################
+#  Precompiled
+
+"
+A calculation turned into specialized Julia code, for when it's evaluated very many times (e.g. once per pixel).
+Make one with `calc_precompile()`, then evaluate it with `calc_evaluate()` like a `CalcProgram`.
+Its results, including its use of the RNG, are identical to evaluating the original `CalcProgram`.
+
+The calculation's structure is encoded as the type parameter `TTree`, a nested tuple of `Symbol`s and `Int`s,
+  which a `@generated` function turns into code; so each distinct structure costs one run of Julia's compiler
+  (on the order of 10-100 ms), the first time it's evaluated with a given set of input types.
+Its literal values live in the `consts` field rather than the type,
+  so calculations differing only in their numbers share compiled code.
+
+Differences from evaluating the `CalcProgram`:
+* User functions (see `CalcMacro`) are inlined from the table given to `calc_precompile()`;
+    changing that table afterwards has no effect, so precompile again if it changes.
+  A recursive user function can't be inlined, so `calc_precompile()` throws a `CalcError`;
+    evaluate the `CalcProgram` instead.
+* Error messages are less detailed (`calc_evaluate()` still passes them to `on_error`).
+* Array inputs which aren't a tuple or a `Vector` of `Bool`, `Int`, or `Float64`
+    (e.g. a `Vector{Float32}` or a B+ `Vec`) are copied every evaluation, so prefer those types.
+
+Note that the tree is only ever read with `getfield()`/`nfields()` inside `@nospecialize` functions:
+  dispatching on (or iterating) the tree's tuples would make Julia compile code for every subtree's type,
+  which gets extremely slow even for modest calculations.
+"
+struct CalcPrecompiled{TTree, TConsts<:Tuple, TFuncs<:Tuple}
+    program::CalcProgram
+    consts::TConsts
+    funcs::TFuncs # User-injected Julia functions, which can't be type parameters
+end
+Base.print(io::IO, p::CalcPrecompiled) = print(io, p.program)
+Base.show(io::IO, p::CalcPrecompiled) = print(io, "CalcPrecompiled(`", p.program, "`)")
+
+mutable struct PrecompiledEncoder
+    consts::Vector{Any}
+    funcs::Vector{Any}
+    macros::CalcMacros
+    macro_stack::Vector{Symbol}
+end
+
+"
+Turns a compiled calculation into specialized Julia code (see `CalcPrecompiled`).
+User functions are inlined from `macros`.
+Throws a `CalcError` if the calculation can't be precompiled (i.e. it uses a recursive user function).
+"
+function calc_precompile(program::CalcProgram, macros::CalcMacros = NO_CALC_MACROS)::CalcPrecompiled
+    encoder = PrecompiledEncoder(Any[ ], Any[ ], macros, Symbol[ ])
+    tree = (:root, (program.input_names..., ), (program.array_names..., ),
+            encode_node(encoder, program, program.root))
+    consts = (encoder.consts..., )
+    funcs = (encoder.funcs..., )
+    return CalcPrecompiled{tree, typeof(consts), typeof(funcs)}(program, consts, funcs)
+end
+
+# The tree's nodes:
+#   (:root, input_names, array_names, body), where the names are those the top level uses.
+#   (:const, consts_index)
+#   (:input, name)
+#   (:array_element, array_name, fn_name, axis)
+#   (:array_query, array_name, fn_name, query_suffix)
+#   (:call, fn, args...), where `fn` is one of the below.
+#       (:builtin, name), (:builtin_int, name) for `BUILTIN_ROUNDING_TO_INT`, or (:injected, funcs_index, name)
+#   (:comparison, (args...), (fns...))
+#   (:and, lhs, rhs), (:or, lhs, rhs), (:if, condition, if_true, if_false)
+#   (:interval, a, b), (:curve, a, b, power)
+#   (:macro, (args...), (params...), body), where the body sees only the parameters and top-level inputs/arrays.
+#   (:error, message), which raises a `CalcError` if it's evaluated.
+
+function encode_fn(encoder::PrecompiledEncoder, name::Symbol, f::CalcFunction)::Tuple
+    if haskey(BUILTIN_FUNCTIONS, name) && (BUILTIN_FUNCTIONS[name] === f)
+        return (:builtin, name)
+    elseif haskey(BUILTIN_ROUNDING_TO_INT, name) && (BUILTIN_ROUNDING_TO_INT[name] === f)
+        return (:builtin_int, name)
+    else
+        i = findfirst(g -> g === f.f, encoder.funcs)
+        if isnothing(i)
+            push!(encoder.funcs, f.f)
+            i = length(encoder.funcs)
+        end
+        return (:injected, i, name)
+    end
+end
+encode_args(encoder::PrecompiledEncoder, program::CalcProgram, nodes)::Tuple =
+    (Any[ encode_node(encoder, program, n) for n in nodes ]..., )
+
+function encode_node(encoder::PrecompiledEncoder, ::CalcProgram, node::CalcNodeConst)::Tuple
+    push!(encoder.consts, node.value)
+    return (:const, length(encoder.consts))
+end
+encode_node(::PrecompiledEncoder, program::CalcProgram, node::CalcNodeInput)::Tuple =
+    (:input, program.input_names[node.slot])
+encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeArrayElement)::Tuple =
+    (:array_element, program.array_names[node.slot], node.name, encode_node(encoder, program, node.axis))
+encode_node(::PrecompiledEncoder, program::CalcProgram, node::CalcNodeArrayQuery)::Tuple = (
+    :array_query, program.array_names[node.slot], node.name,
+    Symbol(only(suffix for (suffix, query) in ARRAY_QUERIES if query === node.query))
+)
+encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeCall)::Tuple =
+    (:call, encode_fn(encoder, node.name, node.f), encode_args(encoder, program, node.args)...)
+encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeComparison)::Tuple = (
+    :comparison,
+    encode_args(encoder, program, node.args),
+    (Any[ encode_fn(encoder, name, f) for (name, f) in zip(node.op_names, node.ops) ]..., )
+)
+encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeAnd)::Tuple =
+    (:and, encode_args(encoder, program, (node.lhs, node.rhs))...)
+encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeOr)::Tuple =
+    (:or, encode_args(encoder, program, (node.lhs, node.rhs))...)
+encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeIf)::Tuple =
+    (:if, encode_args(encoder, program, (node.condition, node.if_true, node.if_false))...)
+encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeInterval)::Tuple =
+    (:interval, encode_args(encoder, program, (node.a, node.b))...)
+encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeCurvedInterval)::Tuple =
+    (:curve, encode_args(encoder, program, (node.a, node.b, node.power))...)
+function encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeMacroCall)::Tuple
+    # Problems which the interpreter would only find when the call runs become errors at that point in the code.
+    error_node(msg...) = (:error, Symbol(msg...))
+
+    macro_def = get(encoder.macros, node.name, nothing)
+    if isnothing(macro_def)
+        return error_node("Unknown function `", node.name, "`")
+    elseif length(macro_def.params) != length(node.args)
+        return error_node("User function `", node.name, "` takes ", length(macro_def.params), " arguments; ",
+                          "got ", length(node.args))
+    elseif node.name in encoder.macro_stack
+        calc_error("User function `", node.name, "` is recursive, so it can't be precompiled")
+    elseif length(encoder.macro_stack) >= MAX_MACRO_DEPTH
+        return error_node("User function calls are nested more than ", MAX_MACRO_DEPTH, " deep, ",
+                          "at `", node.name, "`")
+    end
+
+    args = encode_args(encoder, program, node.args)
+    body_program = try
+        calc_compile(macro_def.body, calc_macro_body_env(node.outermost_env, macro_def.params),
+                     node.outermost_env)
+    catch e
+        if !isa(e, CalcError)
+            rethrow()
+        end
+        return error_node("In user function `", node.name, "`: ", e.msg)
+    end
+
+    push!(encoder.macro_stack, node.name)
+    body = try
+        encode_node(encoder, body_program, body_program.root)
+    finally
+        pop!(encoder.macro_stack)
+    end
+    return (:macro, args, (macro_def.params..., ), body)
+end
+
+"Converts an array input for a `CalcPrecompiled`, avoiding a copy where possible"
+precompiled_array(x::Tuple, context::String) = map(e -> to_calc_value(e, context), x)
+# Other vector types (e.g. B+ `Vec`) may implement the array queries differently, so only plain `Vector`s are kept.
+precompiled_array(x::Vector{<:CalcValue}, ::String) = x
+precompiled_array(x::AbstractVector, context::String) = CalcValue[ to_calc_value(e, context) for e in x ]
+precompiled_array(x, context::String) = calc_error(context, " should be a 1D array or tuple; got a ", typeof(x))
+
+# Generating code from the tree.
+# As explained in `CalcPrecompiled`'s doc, these functions must not specialize on the tree's types!
+
+"Where each name the generated code refers to comes from"
+struct PrecompiledScope
+    available_names::Vector{Symbol} # The fields of the `inputs` NamedTuple
+    # Inputs and arrays converted at the start, by name:
+    top_level_inputs::Dict{Symbol, Symbol}
+    top_level_arrays::Dict{Symbol, Symbol}
+    params::Dict{Symbol, Symbol} # The current user function's parameters, by name
+end
+
+top_level_locals(scope::PrecompiledScope, is_array::Bool) = is_array ? scope.top_level_arrays : scope.top_level_inputs
+
+tree_field(@nospecialize(t), i::Int) = getfield(t, i)
+tree_fields(@nospecialize(t), first_i::Int = 1)::Vector{Any} = Any[ getfield(t, i) for i in first_i:nfields(t) ]
+
+function emit_fn_call(@nospecialize(fn), arg_exprs::Vector{Any})::Expr
+    kind = tree_field(fn, 1)::Symbol
+    (f_expr, name) = if kind === :builtin
+        name = tree_field(fn, 2)::Symbol
+        (BUILTIN_FUNCTIONS[name].f, name)
+    elseif kind === :builtin_int
+        name = tree_field(fn, 2)::Symbol
+        (BUILTIN_ROUNDING_TO_INT[name].f, name)
+    elseif kind === :injected
+        (:( p.funcs[$(tree_field(fn, 2)::Int)] ), tree_field(fn, 3)::Symbol)
+    else
+        error("Unhandled function kind: ", kind)
+    end
+    return :( $to_calc_value($f_expr($(arg_exprs...)), $(string("function `", name, "`"))) )
+end
+
+"Reads and converts an input (`is_array = false`) or array (`is_array = true`) from the `inputs` NamedTuple"
+emit_conversion(name::Symbol, is_array::Bool)::Expr = if is_array
+    :( $precompiled_array(inputs.$name, $(string("Input `", name, "`"))) )
+else
+    :( $to_calc_value(inputs.$name, $(string("input `", name, "`"))) )
+end
+emit_missing(name::Symbol)::Expr = :( $calc_error($(string("Missing input `", name, "`"))) )
+
+"Gets an input (`is_array = false`) or array (`is_array = true`) by name"
+function emit_name(scope::PrecompiledScope, name::Symbol, is_array::Bool)::Any
+    if !is_array && haskey(scope.params, name)
+        return scope.params[name]
+    elseif haskey(top_level_locals(scope, is_array), name)
+        return top_level_locals(scope, is_array)[name]
+    elseif name in scope.available_names
+        # Only a user function's body uses this name, so it's converted where it's used.
+        return emit_conversion(name, is_array)
+    else
+        return emit_missing(name)
+    end
+end
+
+function emit_node(@nospecialize(t), scope::PrecompiledScope)::Any
+    kind = tree_field(t, 1)::Symbol
+    child(i) = emit_node(tree_field(t, i), scope)
+    if kind === :const
+        return :( p.consts[$(tree_field(t, 2)::Int)] )
+    elseif kind === :input
+        return emit_name(scope, tree_field(t, 2)::Symbol, false)
+    elseif kind === :array_element
+        array = emit_name(scope, tree_field(t, 2)::Symbol, true)
+        return :( $array_element($array, $(child(4)), $(QuoteNode(tree_field(t, 3)::Symbol))) )
+    elseif kind === :array_query
+        array = emit_name(scope, tree_field(t, 2)::Symbol, true)
+        query = ARRAY_QUERIES[String(tree_field(t, 4)::Symbol)]
+        return :( $array_query($array, $query, $(QuoteNode(tree_field(t, 3)::Symbol))) )
+    elseif kind === :call
+        return emit_fn_call(tree_field(t, 2), Any[ child(i) for i in 3:nfields(t) ])
+    elseif kind === :comparison
+        # Like the interpreter, each value is only evaluated if the comparisons before it passed.
+        value_exprs = Any[ emit_node(v, scope) for v in tree_fields(tree_field(t, 2)) ]
+        fns = tree_fields(tree_field(t, 3))
+        function emit_chain(i::Int, lhs::Symbol)::Expr
+            rhs = gensym("rhs")
+            passed = emit_fn_call(fns[i], Any[ lhs, rhs ])
+            name = string(tree_field(fns[i], nfields(fns[i])))
+            return :(
+                let $rhs = $(value_exprs[i + 1])
+                    if $expect_bool($passed, $name)
+                        $((i == length(fns)) ? true : emit_chain(i + 1, rhs))
+                    else
+                        false
+                    end
+                end
+            )
+        end
+        first_lhs = gensym("lhs")
+        return :( let $first_lhs = $(value_exprs[1])
+                      $(emit_chain(1, first_lhs))
+                  end )
+    elseif kind === :and
+        return :( $expect_bool($(child(2)), "&&") && $expect_bool($(child(3)), "&&") )
+    elseif kind === :or
+        return :( $expect_bool($(child(2)), "||") || $expect_bool($(child(3)), "||") )
+    elseif kind === :if
+        return :( $expect_bool($(child(2)), "if") ? $(child(3)) : $(child(4)) )
+    elseif kind === :interval
+        return :( $sample_interval($(child(2)), $(child(3)), rng) )
+    elseif kind === :curve
+        return :( $sample_curved_interval($(child(2)), $(child(3)), $(child(4)), rng) )
+    elseif kind === :macro
+        # Each argument is evaluated once, in order, before the body.
+        # The body only sees its own parameters and the top-level inputs.
+        arg_exprs = Any[ emit_node(a, scope) for a in tree_fields(tree_field(t, 2)) ]
+        params = Symbol[ p for p in tree_fields(tree_field(t, 3)) ]
+        param_locals = Symbol[ gensym(p) for p in params ]
+        body_scope = PrecompiledScope(scope.available_names, scope.top_level_inputs, scope.top_level_arrays,
+                                      Dict(zip(params, param_locals)))
+        return Expr(:let,
+            Expr(:block, (:( $local_name = $arg ) for (local_name, arg) in zip(param_locals, arg_exprs))...),
+            emit_node(tree_field(t, 4), body_scope)
+        )
+    elseif kind === :error
+        return :( $calc_error($(String(tree_field(t, 2)::Symbol))) )
+    else
+        error("Unhandled precompiled node: ", kind)
+    end
+end
+
+"Generates the code for a `CalcPrecompiled`, given the names of the inputs it's evaluated with"
+function emit_precompiled(@nospecialize(tree), input_names::Vector{Symbol})::Expr
+    scope = PrecompiledScope(input_names, Dict{Symbol, Symbol}(), Dict{Symbol, Symbol}(), Dict{Symbol, Symbol}())
+
+    # Like the interpreter, the top level's inputs and arrays are all converted up-front.
+    prelude = Any[ ]
+    for (field_i, is_array) in ((2, false), (3, true))
+        for name in tree_fields(tree_field(tree, field_i))
+            name::Symbol
+            if name in input_names
+                local_name = gensym(name)
+                top_level_locals(scope, is_array)[name] = local_name
+                push!(prelude, :( $local_name = $(emit_conversion(name, is_array)) ))
+            else
+                push!(prelude, emit_missing(name))
+            end
+        end
+    end
+
+    return quote
+        $(Expr(:meta, :inline))
+        $(prelude...)
+        $(emit_node(tree_field(tree, 4), scope))
+    end
+end
+
+@generated function evaluate_precompiled(p::CalcPrecompiled{TTree}, rng::AbstractRNG,
+                                         inputs::NamedTuple{TNames}
+                                        ) where {TTree, TNames}
+    return emit_precompiled(TTree, Symbol[ n for n in TNames ])
+end
+
+"
+Evaluates a precompiled calculation, exactly like evaluating its `CalcProgram`
+  (except that its user functions were fixed when it was precompiled).
+"
+function calc_evaluate(p::CalcPrecompiled, rng::AbstractRNG = Random.default_rng(), on_error = calc_throw
+                       ; inputs...)::CalcValue
+    try
+        return evaluate_precompiled(p, rng, values(inputs))
+    catch e
+        msg = if e isa CalcError
+            e.msg
+        elseif e isa CalcFunctionErrors
+            sprint(showerror, e)
+        else
+            rethrow()
+        end
+        return to_calc_value(on_error(CalcError(string("In `", p.program, "`: ", msg))),
+                             "the error handler")
+    end
+end
+
+
+#################
 #  Precompiling
 
 # Exercise every kind of node, so the first real calculation doesn't wait on the JIT.
@@ -1016,6 +1356,10 @@ sample_curved(a::Bool, b::Bool, t::Float64)::Bool = Bool(sample_curved(Int(a), I
         calc_evaluate(program, Random.Xoshiro(1); x = 3, a = (1, 2, 3))
         calc_evaluate(program, Random.Xoshiro(1), e -> 0; x = 3.5, a = [ 1.5, 2.5 ])
         string(program)
+        # Precompiling exercises the encoder and code generator;
+        #    each calculation's own code is still compiled when it's first evaluated.
+        precompiled = calc_precompile(program)
+        emit_precompiled(typeof(precompiled).parameters[1], Symbol[ :x, :a ])
     end
 
     macro_env = CalcEnvironment(inputs = (:x, ), arrays = (:a, ), chars = Dict('b' => 0), macros = true)
@@ -1024,6 +1368,9 @@ sample_curved(a::Bool, b::Bool, t::Float64)::Bool = Bool(sample_curved(Int(a), I
     program = calc_compile(:( half(x) * k() ), macro_env)
     calc_evaluate(program, Random.Xoshiro(1), calc_throw, macros; x = 3, a = (1, 2, 3))
     string(calc_macro_expr(:half, macros[:half]))
+    precompiled = calc_precompile(program, macros)
+    emit_precompiled(typeof(precompiled).parameters[1], Symbol[ :x, :a ])
+    calc_evaluate(calc_precompile(calc_compile(:( x * 2 ), env)), Random.Xoshiro(1); x = 3.0)
 end
 
 end # module
