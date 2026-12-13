@@ -12,11 +12,19 @@ In some places (mentioned below) you can surround a whole expression with `each(
   to force it to be recomputed each time it's needed.
 Special calculator values are as follows:
 
-* The usual `size` operations, normally telling you the resolution of the grid,
+* The `size` operations, normally telling you the resolution of the grid,
   now tell you the resolution of the current region within the grammar
   (and `area` is the region's cell count).
-* A similar group of operations named `grid_size` tell you the resolution of the whole grid.
-* `depth` counts how many rules led to this box (starting at 0 for `ROOT`).
+  * A new array `grid_size` tells you about the resolution of the entire grid.
+* `region_min` is the coordinate of the current region's min pixel, as an array.
+* The `cell_at` function, normally reading the pixel at a grid coordinate,
+  now reads the pixel at a *region* coordinate -- so `cell_at(1, 1)` is the min region corner
+  and "out-of-bounds" values like `cell_at(0, 0)` may actually be within the grid!
+  * A new function `grid_cell_at` reads pixels relative to the entire grid space.
+  * Because grammar nodes are fully expanded before any pixel changes happen,
+  these calls almost always read the original pixel values of the grid.
+  The exception is when running Ops within a region.
+* `depth` counts how many rules led to the current box (starting at 0 for `ROOT`).
 
 ## Rule syntax
 

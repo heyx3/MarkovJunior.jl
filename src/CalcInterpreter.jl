@@ -20,6 +20,14 @@ Supported syntax:
     `a_sum()`, `a_prod()`, `a_average()`, `a_median()`, and `a_len()`.
 * Comparisons, including chains like `0 < x <= 1`
 * `!`, `&&`, `||`, `a ? b : c`, and `if`/`elseif`/`else` (which must have an `else`)
+* `switch(value, key => result, ..., default)`, which gives the result of the first key equal to the value,
+    or the default if none are. Keys can be any expression, not just constants,
+    and are only evaluated until one matches; only that case's result is evaluated.
+  `switch` is reserved for this and isn't a normal function.
+* `snap_gradient(t, first_value, stop => value, ...)`, a stepped (nearest-sampled) gradient:
+    the value of the last stop that `t` reaches (`t >= stop`), or `first_value` if it reaches none.
+  Stops should be in increasing order. Only the chosen value is evaluated.
+  `snap_gradient` is reserved for this and isn't a normal function.
 * Random intervals `a:b`, which pick a random value from `a` to `b` (inclusive) every time they're evaluated.
   Two `Int`s pick an `Int`, while any other pair of numbers picks a `Float64` (so `0.5:2` is a `Float64` interval).
   `false:true` flips a coin, and `Bool`s can't be mixed with numbers. The ends may come in either order.
@@ -101,15 +109,21 @@ The function should be pure (always giving the same output for the same inputs),
   because calls with constant arguments are evaluated once while compiling.
 It should return a number (see `CalcValue`), and is allowed to throw common math errors
   like `DomainError` or `DivideError` (or call `error()`), which become a `CalcError`.
+
+If `needs_context` is true, it's called as `f(context, args...)`,
+  with the context given to `calc_evaluate()` (e.g. to read some outside state).
+Such calls are never evaluated while compiling.
 "
 struct CalcFunction
     f::Any
     n_args::UnitRange{Int}
+    needs_context::Bool
 end
-CalcFunction(f, n_args::Integer) = CalcFunction(f, n_args:n_args)
-CalcFunction(f, min_args::Integer, max_args::Integer) = CalcFunction(f, min_args:max_args)
+CalcFunction(f, n_args::UnitRange{Int}; needs_context::Bool = false) = CalcFunction(f, n_args, needs_context)
+CalcFunction(f, n_args::Integer; kw...) = CalcFunction(f, n_args:n_args; kw...)
+CalcFunction(f, min_args::Integer, max_args::Integer; kw...) = CalcFunction(f, min_args:max_args; kw...)
 "Without an argument count, the function accepts any number of arguments (checked only when it's called)"
-CalcFunction(f) = CalcFunction(f, 0:VARIADIC)
+CalcFunction(f; kw...) = CalcFunction(f, 0:VARIADIC; kw...)
 
 format_arg_count(n_args::UnitRange{Int}) = if first(n_args) == last(n_args)
     string(first(n_args))
@@ -124,9 +138,9 @@ const CalcFunctionErrors = Union{DomainError, DivideError, InexactError, Overflo
                                  ArgumentError, BoundsError, MethodError, ErrorException}
 
 "Calls a function from inside a calculation, turning its common errors into `CalcError`"
-function call_calc_function(f::CalcFunction, name::Symbol, args::CalcValue...)::CalcValue
+function call_calc_function(f::CalcFunction, name::Symbol, context, args::CalcValue...)::CalcValue
     result = try
-        f.f(args...)
+        f.needs_context ? f.f(context, args...) : f.f(args...)
     catch e
         if e isa CalcFunctionErrors
             calc_error("`", name, "(", join(args, ", "), ")` failed: ", sprint(showerror, e))
@@ -228,7 +242,7 @@ const BUILTIN_ROUNDING_TO_INT = Dict{Symbol, CalcFunction}(
 )
 
 "Function-call syntax with special meaning, which users can't define"
-const RESERVED_FUNCTION_NAMES = Set{Symbol}([ :curve ])
+const RESERVED_FUNCTION_NAMES = Set{Symbol}([ :curve, :switch, :snap_gradient ])
 
 const BUILTIN_CONSTANTS = Dict{Symbol, CalcValue}(
     :pi => Float64(pi),
@@ -464,6 +478,19 @@ struct CalcNodeIf <: CalcNode
     if_true::CalcNode
     if_false::CalcNode
 end
+"
+Compares a value to each key in order, as `matches(value, key)`,
+  then evaluates only the first matching key's result (or the default if none match).
+Implements `switch()` (with `==`) and `snap_gradient()` (with `>=`, and its stops reversed).
+"
+struct CalcNodeSwitch <: CalcNode
+    value::CalcNode
+    keys::Vector{CalcNode}
+    results::Vector{CalcNode}
+    default::CalcNode
+    match_name::Symbol
+    matches::CalcFunction # From the environment
+end
 struct CalcNodeInterval <: CalcNode
     a::CalcNode
     b::CalcNode
@@ -689,6 +716,12 @@ function compile_call(compiler::CalcCompiler, expr::Expr)
         return CalcNodeCurvedInterval(interval.a, interval.b, power)
     end
 
+    if fn_name == :switch
+        return compile_switch(compiler, expr)
+    elseif fn_name == :snap_gradient
+        return compile_snap_gradient(compiler, expr)
+    end
+
     # Rounding to Int, e.g. `floor(Int, x)`:
     if haskey(BUILTIN_ROUNDING_TO_INT, fn_name) && (length(raw_args) == 2) && (raw_args[1] == :Int) &&
        (compiler.env.functions[fn_name] === BUILTIN_FUNCTIONS[fn_name])
@@ -749,9 +782,74 @@ function compile_comparison(compiler::CalcCompiler, expr::Expr)
     return try_fold(CalcNodeComparison(value_nodes, op_names, ops), expr)
 end
 
+"Whether the expression is a case of a `switch()` or `snap_gradient()`, `key => result`"
+is_calc_case(e)::Bool = Base.isexpr(e, :call, 3) && (e.args[1] == :(=>))
+
+function compile_switch(compiler::CalcCompiler, expr::Expr)
+    if length(expr.args) < 3
+        calc_error("Expected `switch(value, key => result, ..., default)`, got `", expr, "`")
+    end
+    case_exprs = expr.args[3:(end-1)]
+    default_expr = expr.args[end]
+    if !all(is_calc_case, case_exprs)
+        calc_error("Each `switch` argument between the value and the default must be `key => result`, ",
+                   "in `", expr, "`")
+    elseif is_calc_case(default_expr)
+        calc_error("`switch` needs a default value as its last argument, in `", expr, "`")
+    end
+    return compile_cases(compiler, expr, :(==), expr.args[2], case_exprs, default_expr)
+end
+
+function compile_snap_gradient(compiler::CalcCompiler, expr::Expr)
+    if length(expr.args) < 3
+        calc_error("Expected `snap_gradient(t, first_value, stop => value, ...)`, got `", expr, "`")
+    end
+    first_expr = expr.args[3]
+    stop_exprs = expr.args[4:end]
+    if is_calc_case(first_expr)
+        calc_error("`snap_gradient` needs a starting value before its stops, in `", expr, "`")
+    elseif !all(is_calc_case, stop_exprs)
+        calc_error("Each `snap_gradient` argument after the starting value must be `stop => value`, ",
+                   "in `", expr, "`")
+    end
+    # The last stop that `t` reaches wins, so check them from the end.
+    return compile_cases(compiler, expr, :(>=), expr.args[2], reverse(stop_exprs), first_expr)
+end
+
+"Compiles a `CalcNodeSwitch`, using the environment's function `match_name` to compare the value to each key"
+function compile_cases(compiler::CalcCompiler, expr::Expr, match_name::Symbol,
+                       value_expr, case_exprs::Vector, default_expr)::CalcNode
+    matches = compiler.env.functions[match_name]
+    value = compile_node(compiler, value_expr)
+    keys = CalcNode[ ]
+    results = CalcNode[ ]
+    for case_expr in case_exprs
+        key = compile_node(compiler, case_expr.args[2])
+        # While every earlier case was decided, a constant key with a constant value is decided now,
+        #   like a constant `if` condition: only the taken result is compiled.
+        if isempty(keys) && (value isa CalcNodeConst) && (key isa CalcNodeConst) && !matches.needs_context
+            if expect_bool(call_calc_function(matches, match_name, nothing, value.value, key.value), expr)
+                return compile_node(compiler, case_expr.args[3])
+            else
+                continue
+            end
+        end
+        push!(keys, key)
+        push!(results, compile_node(compiler, case_expr.args[3]))
+    end
+    default = compile_node(compiler, default_expr)
+
+    return isempty(keys) ? default : CalcNodeSwitch(value, keys, results, default, match_name, matches)
+end
+
 children(node::CalcNodeCall) = node.args
 children(node::CalcNodeComparison) = node.args
 children(node::Union{CalcNodeAnd, CalcNodeOr}) = (node.lhs, node.rhs)
+
+"Whether the node itself calls a function which needs the evaluation's context, so it can't be folded"
+needs_context(node::CalcNodeCall) = node.f.needs_context
+needs_context(node::CalcNodeComparison) = any(op -> op.needs_context, node.ops)
+needs_context(::CalcNode) = false
 
 "
 If all the node's children are constant, evaluates it now and returns a constant node.
@@ -759,7 +857,7 @@ If the evaluation fails, the node is kept as-is, so the error only happens if it
   (e.g. in an `if` branch that's never taken).
 "
 function try_fold(node::CalcNode, expr)::CalcNode
-    if all(child -> child isa CalcNodeConst, children(node))
+    if all(child -> child isa CalcNodeConst, children(node)) && !needs_context(node)
         try
             return CalcNodeConst(eval_node(node, nothing))
         catch e
@@ -778,6 +876,7 @@ end
 # Deliberately not specialized on the RNG type, so that the precompiled evaluator works for any RNG.
 struct CalcEvalState
     rng::AbstractRNG
+    context::Any # Given to functions which need it (see `CalcFunction`)
     input_values_by_slot::Vector{CalcValue}
     array_values_by_slot::Vector{Vector{CalcValue}}
 
@@ -801,16 +900,18 @@ By default it throws the error; you could instead log it and return a sane fallb
 
 `macros` holds the user functions (see `CalcMacro`) which calls are looked up in,
   if the calculation was compiled in an environment that allows them.
+
+`context` is passed to any functions which need it (see `CalcFunction`).
 "
 function calc_evaluate(program::CalcProgram, rng::AbstractRNG = Random.default_rng(), on_error = calc_throw,
-                       macros::CalcMacros = NO_CALC_MACROS
+                       macros::CalcMacros = NO_CALC_MACROS, context = nothing
                        ; inputs...)::CalcValue
     if program.root isa CalcNodeConst
         return program.root.value
     end
 
     try
-        return evaluate_program(program, rng, macros, values(inputs), 0)
+        return evaluate_program(program, rng, context, macros, values(inputs), 0)
     catch e
         if !isa(e, CalcError)
             rethrow()
@@ -821,7 +922,7 @@ function calc_evaluate(program::CalcProgram, rng::AbstractRNG = Random.default_r
 end
 
 "Evaluates a program, throwing any `CalcError` as-is"
-function evaluate_program(program::CalcProgram, rng::AbstractRNG, macros::CalcMacros,
+function evaluate_program(program::CalcProgram, rng::AbstractRNG, context, macros::CalcMacros,
                           all_given_inputs_and_arrays, macro_depth::Int)::CalcValue
     function get_given(name)
         if !haskey(all_given_inputs_and_arrays, name)
@@ -830,7 +931,7 @@ function evaluate_program(program::CalcProgram, rng::AbstractRNG, macros::CalcMa
         return all_given_inputs_and_arrays[name]
     end
     state = CalcEvalState(
-        rng,
+        rng, context,
         CalcValue[ to_calc_value(get_given(name), "input `$name`") for name in program.input_names ],
         Vector{CalcValue}[ to_calc_array(get_given(name), name) for name in program.array_names ],
         macros, all_given_inputs_and_arrays, macro_depth
@@ -867,25 +968,30 @@ function array_query(array, query, fn_name::Symbol)::CalcValue
     end
     return to_calc_value(query(array), "function `$fn_name`")
 end
+# While folding constants there's no state, and so no context.
+eval_context(::Nothing) = nothing
+eval_context(state::CalcEvalState) = state.context
+
 function eval_node(node::CalcNodeCall, state)::CalcValue
     # Avoid allocating for the common argument counts.
     args = node.args
+    context = eval_context(state)
     if length(args) == 1
-        return call_calc_function(node.f, node.name, eval_node(args[1], state))
+        return call_calc_function(node.f, node.name, context, eval_node(args[1], state))
     elseif length(args) == 2
-        return call_calc_function(node.f, node.name, eval_node(args[1], state), eval_node(args[2], state))
+        return call_calc_function(node.f, node.name, context, eval_node(args[1], state), eval_node(args[2], state))
     elseif length(args) == 3
-        return call_calc_function(node.f, node.name, eval_node(args[1], state), eval_node(args[2], state),
-                                                     eval_node(args[3], state))
+        return call_calc_function(node.f, node.name, context, eval_node(args[1], state), eval_node(args[2], state),
+                                                              eval_node(args[3], state))
     else
-        return call_calc_function(node.f, node.name, (eval_node(arg, state) for arg in args)...)
+        return call_calc_function(node.f, node.name, context, (eval_node(arg, state) for arg in args)...)
     end
 end
 function eval_node(node::CalcNodeComparison, state)::CalcValue
     value_lhs = eval_node(node.args[1], state)
     for op_i in 1:length(node.ops)
         value_rhs = eval_node(node.args[op_i + 1], state)
-        result = call_calc_function(node.ops[op_i], node.op_names[op_i], value_lhs, value_rhs)
+        result = call_calc_function(node.ops[op_i], node.op_names[op_i], eval_context(state), value_lhs, value_rhs)
         if !expect_bool(result, node.op_names[op_i])
             return false
         end
@@ -901,6 +1007,17 @@ eval_node(node::CalcNodeIf, state)::CalcValue = if expect_bool(eval_node(node.co
     eval_node(node.if_true, state)
 else
     eval_node(node.if_false, state)
+end
+function eval_node(node::CalcNodeSwitch, state)::CalcValue
+    value = eval_node(node.value, state)
+    for (key, result) in zip(node.keys, node.results)
+        if expect_bool(call_calc_function(node.matches, node.match_name, eval_context(state),
+                                          value, eval_node(key, state)),
+                       node.match_name)
+            return eval_node(result, state)
+        end
+    end
+    return eval_node(node.default, state)
 end
 eval_node(node::CalcNodeInterval, state::CalcEvalState)::CalcValue =
     sample_interval(eval_node(node.a, state), eval_node(node.b, state), state.rng)
@@ -969,7 +1086,7 @@ function eval_node(node::CalcNodeMacroCall, state::CalcEvalState)::CalcValue
 
         # The body sees the caller's inputs, with the parameters on top.
         body_inputs = merge(state.all_given_inputs_and_arrays, NamedTuple{Tuple(macro_def.params)}(arg_values))
-        return evaluate_program(program, state.rng, state.macros, body_inputs, state.macro_depth + 1)
+        return evaluate_program(program, state.rng, state.context, state.macros, body_inputs, state.macro_depth + 1)
     catch e
         if !isa(e, CalcError)
             rethrow()
@@ -1062,8 +1179,10 @@ end
 #   (:array_query, array_name, fn_name, query_suffix)
 #   (:call, fn, args...), where `fn` is one of the below.
 #       (:builtin, name), (:builtin_int, name) for `BUILTIN_ROUNDING_TO_INT`, or (:injected, funcs_index, name)
+#       (or `:injected_with_context` instead of `:injected`, for a function which needs the context).
 #   (:comparison, (args...), (fns...))
 #   (:and, lhs, rhs), (:or, lhs, rhs), (:if, condition, if_true, if_false)
+#   (:switch, value, (keys...), (results...), default, match_fn)
 #   (:interval, a, b), (:curve, a, b, power)
 #   (:macro, (args...), (params...), body), where the body sees only the parameters and top-level inputs/arrays.
 #   (:error, message), which raises a `CalcError` if it's evaluated.
@@ -1079,7 +1198,7 @@ function encode_fn(encoder::PrecompiledEncoder, name::Symbol, f::CalcFunction)::
             push!(encoder.funcs, f.f)
             i = length(encoder.funcs)
         end
-        return (:injected, i, name)
+        return (f.needs_context ? :injected_with_context : :injected, i, name)
     end
 end
 encode_args(encoder::PrecompiledEncoder, program::CalcProgram, nodes)::Tuple =
@@ -1110,6 +1229,14 @@ encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeOr)
     (:or, encode_args(encoder, program, (node.lhs, node.rhs))...)
 encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeIf)::Tuple =
     (:if, encode_args(encoder, program, (node.condition, node.if_true, node.if_false))...)
+encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeSwitch)::Tuple = (
+    :switch,
+    encode_node(encoder, program, node.value),
+    encode_args(encoder, program, node.keys),
+    encode_args(encoder, program, node.results),
+    encode_node(encoder, program, node.default),
+    encode_fn(encoder, node.match_name, node.matches)
+)
 encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeInterval)::Tuple =
     (:interval, encode_args(encoder, program, (node.a, node.b))...)
 encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeCurvedInterval)::Tuple =
@@ -1183,10 +1310,13 @@ function emit_fn_call(@nospecialize(fn), arg_exprs::Vector{Any})::Expr
     elseif kind === :builtin_int
         name = tree_field(fn, 2)::Symbol
         (BUILTIN_ROUNDING_TO_INT[name].f, name)
-    elseif kind === :injected
+    elseif kind in (:injected, :injected_with_context)
         (:( p.funcs[$(tree_field(fn, 2)::Int)] ), tree_field(fn, 3)::Symbol)
     else
         error("Unhandled function kind: ", kind)
+    end
+    if kind === :injected_with_context
+        arg_exprs = Any[ :context, arg_exprs... ]
     end
     return :( $to_calc_value($f_expr($(arg_exprs...)), $(string("function `", name, "`"))) )
 end
@@ -1257,6 +1387,21 @@ function emit_node(@nospecialize(t), scope::PrecompiledScope)::Any
         return :( $expect_bool($(child(2)), "||") || $expect_bool($(child(3)), "||") )
     elseif kind === :if
         return :( $expect_bool($(child(2)), "if") ? $(child(3)) : $(child(4)) )
+    elseif kind === :switch
+        # Like the interpreter, keys are evaluated until one matches, and only its result is evaluated.
+        key_exprs = Any[ emit_node(k, scope) for k in tree_fields(tree_field(t, 3)) ]
+        result_exprs = Any[ emit_node(r, scope) for r in tree_fields(tree_field(t, 4)) ]
+        match_fn = tree_field(t, 6)
+        match_name = string(tree_field(match_fn, nfields(match_fn)))
+        value = gensym("value")
+        chain = child(5)
+        for i in length(key_exprs):-1:1
+            matched = emit_fn_call(match_fn, Any[ value, key_exprs[i] ])
+            chain = :( $expect_bool($matched, $match_name) ? $(result_exprs[i]) : $chain )
+        end
+        return :( let $value = $(child(2))
+                      $chain
+                  end )
     elseif kind === :interval
         return :( $sample_interval($(child(2)), $(child(3)), rng) )
     elseif kind === :curve
@@ -1306,7 +1451,7 @@ function emit_precompiled(@nospecialize(tree), input_names::Vector{Symbol})::Exp
     end
 end
 
-@generated function evaluate_precompiled(p::CalcPrecompiled{TTree}, rng::AbstractRNG,
+@generated function evaluate_precompiled(p::CalcPrecompiled{TTree}, rng::AbstractRNG, context,
                                          inputs::NamedTuple{TNames}
                                         ) where {TTree, TNames}
     return emit_precompiled(TTree, Symbol[ n for n in TNames ])
@@ -1314,12 +1459,13 @@ end
 
 "
 Evaluates a precompiled calculation, exactly like evaluating its `CalcProgram`
-  (except that its user functions were fixed when it was precompiled).
+  (except that its user functions were fixed when it was precompiled, so there's no `macros` parameter).
 "
-function calc_evaluate(p::CalcPrecompiled, rng::AbstractRNG = Random.default_rng(), on_error = calc_throw
+function calc_evaluate(p::CalcPrecompiled, rng::AbstractRNG = Random.default_rng(), on_error = calc_throw,
+                       context = nothing
                        ; inputs...)::CalcValue
     try
-        return evaluate_precompiled(p, rng, values(inputs))
+        return evaluate_precompiled(p, rng, context, values(inputs))
     catch e
         msg = if e isa CalcError
             e.msg
@@ -1346,6 +1492,8 @@ end
         :( 0 < x <= a_sum() && !(x == a_min_axis()) || a_median() > a_average() ),
         :( x > 2 ? (1:6) + (0.5:1.5) + curve(9:1, x) : floor(Int, sqrt(x)) ),
         :( curve(false:true, 2) ? curve(0.0:float(x), 0.5) : x ),
+        :( switch(x, 1 => a(1), a_len() => 0.5:1.5, x + 1) ),
+        :( snap_gradient(x / a_max(), 0, 0.25 => 1, 0.5 => x) ),
         :( if false:true
                lerp(0.0, a_prod(), inv_lerp(1, a_len(), x))
            else
@@ -1371,6 +1519,12 @@ end
     precompiled = calc_precompile(program, macros)
     emit_precompiled(typeof(precompiled).parameters[1], Symbol[ :x, :a ])
     calc_evaluate(calc_precompile(calc_compile(:( x * 2 ), env)), Random.Xoshiro(1); x = 3.0)
+
+    context_env = CalcEnvironment(inputs = (:x, ),
+                                  functions = (at = CalcFunction((c, i) -> c[i], 1; needs_context = true), ))
+    program = calc_compile(:( at(x) + at(1) ), context_env)
+    calc_evaluate(program, Random.Xoshiro(1), calc_throw, NO_CALC_MACROS, (5, 6); x = 2)
+    emit_precompiled(typeof(calc_precompile(program)).parameters[1], Symbol[ :x ])
 end
 
 end # module

@@ -151,73 +151,17 @@ end
 
 ## Calculations
 
-Many number and boolean values in the language can be arbitrary calculator expressions,
-  using standard math functions like `min`, `clamp`, `lerp`, `log`, etc.
+Many number, boolean, and color values across the DSL can be arbitrary calculator expressions.
+For example the number of times a `@rewrite` Op runs (its "threshold" -- `@rewrite 5 R=>G` is 5)
+  may be relative to the grid size (`@rewrite (area/100) ...`),
+  or randomized (`@rewrite (2:5) ...`),
+  or anything else.
 
-All functions are guaranteed to run deterministically across different machines
-  (though not across different Julia versions).
-This comes at the cost of extremely small precision loss in places.
+All calculator math is guaranteed to run deterministically across different machines
+  (though not across different Julia versions),
+  only at the cost of some performance and extremely small imprecision.
 
-Values can also be randomly chosen from a range with `a:b`.
-It's an inclusive integer range when `a` and `b` are both ints,
-  otherwise it's an inclusive continuous float range.
-It does not matter which of the two ends comes first.
-Also note that you can represent a random boolean as `true:false` or `false:true`.
-
-You can bias towards one end of a random range with `curve(a:b, p)`.
-`p` is an exponent; values above 1 bias towards `a` while values near 0 bias towards `b`.
-
-You can define your own functions (or consts, or parameters) with [`@calc`](#calc).
-
-If a calculation fails while running, the error is logged and a suitable fallback value is used instead.
-
-Values are `Bool`, `Int`, or `Float64`, and follow Julia's typing rules (`7 / 2` is `3.5` but `7 ÷ 2` is `3`).
-Note that Julia editors like VSCode have shorthand for odd symbols, like `\div` for `÷`,
-  however there is almost always an ASCII equivalent anyway -- for `÷` it's `div(n, d)`.
-The built-in functions and constants are:
-
-| | |
-|---|---|
-| Arithmetic | `+ - * / ^`, `÷` (or `div`), `%` (or `rem`), `mod`, `fld`, `cld`, `abs`, `sign`, `min`, `max`, `clamp(x, lo, hi)` |
-| Interpolation | `lerp(a, b, t)`, `inv_lerp(a, b, x)` |
-| Rounding | `floor`, `ceil`, `round`, `trunc` (Put `Int` as the first argument to also cast -- `floor(Int, x)`) |
-| Conversion | `Int`, `Float64`, `float`, `iseven`, `isodd` |
-| Powers and logs | `sqrt` (or `√`), `exp`, `exp2`, `log` (or `log(base, x)`), `log2`, `log10` |
-| Trigonometry | `sin`, `cos`, `tan` (in degrees), and `sinT(t)`/`cosT(t)` which take a number of full turns, so they repeat every 1 (handy with time or a `lerp` `t`) |
-| Logic | `!`, `&&`, `\|\|`, `a ? b : c` (or `if`/`else`), and comparisons `== != < <= > >=` (also `≠ ≤ ≥`). These can be chained like `0 < x <= 10` |
-| Bitwise | `&`, `\|`, `xor` (or `⊻`), `~`, `<<`, `>>`, `>>>`, on `Int`s (or on `Bool`s, as logic without short-circuiting) |
-| Randomness | `a:b`, `curve(a:b, p)` (see above) |
-| Noise | `perlin(seed, x, ...)`: Perlin noise from 0 to 1 (averaging 0.5), in as many dimensions as you give coordinates. The seed is an `Int`; usually you want the built-in `seed` input (see below), as a random one like `1:1000` would be re-rolled every time the calculation runs. Features are about 1 unit wide and every integer point is exactly 0.5, so scale coordinates down for bigger features, e.g. `perlin(seed, x / 8, y / 8)`. In more dimensions, values far from 0.5 get rarer |
-| Constants | `pi` (or `π`), `ℯ` (or `exp(1)` give or take float error), `Inf`, `true`, `false` |
-| Cell types | Character literals like `'b'` are that cell type's integer code (other characters are an error) |
-
-The trigonometry functions are accurate for any angle, and exact at every quarter turn
-  (e.g. `sin(180)` and `cosT(0.25)` are exactly 0).
-Other trigonometry, like `asin` or `atan`, isn't available yet.
-
-Every calculation can reference these inputs:
-
-* `size`: the resolution of the current grid, as an array (see below).
-  A few places give a different size instead, such as `@grammar` giving the current region's size.
-* `area`: how many pixels/voxels are being worked on.
-  Usually that's `size_prod()`, but inside [`@within_regions`](#within_regions)
-    it only counts the region's own cells, not the dummy cells filling out its bounding box.
-* `ndims`: the number of dimensions, i.e. `size_len()`.
-* `seed`: a random non-negative `Int` picked at the start of the run.
-  It's mainly for noise, e.g. `perlin(seed, x / 8, y / 8)`,
-    though you could also use it to fix a random axis (`(seed%3)+1`).
-
-Many places that take a calc expression also offer custom inputs specific to that context.
-
-Array inputs exist, and come with a specific group of functions to query them.
-Using `size` as an example, here are the functions you may call for an array input:
-
-* `size(i)` retrieves the `i`th component. Feel free to use the axis names `x`, `y`, `z`, `w`.
-* `size_len()` retrieves the number of elements.
-  Note that in the specific case of `size`, you can instead use the constant `ndims`.
-* `size_min()`/`size_max()` and `size_min_axis()`/`size_max_axis()` get the smallest/largest element, or its index, respectively.
-* `size_sum()`, `size_prod()`, `size_average()`, and `size_median()`, calculate a value based on every element in `size`.
-  Note that in the specific case of `size`, you can instead use the constant `area`.
+For a full rundown, see [this document](dsl_calculations.md).
 
 ## `@pragma`
 

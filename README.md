@@ -38,6 +38,11 @@ The algorithm runs deterministically across every machine, but *not* every Julia
 
 Math, GUI, and rendering are all built on top of my [game framework, **B+**](https://github.com/heyx3/B-plus).
 
+## Scenes
+
+Many algorithms can be found in the *scenes/* folder.
+They are heavily commented to help you learn.
+
 ## Development
 
 Most of this readme is about using and integrating the algorithm into projects.
@@ -266,14 +271,8 @@ On top of this, if you ever wanted to use other Julia packages,
   you'd be juggling multiple copies of julia across multiple libraries!
 
 There are solutions to this, but they have never been tried by me
-  and require significant DevOps time.
-
-[Explained more in the development doc](docs/development.md#optimizing-the-standalone-builds).
-
-## Scenes
-
-Many algorithms can be found in the *scenes/* folder.
-They are heavily commented to help you learn.
+  and require some DevOps work,
+  [Explained more in the development doc](docs/development.md#optimizing-the-standalone-builds).
 
 ## AI Disclosure
 

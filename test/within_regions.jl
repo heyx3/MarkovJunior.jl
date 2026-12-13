@@ -113,6 +113,16 @@ grid = run_on(@markovjunior(begin
 end), grid_3d)
 @bp_check(cells_of(grid, 'G') == Set([ (1, 1, 1), (3, 3, 3) ]), grid)
 
+# `region_min` finds the region within its view, even where the border is clipped by the grid's edge.
+grid = run_on(@markovjunior(begin
+    @within_regions border(1) begin
+        R => @fill 'Y' pixel(min=(region_min(x), region_min(y)), size=1)
+    end
+end), grid_from_rows("RRbbb",
+                     "bbbRR"))
+@bp_check(rows_of(grid) == [ "YRbbb",
+                             "bbbYR" ], rows_of(grid))
+
 # Nesting with `@within_box`, both ways.
 grid = run_on(@markovjunior(begin
     @within_box pixel(min=1, size=(3, 2)) begin

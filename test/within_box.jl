@@ -140,6 +140,10 @@ filled = run_on(markov_algo_parse("@markovjunior 1 begin\n @calc margin() = 2\n 
 filled = run_on(markov_algo_parse("@markovjunior 1 begin\n @fill 'w' pixel(min=(seed % 8) + 1, size=1)\nend"),
                 fill(c('b'), 8))
 @bp_check(count(==(c('w')), filled) == 1, filled)
+# `cell_at` sees the current grid, so outside the box counts as outside the grid.
+filled = run_on(markov_algo_parse("@markovjunior 1 begin\n @within_box pixel(min=5, size=2) begin\n @rewrite (cell_at(3) == -1 ? 1 : 0) b => w\n end\nend"),
+                fill(c('b'), 8))
+@bp_check(count(==(c('w')), filled) == 1, filled)
 let seen = Set(findfirst(==(c('w')), run_on(markov_algo_parse("@markovjunior 1 begin\n @fill 'w' pixel(min=1:8, size=1)\nend"),
                                             fill(c('b'), 8); seed=s))
                for s in 1:60)

@@ -174,6 +174,19 @@ check_calc(:(anything(1, 2, 3)), env_funcs, 3)
 check_calc_fails(:(double(1, 2)), env_funcs)
 check_calc_fails(:(clamp(1, 2)))
 check_calc_fails(:(anything(1, 2, 3)))
+# Functions can receive the context given to `calc_evaluate()`, including from user functions;
+#    their calls are never folded while compiling.
+let env = CI.CalcEnvironment(inputs = (:i, ), macros = true,
+                             functions = (at = CI.CalcFunction((c, j) -> c[j], 1; needs_context = true), )),
+    macros = Dict(CI.calc_macro_parse("first_at() = at(1)"))
+    for (src, expected) in ((:( at(i) + at(1) ), 30), (:( first_at() * 2 ), 20), (:( switch(at(2), 20 => 1, 0) ), 1))
+        program = CI.calc_compile(src, env)
+        @bp_check(!CI.calc_is_constant(program), src)
+        @bp_check(CI.calc_evaluate(program, PRNG(1), CI.calc_throw, macros, (10, 20); i = 2) === expected, src)
+        @bp_check(CI.calc_evaluate(CI.calc_precompile(program, macros), PRNG(1), CI.calc_throw, (10, 20); i = 2) === expected,
+                  src)
+    end
+end
 
 # Comparisons and logic.
 check_calc(:(1 < 2 <= 2 < 3), true)
@@ -188,6 +201,38 @@ check_calc(:(if 1 > 2
              else
                  30
              end), 20)
+
+# `switch` gives the first matching key's result, or the default.
+for (cell, expected) in ((5, 1.4), (0, 0), (3, 7))
+    check_calc(:(switch(cell, 5 => 1.4, 'b' => 0, 7)), ENV_CHARS, expected; cell = cell)
+end
+check_calc(:(switch(area, 1 => 10, 1 => 20, 0)), ENV_GRID, 10; area = 1)
+check_calc(:(switch(area, 5.0 => true, false)), ENV_GRID, true; area = 5) # Compared with `==`
+# Keys can be any expression.
+check_calc(:(switch(area, scale * 2 => 1, 0)), ENV_GRID, 1; area = 3, scale = 1.5)
+# Only the keys up to the match, and the matching result, are evaluated.
+check_calc(:(switch(area, 1 => 2, div(1, 0) => 3, div(1, 0))), ENV_GRID, 2; area = 1)
+check_calc(:(switch(area, 1 => div(1, 0), 2 => 3, div(1, 0))), ENV_GRID, 3; area = 2)
+check_calc_fails(:(switch(area, 1 => div(1, 0), 2)), ENV_GRID; area = 1)
+# Constant cases are decided while compiling, until a key isn't constant.
+@bp_check(CI.calc_constant_value(CI.calc_compile(:(switch(2, 1 => area, 2 => 3, area)), ENV_GRID)) === 3)
+@bp_check(CI.calc_constant_value(CI.calc_compile(:(switch(2, 1 => area, 4)), ENV_GRID)) === 4)
+@bp_check(!CI.calc_is_constant(CI.calc_compile(:(switch(2, area => 1, 2 => 3, 4)), ENV_GRID)))
+# The default is required, and must be last.
+check_calc_fails(:(switch(area, 1 => 2)), ENV_GRID; area = 1)
+check_calc_fails(:(switch(area, 1, 2 => 3, 4)), ENV_GRID; area = 1)
+
+# `snap_gradient` gives the value of the last stop reached, or the starting value.
+for (t, expected) in ((-1, 0), (0, 0), (0.1, 0), (0.2, 5), (0.3, 5), (0.4, 2.5), (1, 2.5))
+    check_calc(:(snap_gradient(cell, 'b', 0.2 => (8-3), 0.4 => 'r')), ENV_CHARS, expected; cell = t)
+end
+# Only the chosen value is evaluated.
+check_calc(:(snap_gradient(area, div(1, 0), 0.5 => 1, 2 => div(1, 0))), ENV_GRID, 1; area = 1)
+# Constant stops with a constant `t` are decided while compiling.
+@bp_check(CI.calc_constant_value(CI.calc_compile(:(snap_gradient(0.3, area, 0.2 => 1, 0.4 => area)), ENV_GRID)) === 1)
+# The starting value is required, and must come before the stops.
+check_calc_fails(:(snap_gradient(area, 0.2 => 1, 0.4 => 2)), ENV_GRID; area = 1)
+check_calc_fails(:(snap_gradient(area, 0, 0.2 => 1, 2)), ENV_GRID; area = 1)
 
 # Inputs.
 check_calc(:(area / 2 + scale), ENV_GRID, 51.5; area = 100, scale = 1.5)

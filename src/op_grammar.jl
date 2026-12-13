@@ -19,7 +19,7 @@ using ..MarkovJunior: @logic_logln, @logic_err, @markovjunior_assert,
                       STANDARD_END_OF_OP_TICK_PRIORITY, STANDARD_MIN_COMPILE_TIME_TICK_PRIORITY, combine_op_results,
                       markov_opalgo_tick, markov_opalgo_on_subgrid, markov_opbias_update_all!,
                       markov_allocator_acquire_array, markov_allocator_release_array, markov_allocator_with_array,
-                      AlgoCalcInputs, algo_calc_env, algo_calc_evaluate,
+                      AlgoCalcInputs, algo_calc_env, algo_calc_evaluate, algo_calc_cell_at, algo_calc_cell_at_offset,
                       CALC_BOX_AXIS_INPUTS, CalcBox, eval_calc_box,
                       MacroParserInputs, raise_parse_error, with_parser_stacktrace,
                       parse_markovjunior_block, parse_markovjunior_calc, parse_markovjunior_calc_box,
@@ -37,15 +37,31 @@ export MarkovOpGrammar
 #  Calculations
 
 "
-`@grammar` calculations get the algorithm's common inputs, with `size` (and so `area`) being the current region's,
-  plus `grid_size` (the whole grid's size) and `depth` (how many expansions led to the current region).
+`@grammar` calculations get the algorithm's common inputs, but relative to the current region:
+  `size` (and so `area`) is the region's, and `cell_at()` starts at the region's first cell
+  (though it can still read cells outside the region).
+
+New versions are provided to query the full grid, `grid_size` and `grid_cell_at()`.
+
+Lastly they get `region_min` (where the current region starts in the grid),
+  and `depth` (how many expansions led to the current region).
 "
-const CALC_ENV = algo_calc_env(inputs = (:depth, ), arrays = (:grid_size, ))
+const CALC_FUNCTIONS = (
+    cell_at = CalcFunction(
+        (inputs, args...) -> algo_calc_cell_at_offset(inputs, inputs.region_min .- 1, args...),
+        1, CalcInterpreter.VARIADIC
+        ;
+        needs_context = true
+    ),
+    grid_cell_at = CalcFunction(algo_calc_cell_at, 1, CalcInterpreter.VARIADIC; needs_context = true)
+)
+const CALC_ENV = algo_calc_env(functions = CALC_FUNCTIONS, inputs = (:depth, ), arrays = (:grid_size, ))
 "The calculations for a child's size also get `len`, the length of the parent region along the axis"
-const CALC_SIZE_ENV = algo_calc_env(inputs = (:depth, :len), arrays = (:grid_size, ))
+const CALC_SIZE_ENV = algo_calc_env(functions = CALC_FUNCTIONS, inputs = (:depth, :len), arrays = (:grid_size, ))
 
 "`place()` boxes get the same inputs as other `@grammar` calculations, plus the box inputs for each axis"
-const CALC_BOX_ENV = algo_calc_env(inputs = (:depth, CALC_BOX_AXIS_INPUTS...), arrays = (:grid_size, ))
+const CALC_BOX_ENV = algo_calc_env(functions = CALC_FUNCTIONS, inputs = (:depth, CALC_BOX_AXIS_INPUTS...),
+                                   arrays = (:grid_size, ))
 
 "
 Regions nested deeper than this become errors, painted with `ERROR_COLOR`,
@@ -447,12 +463,12 @@ function do_with_run_state(to_do, alloc, ::Val{N}) where {N}
 end
 
 "The algorithm state while expanding a specific `RunRegion`"
-struct RunRegionExpansion{N}
+struct RunRegionExpansion{N, TCalcInputs<:AlgoCalcInputs{N}}
     op::MarkovOpGrammar
     region::RunRegion{N}
     grid_size::CellIdx{N}
     run_state::RunState{N}
-    calc_inputs::AlgoCalcInputs{N} # `size` is the region's
+    calc_inputs::TCalcInputs # `size` and `region_min` are the region's
 end
 
 "Evaluates a calculation for the current region; errors are logged and replaced with `fallback`"
@@ -533,9 +549,11 @@ function markov_algo_run(op::MarkovOpGrammar,
                     n_depth_excessions += 1
                     depth_exceeded_symbol_index = next.symbol_index
                 else
-                    ctx = RunRegionExpansion{N}(
+                    ctx = RunRegionExpansion(
                         op, next, grid_size, run_state,
-                        AlgoCalcInputs(algo, algo_state, grid; size = run_region_size(next).data)
+                        AlgoCalcInputs(algo, algo_state, grid;
+                                       size = run_region_size(next).data,
+                                       region_min = next.min.data)
                     )
 
                     # There are 0+ possible rule productions for a given node/symbol,

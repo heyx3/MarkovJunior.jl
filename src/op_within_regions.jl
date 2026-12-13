@@ -281,7 +281,8 @@ function markov_algo_run(op::MarkovOpWithinRegions,
                             end,
 
                             ;
-                            n_cells = region.n_cells
+                            n_cells = region.n_cells,
+                            region_min = convert(NTuple{N, Int}, (region.min - view_min + one(CellIdx{N})).data)
                         )
                     end
                 end

@@ -45,6 +45,10 @@ mutable struct MacroParserInputs
     op_stack_trace::Stack{Any}
     bias_stack::Stack{Vector{AbstractMarkovBias}}
     calc_macros::OrderedDict{Symbol, CalcInterpreter.CalcMacro}
+    # Every function the Ops' calculations can call, mapped to the first place one was used.
+    # User functions can't take these names, because the Op's function would always win;
+    #   this is checked at the end since user functions may be written after the Ops.
+    op_calc_functions::Dict{Symbol, Any}
 end
 
 "
@@ -125,7 +129,7 @@ function markov_algo_parse(_macro_args)::MarkovAlgorithm
 
     # Grab the main sequence.
     inputs = MacroParserInputs(initial_fill, dims, get_something(dims, 1), Stack{Any}(16), Stack{Vector{AbstractMarkovBias}}(16),
-                               OrderedDict{Symbol, CalcInterpreter.CalcMacro}())
+                               OrderedDict{Symbol, CalcInterpreter.CalcMacro}(), Dict{Symbol, Any}())
     push!(inputs.op_stack_trace, "Main Sequence")
     main_sequence = Vector{AbstractMarkovOp}()
     pragmas_chronological = Vector{Pair{Symbol, Int}}()
@@ -154,6 +158,12 @@ function markov_algo_parse(_macro_args)::MarkovAlgorithm
 
     # Finish up.
     @bp_check isempty(macro_args) "Unexpected arguments: $macro_args"
+    for name in keys(inputs.calc_macros)
+        if haskey(inputs.op_calc_functions, name)
+            raise_parse_error(inputs.op_calc_functions[name], inputs,
+                              "User function `@calc ", name, "` has the same name as a function this Op provides")
+        end
+    end
     if exists(inputs.fixed_dims)
         if inputs.fixed_dims < inputs.min_dims
             error("The dimensionality is fixed at ", inputs.fixed_dims, "D, ",
@@ -187,11 +197,18 @@ end
 
 "
 Compiles a calculator expression (see `CalcInterpreter`) for the algorithm.
+
+As a side effect, records your given environment into the `inputs` for later validation.
 "
 function parse_markovjunior_calc(inputs::MacroParserInputs, loc, expr,
                                  env::CalcInterpreter.CalcEnvironment,
                                  error_description
                                 )::CalcInterpreter.CalcProgram
+    # Record the current environment for later validation of all @calc statements.
+    for name in Iterators.flatten((keys(env.functions), keys(env.array_functions)))
+        get!(inputs.op_calc_functions, name, loc)
+    end
+
     try
         return CalcInterpreter.calc_compile(expr, env)
     catch e

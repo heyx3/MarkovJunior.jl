@@ -45,7 +45,7 @@ make_state(grid) = MJ.AlgoState(
     grid, MJ.PRNG(0x1234), MJ.MarkovAllocatorHeap(),
     0, Dict{Symbol, Any}(),
     MJ.AlgoCommsChannel(0), MarkovTickSettings(),
-    Any[ ], 0, 0, 0, 0, length(grid)
+    Any[ ], 0, 0, 0, 0, length(grid), ntuple(i -> 1, ndims(grid))
 )
 "Gets the bias from a `@rewrite` written with exactly one"
 parse_bias(src::String) = only(markov_algo_parse("@markovjunior 2 begin\n @rewrite b => w $src\nend").sequence[1].biases)

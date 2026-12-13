@@ -257,48 +257,87 @@ mutable struct AlgoState{MinCompileTimeTickPriority}
     # How many cells of the current grid are actually being worked on.
     # Usually it's the whole grid, but some ops (`@within_regions`) work on a subset of that.
     grid_area::Int
+    # When working in a sub-region of the current grid, this stores the min pixel of that region.
+    # Usually we're operating on the whole grid and this is set to the origin (all 1's).
+    region_min::Tuple{Vararg{Int}}
 end
 
 
-#################################
-##  Calculator inputs
+######################
+##  Calculator setup
 
-"The named axes, available to every calculation in the algorithm, e.g. `size(y)`"
-const CALC_AXIS_CONSTANTS = (x=1, y=2, z=3, w=4)
+"
+Generates a calculator environment with the algorithm's common definitions,
+  plus any custom ones you want to add.
 
-# The names every calculation in the algorithm can reference (see `algo_calc_values()` and docs/dsl.md).
-const ALGO_CALC_INPUTS = (:area, :ndims, :seed)
-const ALGO_CALC_ARRAYS = (:size, )
-
-"A calculator environment with the algorithm's common names, plus any specific to this calculation"
-algo_calc_env(; inputs = (), arrays = ()) = CalcEnvironment(
-    constants = CALC_AXIS_CONSTANTS,
-    inputs = (ALGO_CALC_INPUTS..., inputs...),
-    arrays = (ALGO_CALC_ARRAYS..., arrays...),
+Your custom definitions can override the built-ins.
+"
+@inline algo_calc_env(; constants = (), functions = (), inputs = (), arrays = ()) = CalcEnvironment(
+    constants = (
+        x=1, y=2, z=3, w=4,
+        ncolors=N_CELL_TYPES,
+        CalcInterpreter.named_pairs(constants)...
+    ),
+    functions = (
+        cell_at = CalcFunction(
+            algo_calc_cell_at,
+            1, CalcInterpreter.VARIADIC
+            ;
+            needs_context = true
+        ),
+        CalcInterpreter.named_pairs(functions)...
+    ),
+    inputs = (
+        :area, :ndims, :seed,
+        inputs...
+    ),
+    arrays = (
+        :size, :region_min,
+        arrays...
+    ),
     chars = CELL_CODE_BY_CHAR,
     macros = true
 )
 
-"The values of the algorithm's common calculation inputs, plus what's needed to evaluate a calculation"
-struct AlgoCalcInputs{N}
+"
+The values of the algorithm's common calculation inputs,
+  plus what's needed to evaluate a calculation.
+
+This struct is the 'context' for any calculator functions that need one (see `CalcFunction`),
+  like `cell_at()`.
+"
+struct AlgoCalcInputs{N, TGrid<:CellGrid{N}}
     rng::PRNG
     calc_macros::CalcMacros
+
+    grid::TGrid # The current grid
     size::NTuple{N, Int}
     area::Int
     ndims::Int
+
     seed::Int
+    region_min::NTuple{N, Int}
 end
 "
 Gathers the common calculation inputs for the given grid.
+
 `size` defaults to the grid's resolution, `area` to `AlgoState.grid_area`
-  (or to the product of `size`, if that was overridden), and `ndims` to the length of `size`.
+  (or to the product of `size`, if that was overridden), `ndims` to the length of `size`,
+  and `region_min` to `AlgoState.region_min`.
+
+`macros` are extra user functions for these calculations, e.g. an Op's own helpers.
+The algorithm's `@calc` functions take priority over them, so users can override them by name.
+Merging them makes a new table, so prefer building these inputs once per Op run rather than per evaluation.
 "
-function AlgoCalcInputs(algo::MarkovAlgorithm, algo_state::AlgoState, grid::CellGrid{N}
+function AlgoCalcInputs(algo::MarkovAlgorithm, algo_state::AlgoState, grid::TGrid
                         ;
                         size::Optional{NTuple{N, <:Integer}} = nothing,
                         area::Optional{Int} = nothing,
-                        ndims::Optional{Int} = nothing
-                       ) where {N}
+                        ndims::Optional{Int} = nothing,
+                        region_min::Optional{NTuple{N, <:Integer}} = nothing,
+                        macros::CalcMacros = CalcInterpreter.NO_CALC_MACROS
+                       ) where {N, TGrid<:CellGrid{N}}
+    all_macros::CalcMacros = algo_calc_macros(algo, macros)
     final_size::NTuple{N, Int} = isnothing(size) ? Base.size(grid) : convert(NTuple{N, Int}, size)
     final_area::Int = if exists(area)
         area
@@ -308,21 +347,86 @@ function AlgoCalcInputs(algo::MarkovAlgorithm, algo_state::AlgoState, grid::Cell
         prod(final_size)
     end
     final_ndims::Int = exists(ndims) ? ndims : length(final_size)
-    return AlgoCalcInputs{N}(algo_state.rng, algo.calc_macros,
-                             final_size, final_area, final_ndims,
-                             algo_state.run_seed)
+    final_region_min::NTuple{N, Int} = if exists(region_min)
+        convert(NTuple{N, Int}, region_min)
+    else
+        algo_state.region_min::NTuple{N, Int}
+    end
+    return AlgoCalcInputs{N, TGrid}(algo_state.rng, all_macros, grid,
+                                    final_size, final_area, final_ndims,
+                                    algo_state.run_seed, final_region_min)
 end
 
-"The common inputs' values, keyed by the names in `ALGO_CALC_INPUTS` and `ALGO_CALC_ARRAYS`"
-algo_calc_values(c::AlgoCalcInputs) = (size = c.size, area = c.area, ndims = c.ndims, seed = c.seed)
+"Translates the `AlgoCalcInputs` data structure into the CalcInterpreter's expected inputs format"
+algo_calc_values(c::AlgoCalcInputs) = (
+    size = c.size,    area = c.area,    ndims = c.ndims,
+    seed = c.seed,
+    region_min = c.region_min
+)
 
-"Evaluates a calculation with the algorithm's common inputs, plus any specific to it"
-algo_calc_evaluate(on_error, p::CalcProgram, c::AlgoCalcInputs; inputs...) = calc_evaluate(
-    p, c.rng, on_error, c.calc_macros
+"
+Builds the set of user functions available to an Op's calculations:
+  your own set (or none), followed by the `@calc` definitions.
+"
+algo_calc_macros(algo::MarkovAlgorithm, op_macros::CalcMacros = CalcInterpreter.NO_CALC_MACROS)::CalcMacros =
+    isempty(op_macros) ? algo.calc_macros : merge(op_macros, algo.calc_macros)
+
+"
+Evaluates a calculation with the common MJ algo inputs, followed by any custom ones you defined.
+
+If using the precompiled version, make sure it was created with `algo_calc_precompile()`.
+"
+@inline algo_calc_evaluate(on_error, p::CalcProgram, c::AlgoCalcInputs; inputs...) = calc_evaluate(
+    p, c.rng, on_error, c.calc_macros, c
     ;
     algo_calc_values(c)...,
     inputs...
 )
+@inline algo_calc_evaluate(on_error, p::CalcPrecompiled, c::AlgoCalcInputs; inputs...) = calc_evaluate(
+    p, c.rng, on_error, c
+    ;
+    algo_calc_values(c)...,
+    inputs...
+)
+
+"
+Precompiles a calculation, using the same functions `AlgoCalcInputs` would get
+  (so pass the same `macros` you give it).
+"
+algo_calc_precompile(p::CalcProgram, algo::MarkovAlgorithm,
+                     macros::CalcMacros = CalcInterpreter.NO_CALC_MACROS
+                    )::CalcPrecompiled = calc_precompile(p, algo_calc_macros(algo, macros))
+
+"
+Implements calculator function `cell_at(x, y, ...)`:
+  the color of the current grid's cell at the given (1-based) coordinates.
+Out-of-bounds returns -1 by default,
+  or else the extra value you put at the end of the function call (`cell_at(x, y, 'b')`).
+"
+algo_calc_cell_at(inputs::AlgoCalcInputs{N}, args::CalcValue...) where {N} =
+    algo_calc_cell_at_offset(inputs, ntuple(i -> 0, Val(N)), args...)
+"Like `algo_calc_cell_at()`, but the given offset is added to the coordinates"
+function algo_calc_cell_at_offset(inputs::AlgoCalcInputs{N}, offset::NTuple{N, Int},
+                                  args::CalcValue...
+                                 )::CalcValue where {N}
+    default::CalcValue = if length(args) == N
+        -1
+    elseif length(args) == N + 1
+        args[N + 1]
+    else
+        throw(ArgumentError(string(
+            "Got ", length(args), " arguments! Expected ",
+            N, " coordinate components plus an optional OOB value",
+        )))
+    end
+
+    if !all(i -> args[i] isa Int, 1:N)
+        throw(ArgumentError("Coordinates must be integers"))
+    end
+    pos = ntuple(i -> (args[i]::Int) + offset[i], Val(N))
+
+    return checkbounds(Bool, inputs.grid, pos...) ? Int(inputs.grid[pos...]) : default
+end
 
 
 #################################
@@ -410,6 +514,7 @@ function markov_opalgo_new_grid(new_state_setup_fn,
 
         state.grid = new_grid
         state.grid_area = length(new_grid)
+        state.region_min = ntuple(i -> 1, Val(NGrid))
         state.grid_generation += 1
         try
             # Replace each bias's state as soon as it's ready, so cleanup always sees the live one.
@@ -456,6 +561,7 @@ Note that `restore_view` is called even if the inner Ops throw,
 
 `n_cells` is how many of the view's cells are actually being worked on (see `AlgoState.grid_area`),
   if it's not all of them (e.g. a `@within_regions` region, whose bounding box also holds dummy cells).
+`region_min` is where that region's bounding box starts, *within the view* (see `AlgoState.region_min`).
 "
 function markov_opalgo_on_subgrid(to_do,
                                   algo::MarkovAlgorithm, algo_state::AlgoState,
@@ -466,7 +572,8 @@ function markov_opalgo_on_subgrid(to_do,
                                   prepare_view = () -> nothing,
                                   restore_view = () -> nothing
                                   ;
-                                  n_cells::Int = length(sub_grid)
+                                  n_cells::Int = length(sub_grid),
+                                  region_min::NTuple{N, Int} = ntuple(i -> 1, Val(N))
                                  ) where {N}
     @markovjunior_assert(vsize(sub_grid) == size(area),
                          "sub_grid size is ", vsize(sub_grid), " but reported box is ", area)
@@ -494,12 +601,14 @@ function markov_opalgo_on_subgrid(to_do,
 
     outer_view_id = algo_state.grid_view_id
     outer_grid_area = algo_state.grid_area
+    outer_region_min = algo_state.region_min
     try
         algo_state.grid = sub_grid
         algo_state.scope_depth += 1
         algo_state.next_grid_view_id += 1
         algo_state.grid_view_id = algo_state.next_grid_view_id
         algo_state.grid_area = n_cells
+        algo_state.region_min = region_min
 
         result::OpChangedGrid = try
             prepare_view()
@@ -524,6 +633,7 @@ function markov_opalgo_on_subgrid(to_do,
             algo_state.scope_depth -= 1
             algo_state.grid_view_id = outer_view_id
             algo_state.grid_area = outer_grid_area
+            algo_state.region_min = outer_region_min
             algo_state.grid = outer_grid
 
             empty!(algo_state.bias_state_stack)
@@ -605,7 +715,7 @@ function markov_algo_run(algo::MarkovAlgorithm,
             algo_state = AlgoState(initial_grid, rng, allocator,
                                    rand(rng, 0:typemax(Int)), data_store,
                                    ch, ticking,
-                                   Any[ ], 0, 0, 0, 0, length(initial_grid))
+                                   Any[ ], 0, 0, 0, 0, length(initial_grid), ntuple(i -> 1, ndims(initial_grid)))
 
             try
                 @logic_logln "Starting algorithm of size " size(algo_state.grid)

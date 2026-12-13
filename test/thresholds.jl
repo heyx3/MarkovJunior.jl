@@ -41,6 +41,14 @@ for s in 1:10
     @bp_check(count_white("@rewrite ((seed % 7) + 2) b => w\n@rewrite ((seed % 7) + 1) w => b"; seed = s) == 1, s)
 end
 @bp_check(length(Set(count_white("@rewrite ((seed % 7) + 1) b => w"; seed = s) for s in 1:30)) > 1)
+# `cell_at` reads the grid as it is when the threshold is evaluated, with -1 (or a given default) outside it.
+@bp_check(count_white("@rewrite (cell_at(1) == 'b' ? 3 : 0) b => w") == 3)
+@bp_check(count_white("@rewrite b => w\n@rewrite (cell_at(20) == 'w' ? 5 : 0) w => b") == 15)
+@bp_check(count_white("@rewrite (cell_at(21) == -1 ? 4 : 0) b => w") == 4)
+@bp_check(count_white("@rewrite (cell_at(0, 5)) b => w") == 5)
+# Bad coordinates fall back like any other threshold error.
+@bp_check(count_white("@rewrite (cell_at(1, 2, 3) + 7) b => w") == 1)
+@bp_check(count_white("@rewrite (cell_at(1.0) + 7) b => w") == 1)
 # The rules-then-biases form is still recognized.
 @bp_check(count_white("@rewrite b => w temperature(0.5)") == 20)
 @bp_check(count_white("@rewrite begin\n b => w\n end temperature(0.5)") == 20)

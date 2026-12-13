@@ -120,6 +120,19 @@ s = run_1D("ROOT => split(x, A(5), B(5))" * ABC, 8)
 @bp_check(run_1D("ROOT => T\n T(depth == 1) => A\n T(depth != 1) => B" * ABC, 3) == "RRR")
 # `area` is the current region's cell count.
 @bp_check(run_1D("ROOT => split(x, T(1), T(2))\n T(area == 2) => A\n T(area != 2) => B" * ABC, 3) == "GRR")
+# `cell_at` starts at the current region but can read outside it;
+#    `grid_cell_at` and `region_min` are relative to the whole grid.
+let run_cells(grammar, initial) = str(run_on(
+        markov_algo_parse("@markovjunior 1 begin\n @grammar begin\n $grammar\n end\nend"),
+        [ c(ch) for ch in initial ]
+    ))
+    halves = "ROOT => split(x, T(3), T(3))\n"
+    @bp_check(run_cells(halves * "T(cell_at(1) == 'w') => A\n T(cell_at(1) != 'w') => B" * ABC, "bbbwww") == "GGGRRR")
+    @bp_check(run_cells(halves * "T(cell_at(0) == 'b') => A\n T(cell_at(0) != 'b') => B" * ABC, "bbbwww") == "GGGRRR")
+    @bp_check(run_cells(halves * "T(grid_cell_at(4) == 'w') => A\n T(grid_cell_at(4) != 'w') => B" * ABC, "bbbwww") == "RRRRRR")
+    @bp_check(run_cells("ROOT => split(x, T(2), T(4))\n T(region_min(x) == 3) => A\n T(region_min(x) != 3) => B" * ABC,
+                        "bbbbbb") == "GGRRRR")
+end
 # Zero weights are never picked.
 @bp_check(run_1D("ROOT => A *0\n ROOT => B" * ABC, 3) == "GGG")
 @bp_check(run_1D("ROOT => A *(depth)\n ROOT => B" * ABC, 3) == "GGG")
@@ -670,6 +683,12 @@ check_parse_fails("@markovjunior begin\n @calc f() = 1\n @calc f() = 2\nend")
 check_parse_fails("@markovjunior begin\n @calc f = 1\nend")
 check_parse_fails("@markovjunior begin\n @calc max(a) = a\nend")
 check_parse_fails("@markovjunior begin\n @calc\nend")
+# User functions can't take the name of a function an Op's calculations get, even if written after the Op;
+#    but only the algorithm's own Ops reserve names.
+check_parse_fails("@markovjunior 1 begin\n @rewrite (2) b => w\n @calc cell_at(a) = a\nend")
+check_parse_fails("@markovjunior 1 begin\n @calc size_max() = 1\n @rewrite (2) b => w\nend")
+check_parse_fails("@markovjunior 1 begin\n @calc grid_cell_at(a) = a\n @grammar begin\n ROOT => 'R'\n end\nend")
+markov_algo_parse("@markovjunior 1 begin\n @calc grid_cell_at(a) = a\n @rewrite (grid_cell_at(1)) b => w\nend")
 # Calls in a grammar check their arguments when parsing, but not the function itself.
 check_grammar_parse_fails("ROOT => split(x, A(f(nope)))\n A => 'R'")
 markov_algo_parse("@markovjunior begin\n @grammar begin\n ROOT => split(x, A(f()))\n A => 'R'\n end\nend")
