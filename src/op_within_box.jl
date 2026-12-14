@@ -53,13 +53,14 @@ end
 markov_op_reallocates_grid(::MarkovOpWithinBox) = false
 
 
+markov_op_calcs(op::MarkovOpWithinBox) = calc_box_calcs(op.box)
 dsl_format(op::MarkovOpWithinBox) = string(
     "@within_box ",
     op.inherit_biases ? "inherit_biases " : "",
     dsl_format(op.box),
 
     " begin\n    ",
-    iter_join(Iterators.map(dsl_format, op.ops), "\n    ")...,
+    iter_join(dsl_format_ops_lines(op.ops), "\n    ")...,
     "\nend"
 )
 
@@ -100,6 +101,6 @@ function parse_markovjunior_op(::Val{Symbol("@within_box")}, inputs::MacroParser
     end
 
     # Put it all together.
-    check_markovjunior_scoped_ops(inputs, loc, "@within_box", ops)
+    check_markovjunior_scoped_ops(inputs, loc, "`@within_box`", ops)
     return MarkovOpWithinBox(inherit_biases, box, ops)
 end

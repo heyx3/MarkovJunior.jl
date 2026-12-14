@@ -24,10 +24,10 @@ Checks that the precompiled version of a calculation gives the same result (or e
   and leaves the RNG in the same state, as the interpreter did.
 `rng_before` is a copy of the RNG from before the interpreter ran, and `rng_after` is the one it used.
 "
-function check_precompiled(program, macros, interpreted_result, rng_before, rng_after; inputs...)
+function check_precompiled(program, interpreted_result, rng_before, rng_after; inputs...)
     rng_precompiled = copy(rng_before)
-    precompiled_result = calc_result(() -> CI.calc_evaluate(CI.calc_precompile(program, macros),
-                                                            rng_precompiled; inputs...))
+    precompiled_result = calc_result(() -> CI.calc_evaluate(CI.calc_precompile(program), rng_precompiled,
+                                                            values(inputs)))
     @bp_check(precompiled_result === interpreted_result,
               "`", program, "`: precompiled gave ", precompiled_result, " (", typeof(precompiled_result), "), ",
               "interpreter gave ", interpreted_result, " (", typeof(interpreted_result), ")")
@@ -46,10 +46,10 @@ function calc(expr, env = CI.CalcEnvironment(); rng = PRNG(0x1234), inputs...)
     @bp_check(CI.calc_compile(Meta.parse(string(program)), env) == program,
               "Round-trip failed: ", program, " vs ", Meta.parse(string(program)))
     rng_before = copy(rng)
-    result = calc_result(() -> CI.calc_evaluate(program, rng; inputs...))
-    check_precompiled(program, CI.NO_CALC_MACROS, result, rng_before, rng; inputs...)
+    result = calc_result(() -> CI.calc_evaluate(program, rng, values(inputs)))
+    check_precompiled(program, result, rng_before, rng; inputs...)
     if result === :error
-        CI.calc_evaluate(program, copy(rng_before); inputs...) # Re-throw the error
+        CI.calc_evaluate(program, copy(rng_before), values(inputs)) # Re-throw the error
     end
     return result
 end
@@ -73,9 +73,9 @@ function check_calc_fails(expr, env = CI.CalcEnvironment(); inputs...)
     end
     rng = PRNG(0x1234)
     rng_before = copy(rng)
-    result = calc_result(() -> CI.calc_evaluate(program, rng; inputs...))
+    result = calc_result(() -> CI.calc_evaluate(program, rng, values(inputs)))
     @bp_check(result === :error, "Should have failed: `", expr, "`")
-    check_precompiled(program, CI.NO_CALC_MACROS, result, rng_before, rng; inputs...)
+    check_precompiled(program, result, rng_before, rng; inputs...)
 end
 
 
@@ -176,14 +176,14 @@ check_calc_fails(:(clamp(1, 2)))
 check_calc_fails(:(anything(1, 2, 3)))
 # Functions can receive the context given to `calc_evaluate()`, including from user functions;
 #    their calls are never folded while compiling.
-let env = CI.CalcEnvironment(inputs = (:i, ), macros = true,
+let env = CI.CalcEnvironment(inputs = (:i, ),
                              functions = (at = CI.CalcFunction((c, j) -> c[j], 1; needs_context = true), )),
-    macros = Dict(CI.calc_macro_parse("first_at() = at(1)"))
+    defs = [ CI.calc_macro_parse("first_at() = at(1)") ]
     for (src, expected) in ((:( at(i) + at(1) ), 30), (:( first_at() * 2 ), 20), (:( switch(at(2), 20 => 1, 0) ), 1))
-        program = CI.calc_compile(src, env)
+        program = CI.calc_compile(src, env, defs)
         @bp_check(!CI.calc_is_constant(program), src)
-        @bp_check(CI.calc_evaluate(program, PRNG(1), CI.calc_throw, macros, (10, 20); i = 2) === expected, src)
-        @bp_check(CI.calc_evaluate(CI.calc_precompile(program, macros), PRNG(1), CI.calc_throw, (10, 20); i = 2) === expected,
+        @bp_check(CI.calc_evaluate(program, PRNG(1), (i = 2, ); context = (10, 20)) === expected, src)
+        @bp_check(CI.calc_evaluate(CI.calc_precompile(program), PRNG(1), (i = 2, ); context = (10, 20)) === expected,
                   src)
     end
 end
@@ -339,16 +339,18 @@ check_calc_fails(:(area > 0 ? div(1, 0) : 3), ENV_GRID; area = 1)
 # Runtime errors can be handled with a fallback value, and name the calculation.
 handled_msgs = String[ ]
 log_and_fallback(e) = (push!(handled_msgs, e.msg); -1)
-@bp_check(CI.calc_evaluate(CI.calc_compile(:(div(area, 0)), ENV_GRID), PRNG(1), log_and_fallback; area = 3) === -1)
-@bp_check(CI.calc_evaluate(CI.calc_compile(:(area + 1), ENV_GRID), PRNG(1), log_and_fallback) === -1)
+@bp_check(CI.calc_evaluate(CI.calc_compile(:(div(area, 0)), ENV_GRID), PRNG(1), (area = 3, );
+                           on_error = log_and_fallback)
+            === -1)
+@bp_check(CI.calc_evaluate(CI.calc_compile(:(area + 1), ENV_GRID), PRNG(1); on_error = log_and_fallback) === -1)
 @bp_check(length(handled_msgs) == 2, handled_msgs)
 # Errors raised by user functions are handled too.
 env_erroring = CI.CalcEnvironment(inputs = (:x, ), functions = (fussy = CI.CalcFunction(v -> error("too fussy"), 1), ))
-@bp_check(CI.calc_evaluate(CI.calc_compile(:(fussy(x)), env_erroring), PRNG(1), e -> 2.5; x = 1) === 2.5)
+@bp_check(CI.calc_evaluate(CI.calc_compile(:(fussy(x)), env_erroring), PRNG(1), (x = 1, ); on_error = e -> 2.5) === 2.5)
 check_calc_fails(:(fussy(x)), env_erroring; x = 1)
 # The handler's own result must be a number.
 try
-    CI.calc_evaluate(CI.calc_compile(:(div(1, area)), ENV_GRID), PRNG(1), e -> "oops"; area = 0)
+    CI.calc_evaluate(CI.calc_compile(:(div(1, area)), ENV_GRID), PRNG(1), (area = 0, ); on_error = e -> "oops")
     error("Should have failed")
 catch e
     @bp_check(e isa CI.CalcError, sprint(showerror, e))
@@ -393,6 +395,25 @@ for kw in (
     end
 end
 
+# An extended environment keeps its base's definitions, and may replace its constants and functions.
+let env = CI.CalcEnvironment(ENV_GRID; inputs = (:t, ), constants = (k = 4, ), functions = (clamp = max, ))
+    check_calc(:( k + t + area + grid_size(1) + clamp(1, 2, 3) ), env, 18; t = 1, area = 2, grid_size = (8, ))
+end
+# New definitions can clash with the base's.
+for kw in (
+    (constants = (area = 1, ), ),
+    (inputs = (:k, ), ),
+    (functions = (grid_size_max = sum, ), ),
+    (arrays = (:grid_size_min, ), ),
+)
+    try
+        CI.CalcEnvironment(ENV_GRID; kw...)
+        error("Should have failed: ", kw)
+    catch e
+        @bp_check(e isa CI.CalcError, sprint(showerror, e))
+    end
+end
+
 # Equality and printing go by the source.
 @bp_check(CI.calc_compile(:(1 + area), ENV_GRID) == CI.calc_compile(:(1 + area), ENV_GRID))
 @bp_check(CI.calc_compile(:(1 + area), ENV_GRID) != CI.calc_compile(:(area + 1), ENV_GRID))
@@ -402,23 +423,25 @@ end
 #################
 # User functions
 
-ENV_MACROS = CI.CalcEnvironment(inputs = (:area, :scale), arrays = (:grid_size, ),
-                                constants = (k = 3, ), macros = true)
-macros_of(defs...) = Dict{Symbol, CI.CalcMacro}(CI.calc_macro_parse.(defs)...)
+ENV_DEFS = CI.CalcEnvironment(inputs = (:area, :scale), arrays = (:grid_size, ), constants = (k = 3, ))
+defs_of(defs...) = Pair{Symbol, CI.CalcMacro}[ CI.calc_macro_parse.(defs)... ]
 "
-Compiles in `ENV_MACROS` and evaluates with the given user functions
+Compiles in `ENV_DEFS` with the given user functions, and evaluates it
   (checking that the precompiled version behaves identically).
-Returns `:error` if evaluation raises a `CalcError`.
+Returns `:error` if compiling or evaluating raises a `CalcError`.
 "
-function eval_macros(expr, macros; rng = PRNG(0x1234), inputs...)
-    program = CI.calc_compile(expr, ENV_MACROS)
+function eval_defs(expr, defs; rng = PRNG(0x1234), inputs...)
+    program = calc_result(() -> CI.calc_compile(expr, ENV_DEFS, defs))
+    if program === :error
+        return :error
+    end
     rng_before = copy(rng)
-    result = calc_result(() -> CI.calc_evaluate(program, rng, CI.calc_throw, macros; inputs...))
-    check_precompiled(program, macros, result, rng_before, rng; inputs...)
+    result = calc_result(() -> CI.calc_evaluate(program, rng, values(inputs)))
+    check_precompiled(program, result, rng_before, rng; inputs...)
     return result
 end
-check_macros_fail(expr, macros; inputs...) =
-    @bp_check(eval_macros(expr, macros; inputs...) === :error, "Should have failed: `", expr, "`")
+check_defs_fail(expr, defs; inputs...) =
+    @bp_check(eval_defs(expr, defs; inputs...) === :error, "Should have failed: `", expr, "`")
 
 # Parsing a definition, from an expression or a string, and printing it back.
 let (name, m) = CI.calc_macro_parse(:( half(a) = a / 2 ))
@@ -430,8 +453,9 @@ let (name, m) = CI.calc_macro_parse(:( half(a) = a / 2 ))
 end
 @bp_check(CI.calc_macro_parse("function two() 2 end") == (:two => CI.CalcMacro(Symbol[ ], 2)))
 
-# Definitions only check their shape: unknown names in the body are fine until it runs.
+# Definitions only check their shape: unknown names in the body are fine until a calculation calls it.
 CI.calc_macro_parse(:( later() = no_such_thing + also_missing(1) ))
+@bp_check(eval_defs(:( 1 + 2 ), defs_of(:( later() = no_such_thing + also_missing(1) ))) === 3)
 for def in (:( 5 ), :( f ), :( f = 3 ), :( a.b(x) = x ), :( f(1) = 2 ), :( f(a, a) = a ),
             :( clamp(a) = a ), :( curve(a) = a ))
     try
@@ -442,82 +466,87 @@ for def in (:( 5 ), :( f ), :( f = 3 ), :( a.b(x) = x ), :( f(1) = 2 ), :( f(a, 
     end
 end
 
-# Calls are resolved against the table given when evaluating, and their bodies use the caller's environment.
-MACROS = macros_of(:( half(a) = a / 2 ), :( cells() = grid_size_prod() ), :( kk() = k * k ),
-                   :( pick(c, a, b) = c ? a : b ), :( both(a, b) = a + b ))
-@bp_check(eval_macros(:( half(10) ), MACROS) === 5.0)
-@bp_check(eval_macros(:( half(area) + 1 ), MACROS; area = 4) === 3.0)
-@bp_check(eval_macros(:( cells() ), MACROS; grid_size = (3, 4)) === 12) # Input only the body uses
-@bp_check(eval_macros(:( kk() ), MACROS) === 9) # Environment constant
-@bp_check(eval_macros(:( pick(area > 2, 10, 20) ), MACROS; area = 3) === 10)
-@bp_check(eval_macros(:( half(half(8)) ), MACROS) === 2.0) # Nesting
-@bp_check(eval_macros(:( both(half(2), kk()) ), MACROS) === 10.0)
+# Bodies are compiled into the calculation, using its environment.
+DEFS = defs_of(:( half(a) = a / 2 ), :( cells() = grid_size_prod() ), :( kk() = k * k ),
+               :( pick(c, a, b) = c ? a : b ), :( both(a, b) = a + b ))
+@bp_check(eval_defs(:( half(10) ), DEFS) === 5.0)
+@bp_check(eval_defs(:( half(area) + 1 ), DEFS; area = 4) === 3.0)
+@bp_check(eval_defs(:( cells() ), DEFS; grid_size = (3, 4)) === 12) # Input only the body uses
+@bp_check(eval_defs(:( kk() ), DEFS) === 9) # Environment constant
+@bp_check(eval_defs(:( pick(area > 2, 10, 20) ), DEFS; area = 3) === 10)
+@bp_check(eval_defs(:( half(half(8)) ), DEFS) === 2.0) # Nesting
+@bp_check(eval_defs(:( both(half(2), kk()) ), DEFS) === 10.0)
+@bp_check(eval_defs(:( both(both(1, 2), both(area, 4)) ), DEFS; area = 5) === 12) # Same function in its own arguments
+# A function which always gives the same value is folded while compiling.
+@bp_check(CI.calc_is_constant(CI.calc_compile(:( kk() + 1 ), ENV_DEFS, DEFS)))
 
 # Each argument is evaluated once, by the caller, so a random argument is the same everywhere it's used.
-let m = macros_of(:( twice(a) = a + a ), :( twice_minus(a) = a - a ))
-    results = Set(eval_macros(:( twice(1:6) ), m; rng = PRNG(i)) for i in 1:60)
+let defs = defs_of(:( twice(a) = a + a ), :( twice_minus(a) = a - a ))
+    results = Set(eval_defs(:( twice(1:6) ), defs; rng = PRNG(i)) for i in 1:60)
     @bp_check(results == Set(2:2:12), results)
-    @bp_check(all(i -> eval_macros(:( twice_minus(1:1000) ), m; rng = PRNG(i)) == 0, 1:20))
+    @bp_check(all(i -> eval_defs(:( twice_minus(1:1000) ), defs; rng = PRNG(i)) == 0, 1:20))
     # Arguments are evaluated even if the body never uses them.
-    @bp_check(eval_macros(:( pick(true, 1, 1:6) ), macros_of(:( pick(c, a, b) = c ? a : b ))) === 1)
+    @bp_check(eval_defs(:( pick(true, 1, 1:6) ), defs_of(:( pick(c, a, b) = c ? a : b ))) === 1)
 end
 # Parameters hide the environment's constants and inputs with the same name.
-let m = macros_of(:( shadow_k(k) = k + 1 ), :( shadow_area(area) = area * 2 ))
-    @bp_check(eval_macros(:( shadow_k(10) ), m) === 11)
-    @bp_check(eval_macros(:( shadow_area(1) + area ), m; area = 4) === 6)
+let defs = defs_of(:( shadow_k(k) = k + 1 ), :( shadow_area(area) = area * 2 ))
+    @bp_check(eval_defs(:( shadow_k(10) ), defs) === 11)
+    @bp_check(eval_defs(:( shadow_area(1) + area ), defs; area = 4) === 6)
 end
 # A function can't see the parameters of the function calling it.
-check_macros_fail(:( outer(1) ), macros_of(:( outer(p) = inner() ), :( inner() = p )))
+check_defs_fail(:( outer(1) ), defs_of(:( inner() = p ), :( outer(p) = inner() )))
 # Parameters which share a name with something else work too.
-let m = macros_of(:( f(scale, max) = max(scale, 1) ), :( g(a) = 0 < a <= 2 ), :( h(a) = f(a, 0) ))
-    @bp_check(eval_macros(:( f(5, 0) ), m) === 5) # Call heads aren't parameters
-    @bp_check(eval_macros(:( g(2) ), m) === true)
-    @bp_check(eval_macros(:( h(scale) ), m; scale = 7) === 7) # `scale` passes through `f`'s parameter of the same name
+let defs = defs_of(:( f(scale, max) = max(scale, 1) ), :( g(a) = 0 < a <= 2 ), :( h(a) = f(a, 0) ))
+    @bp_check(eval_defs(:( f(5, 0) ), defs) === 5) # Call heads aren't parameters
+    @bp_check(eval_defs(:( g(2) ), defs) === true)
+    @bp_check(eval_defs(:( h(scale) ), defs; scale = 7) === 7) # `scale` passes through `f`'s parameter of the same name
 end
 
-# Finding out which inputs a calculation uses, even in branches that are never taken or in user functions.
-let m = macros_of(:( uses_area() = area + 1 ), :( shadows_area(area) = area ), :( indirect() = uses_area() ),
-                  :( loops(a) = loops(a) ))
-    mentions_area(expr) = CI.calc_mentions(CI.calc_compile(expr, ENV_MACROS), (:area, ), m)
+# Later definitions replace earlier ones of the same name, but bodies only see the definitions before them.
+let defs = defs_of("f() = 1", "g() = f() + 10", "f() = f() + 100")
+    @bp_check(eval_defs(:( f() ), defs) === 101)
+    @bp_check(eval_defs(:( g() ), defs) === 11)
+    @bp_check(eval_defs(:( f() ), @view defs[1:2]) === 1)
+end
+check_defs_fail(:( early() ), defs_of("early() = late()", "late() = 1"))
+check_defs_fail(:( forever(1) ), defs_of("forever(a) = forever(a + 1)"))
+
+# Finding out which inputs a calculation uses, including in the user functions it calls.
+let defs = defs_of(:( uses_area() = area + 1 ), :( shadows_area(area) = area ), :( indirect() = uses_area() ))
+    mentions_area(expr) = CI.calc_mentions(CI.calc_compile(expr, ENV_DEFS, defs), (:area, ))
     @bp_check(mentions_area(:( area * 2 )))
     @bp_check(!mentions_area(:( scale * 2 )))
-    @bp_check(mentions_area(:( false ? area : 1 ))) # Folded away while compiling, but still mentioned
+    @bp_check(!mentions_area(:( false ? area : 1 ))) # Folded away while compiling
     @bp_check(mentions_area(:( 1 < area <= 3 )))
     @bp_check(mentions_area(:( indirect() )))
     @bp_check(!mentions_area(:( shadows_area(3) )))  # The parameter hides the input
     @bp_check(mentions_area(:( shadows_area(area) ))) # ...but the argument is the caller's
-    @bp_check(!mentions_area(:( loops(1) )))
-    @bp_check(!mentions_area(:( not_defined() )))
+    @bp_check(mentions_area(:( grid_size(1) > 0 ? scale : area )))
 end
 
-# The table may change between evaluations without recompiling the caller.
-let program = CI.calc_compile(:( 1 + bonus() ), ENV_MACROS),
-    table = macros_of("bonus() = 1")
-    @bp_check(!CI.calc_is_constant(program))
-    @bp_check(CI.calc_evaluate(program, PRNG(1), CI.calc_throw, table) === 2)
-    push!(table, CI.calc_macro_parse("bonus() = 10"))
-    @bp_check(CI.calc_evaluate(program, PRNG(1), CI.calc_throw, table) === 11)
-    delete!(table, :bonus)
-    @bp_check(CI.calc_evaluate(program, PRNG(1), e -> -1, table) === -1)
+# Calculations remember the user functions they call, in order, and compare by them.
+let defs = defs_of("f() = scale", "g() = f() + 10", "unused() = 3", "f() = f() * area"),
+    program_f = CI.calc_compile(:( f() ), ENV_DEFS, defs),
+    program_g = CI.calc_compile(:( g() + 1 ), ENV_DEFS, defs)
+    @bp_check(first.(CI.calc_used_defs((program_g, program_f))) == [ :f, :g, :f ])
+    @bp_check(first.(CI.calc_used_defs((program_g, ))) == [ :f, :g ])
+    @bp_check(program_f == CI.calc_compile(:( f() ), ENV_DEFS, defs[[ 1, 4 ]]))
+    @bp_check(program_f != CI.calc_compile(:( f() ), ENV_DEFS, defs[1:2]))
 end
 
-# The caller's arguments are checked when compiling; everything else waits until the call runs.
-check_calc_fails(:( later(missing_name) ), ENV_MACROS)
-CI.calc_compile(:( later(1) + also_later() ), ENV_MACROS)
-check_macros_fail(:( nope(1) ), MACROS)
-check_macros_fail(:( half(1, 2) ), MACROS)
-check_macros_fail(:( broken() ), macros_of("broken() = missing_name"))
-check_macros_fail(:( wants_len() ), macros_of("wants_len() = len")) # Not in this environment
-check_macros_fail(:( bad_axis() ), macros_of("bad_axis() = grid_size(5)");
-                  grid_size = (1, 2))
-check_macros_fail(:( forever(1) ), macros_of("forever(a) = forever(a + 1)"))
-# Without `macros = true`, unknown functions stay a compile error.
-check_calc_fails(:( half(1) ), ENV_GRID)
+# Everything about a call is checked when compiling.
+check_defs_fail(:( nope(1) ), DEFS)
+check_defs_fail(:( half(1, 2) ), DEFS)
+check_defs_fail(:( broken() ), defs_of("broken() = missing_name"))
+check_defs_fail(:( wants_len() ), defs_of("wants_len() = len")) # Not in this environment
+check_defs_fail(:( bad_axis() ), defs_of("bad_axis() = grid_size(5)"); grid_size = (1, 2)) # Fails when it runs
+check_calc_fails(:( half(1) ), ENV_GRID) # No user functions
+# User functions can't share a name with the environment's functions, even unused ones.
+check_defs_fail(:( 1 ), defs_of("grid_size_max() = 1"))
 # Character literals work in user functions' bodies, using the caller's environment.
-let env = CI.CalcEnvironment(chars = Dict('w' => 1), macros = true)
-    @bp_check(CI.calc_evaluate(CI.calc_compile(:( white() ), env), PRNG(1), CI.calc_throw,
-                               macros_of("white() = 'w'")) === 1)
-end
+@bp_check(CI.calc_evaluate(CI.calc_compile(:( white() ), CI.CalcEnvironment(chars = Dict('w' => 1)),
+                                           defs_of("white() = 'w'")),
+                           PRNG(1)) === 1)
 
 
 #################
@@ -526,24 +555,68 @@ end
 # Most of `CalcPrecompiled`'s behavior is checked against the interpreter by the helpers above.
 # Errors are passed to the handler, whose result must be a number.
 let program = CI.calc_compile(:( div(area, 0) ), ENV_GRID)
-    @bp_check(CI.calc_evaluate(CI.calc_precompile(program), PRNG(1), e -> -1; area = 3) === -1)
-    @bp_check(CI.calc_evaluate(CI.calc_precompile(program), PRNG(1), e -> -1) === -1) # Missing input
-    @bp_check(calc_result(() -> CI.calc_evaluate(CI.calc_precompile(program), PRNG(1), e -> "oops"; area = 3))
+    @bp_check(CI.calc_evaluate(CI.calc_precompile(program), PRNG(1), (area = 3, ); on_error = e -> -1) === -1)
+    @bp_check(CI.calc_evaluate(CI.calc_precompile(program), PRNG(1); on_error = e -> -1) === -1) # Missing input
+    @bp_check(calc_result(() -> CI.calc_evaluate(CI.calc_precompile(program), PRNG(1), (area = 3, );
+                                                 on_error = e -> "oops"))
                 === :error)
-end
-# Recursive user functions can't be inlined.
-@bp_check(calc_result(() -> CI.calc_precompile(CI.calc_compile(:( loops(1) ), ENV_MACROS),
-                                               macros_of("loops(a) = a > 0 ? loops(a - 1) : 0")))
-            === :error)
-# User functions are inlined when precompiling, so later changes to the table don't affect it.
-let table = macros_of("bonus() = 1")
-    precompiled = CI.calc_precompile(CI.calc_compile(:( 1 + bonus() ), ENV_MACROS), table)
-    push!(table, CI.calc_macro_parse("bonus() = 10"))
-    @bp_check(CI.calc_evaluate(precompiled, PRNG(1)) === 2)
 end
 # Calculations which differ only in their numbers share compiled code.
 @bp_check(typeof(CI.calc_precompile(CI.calc_compile(:( area * 2 + 1.5 ), ENV_GRID))) ==
             typeof(CI.calc_precompile(CI.calc_compile(:( area * 7 + 0.5 ), ENV_GRID))))
+
+
+#########
+# Batches
+
+# A batch behaves exactly like evaluating each element in turn, including failures (first and last here)
+#   and the use of the RNG.
+let program = CI.calc_compile(:( div(area * 10, scale) + (1:6) ), ENV_GRID)
+    batch_inputs = [ (area = i, scale = (i % 3), batch_i = i) for i in 0:9 ]
+    for calculation in (program, CI.calc_precompile(program))
+        rng_each = PRNG(0x1234)
+        n_errors_each = Ref(0)
+        expected_results = [ CI.calc_evaluate(calculation, rng_each, inputs;
+                                              on_error = e -> (n_errors_each[] += 1; -1))
+                             for inputs in batch_inputs ]
+
+        rng_batch = PRNG(0x1234)
+        n_errors_batch = Ref(0)
+        batch_is = Int[ ]
+        batch_results = Any[ ]
+        CI.calc_evaluate_each(calculation, rng_batch, batch_inputs;
+                              on_error = e -> (n_errors_batch[] += 1; -1)) do inputs, result
+            push!(batch_is, inputs.batch_i)
+            push!(batch_results, result)
+        end
+
+        @bp_check(batch_is == 0:9, calculation, ": ", batch_is)
+        @bp_check(all(batch_results .=== expected_results),
+                  calculation, ": ", batch_results, " vs ", expected_results)
+        @bp_check(n_errors_batch[] == n_errors_each[] == 4, calculation)
+        @bp_check(rand(rng_batch, UInt64) == rand(rng_each, UInt64), calculation)
+    end
+end
+# Errors from `on_result` are never blamed on the calculation,
+#   whether or not they're the kind which a precompiled calculation's function calls could throw,
+#   and whether or not they follow a failed evaluation.
+let program = CI.calc_compile(:( div(area, scale) + 0.5 ), ENV_GRID)
+    for calculation in (program, CI.calc_precompile(program))
+        for batch_inputs in ([ (area = 1, scale = 1) ], [ (area = 1, scale = 0) ])
+            n_errors = Ref(0)
+            try
+                CI.calc_evaluate_each(calculation, PRNG(1), batch_inputs;
+                                      on_error = e -> (n_errors[] += 1; -1)) do inputs, result
+                    Int8(result * 1000)
+                end
+                error("Should have failed: ", calculation, " with ", batch_inputs)
+            catch e
+                @bp_check(e isa InexactError, calculation, " with ", batch_inputs, ": ", e)
+            end
+            @bp_check(n_errors[] == ((batch_inputs[1].scale == 0) ? 1 : 0), calculation, " with ", batch_inputs)
+        end
+    end
+end
 
 println("calc_interpreter tests passed")
 

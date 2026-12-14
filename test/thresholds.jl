@@ -65,21 +65,22 @@ end
  end") == 0)
 
 # Runtime problems are logged, and fall back to 1.
-for threshold in ("nope()", "(1 / 0)", "(size_prod() > 3)")
+# (Note that calling an unknown function is a parse error instead.)
+for threshold in ("(size(9))", "(1 / 0)", "(size_prod() > 3)")
     result = Ref{Int}()
     err = @capture_err (result[] = count_white("@rewrite $threshold b => w"))
     @bp_check(result[] == 1, threshold, " gave ", result[])
     @bp_check(!isempty(err), "Nothing was logged for ", threshold)
 end
 
-# User functions can be replaced between runs.
-let mj = markov_algo_parse("""@markovjunior 1 begin
+# User functions can be overridden when parsing.
+let src = """@markovjunior 1 begin
         @calc wanted() = 2
         @rewrite wanted() b => w
-    end""")
-    @bp_check(count_white(mj) == 2)
-    push!(mj.calc_macros, calc_macro_parse("wanted() = size_prod() - 1"))
-    @bp_check(count_white(mj) == 19)
+    end"""
+    @bp_check(count_white(markov_algo_parse(src)) == 2)
+    @bp_check(count_white(markov_algo_parse(src; calc_overrides = [ calc_macro_parse("wanted() = size_prod() - 1") ]))
+                == 19)
 end
 
 # `@sequence`: the first of two arguments is the threshold unless it's an Op or a block of them.

@@ -295,14 +295,14 @@ grid = run_2D("ROOT => place(pixel(min=[9], size=[1]), C, W)
 @bp_check((s = run_1D("ROOT => mirror(-x, H)\n H => split(x, A(1), B(1), C)" * ABC, 7)) == "YYGRGYY", s)
 # The copy happens after the source's Ops run.
 for seed in 1:5
-    grid = run_on(markov_algo_parse("@markovjunior 2 begin\n @grammar begin\n ROOT => mirror(x, H)\n H => begin\n @rewrite (2) b => R\n end\n end\nend"),
+    grid = run_on(markov_algo_parse("@markovjunior 2 begin\n @grammar begin\n ROOT => mirror(x, H)\n H => @rewrite (2) b => R\n end\nend"),
                   fill(c('b'), 8, 5); seed=seed)
     @bp_check(grid == reverse(grid, dims=1), grid)
     @bp_check(count(==(c('R')), grid) == 4, grid)
 end
 # Mirroring along several axes.
 for seed in 1:5
-    grid = run_on(markov_algo_parse("@markovjunior 2 begin\n @grammar begin\n ROOT => mirror([x, -y], H)\n H => begin\n @rewrite (2) b => R\n end\n end\nend"),
+    grid = run_on(markov_algo_parse("@markovjunior 2 begin\n @grammar begin\n ROOT => mirror([x, -y], H)\n H => @rewrite (2) b => R\n end\nend"),
                   fill(c('b'), 8, 6); seed=seed)
     @bp_check((grid == reverse(grid, dims=1)) && (grid == reverse(grid, dims=2)), grid)
     @bp_check(count(==(c('R')), grid) == 8, grid)
@@ -318,7 +318,7 @@ end
 # Layout mirrors copy the boxes, which then run independently.
 any_asymmetric = false
 for seed in 1:10
-    grid = run_on(markov_algo_parse("@markovjunior 2 begin\n @grammar begin\n ROOT => mirror(x, H, layout)\n H => split(x, C(2), Q)\n Q => begin\n @rewrite (2) b => R\n end$INSET\n end\nend"),
+    grid = run_on(markov_algo_parse("@markovjunior 2 begin\n @grammar begin\n ROOT => mirror(x, H, layout)\n H => split(x, C(2), Q)\n Q => @rewrite (2) b => R$INSET\n end\nend"),
                   fill(c('b'), 10, 4); seed=seed)
     @bp_check(cells_of(grid, 'Y') == Set((x, y) for x in (1, 2, 9, 10), y in 1:4), grid)
     @bp_check(count(==(c('R')), grid[1:5, :]) == 2 && count(==(c('R')), grid[6:10, :]) == 2, grid)
@@ -333,7 +333,7 @@ grid = run_2D("ROOT => mirror(x, H, layout)\n H => [ R G ]", 8, 2)
 # Pixel mirrors within layout mirrors.
 any_asymmetric = false
 for seed in 1:10
-    grid = run_on(markov_algo_parse("@markovjunior 2 begin\n @grammar begin\n ROOT => mirror(x, H, layout)\n H => mirror(y, Q)\n Q => begin\n @rewrite (2) b => R\n end\n end\nend"),
+    grid = run_on(markov_algo_parse("@markovjunior 2 begin\n @grammar begin\n ROOT => mirror(x, H, layout)\n H => mirror(y, Q)\n Q => @rewrite (2) b => R\n end\nend"),
                   fill(c('b'), 8, 6); seed=seed)
     @bp_check(grid == reverse(grid, dims=2), grid)
     any_asymmetric |= (grid != reverse(grid, dims=1))
@@ -384,7 +384,7 @@ grid = run_on(@markovjunior(begin
     @grammar begin
         ROOT => split(x, A(3), B)
         A => @rewrite b => w
-        B => begin
+        B => @sequence begin
             @fill 'R' uv(min=0, max=1)
             @rewrite 1 R => Y
         end
@@ -420,9 +420,7 @@ grid = run_on(@markovjunior(begin
         Interior(size_max() > 8) => split(size_max_axis(), Room(w=(1:3)), Interior(w=2))
         Interior => Room
         Room => 'Y'
-        Room => begin
-            @fill 'R' uv(center=0.5, size=texel)
-        end  *3
+        Room => (@fill 'R' uv(center=0.5, size=texel)) *3
         Ground => [ G ; N ]
         Roof => _
     end
@@ -603,94 +601,94 @@ CALC_SRC = """@markovjunior 1 begin
     end
 end"""
 calc_mj = markov_algo_parse(CALC_SRC)
-@bp_check(collect(keys(calc_mj.calc_macros)) == [ :half, :stripe, :long ]) # Kept in order
-@bp_check(calc_mj.calc_macros[:half] == MJ.CalcInterpreter.CalcMacro([ :a ], :(a / 2)))
 run_calc(mj) = str(run_on(mj, fill(c('b'), 10)))
 @bp_check(run_calc(calc_mj) == "RRRRRGGYYY", run_calc(calc_mj)) # Also checks the round-trip
 
-# Redefining a function changes the next runs, without re-parsing.
-push!(calc_mj.calc_macros, calc_macro_parse("stripe() = 4"))
-@bp_check(run_calc(calc_mj) == "RRRRRGGGGY", run_calc(calc_mj))
-push!(calc_mj.calc_macros, calc_macro_parse(:( half(a) = a / 5 )))
-@bp_check(run_calc(calc_mj) == "RRGGGGYYYY", run_calc(calc_mj))
-# Functions can be added that the source never defined, and used by functions that it did.
-push!(calc_mj.calc_macros, calc_macro_parse("stripe() = extra() + 1"))
-push!(calc_mj.calc_macros, calc_macro_parse("extra() = depth"))
-@bp_check(run_calc(calc_mj) == "RRGYYYYYYY", run_calc(calc_mj))
+# Functions can be overridden when parsing.
+parse_calc(overrides...) = markov_algo_parse(CALC_SRC; calc_overrides = calc_macro_parse.(collect(overrides)))
+@bp_check(run_calc(parse_calc("stripe() = 4")) == "RRRRRGGGGY")
+@bp_check(run_calc(parse_calc("stripe() = 4", "half(a) = a / 5")) == "RRGGGGYYYY")
+# Functions can be added that the source never defined, and used by overrides of functions that it did.
+@bp_check(run_calc(parse_calc("stripe() = extra() + 1", "extra() = depth", "half(a) = a / 5")) == "RRGYYYYYYY")
 
-# A missing or broken function is a runtime error, logged like any other.
-delete!(calc_mj.calc_macros, :stripe)
+# A missing function is a parse error, but a broken one may only fail when it runs, which is logged.
+check_parse_fails(replace(CALC_SRC, "@calc stripe() = 2" => ""))
 let result = Ref{String}()
-    err = @capture_err (result[] = run_calc(calc_mj))
-    @bp_check(result[] == "RRYYYYYYYY", result[])
-    @bp_check(n_logged(err) > 0, "Nothing was logged")
-end
-push!(calc_mj.calc_macros, calc_macro_parse("stripe() = size(9)"))
-let result = Ref{String}()
-    err = @capture_err (result[] = run_calc(calc_mj))
-    @bp_check(result[] == "RRYYYYYYYY", result[])
+    err = @capture_err (result[] = run_calc(parse_calc("stripe() = size(9)")))
+    @bp_check(result[] == "RRRRRYYYYY", result[])
     @bp_check(n_logged(err) > 0, "Nothing was logged")
 end
 # The function's body sees the environment of the calculation calling it, e.g. `len` only in child sizes.
-let mj = markov_algo_parse("""@markovjunior 1 begin
-        @calc third() = len / 3
-        @grammar begin
-            ROOT(third() > 0) => 'R'
-            ROOT => 'G'
-        end
-    end"""),
-    result = Ref{String}()
-    err = @capture_err (result[] = run_calc(mj))
-    @bp_check(result[] == "GGGGGGGGGG", result[])
-    @bp_check(n_logged(err) > 0, "Nothing was logged")
-end
-
-# Definitions can go anywhere an Op or grammar rule can, and are always global.
-let mj = markov_algo_parse("""@markovjunior 1 begin
-        @sequence begin
-            @calc from_sequence() = 1
-            @within_box pixel(min=1, size=1) begin
-                @calc from_box() = 2
-                @fill 'w'
-            end
-        end
-        @grammar begin
-            ROOT => split(x, A(from_sequence()), B(from_box()), C(from_rules()), D(from_leaf()), _)
-            @calc from_rules() = 3
-            A => 'R'
-            B => 'G'
-            C => 'B'
-            D => begin
-                @calc from_leaf() = 4
-                @fill 'Y'
-            end
-        end
-    end""")
-    @bp_check(collect(keys(mj.calc_macros)) == [ :from_sequence, :from_box, :from_rules, :from_leaf ],
-              collect(keys(mj.calc_macros)))
-    @bp_check(run_calc(mj) == "RGGBBBYYYY", run_calc(mj))
-end
-check_parse_fails("""@markovjunior begin
-    @calc f() = 1
-    @sequence begin
-        @calc f() = 2
+check_parse_fails("""@markovjunior 1 begin
+    @calc third() = len / 3
+    @grammar begin
+        ROOT(third() > 0) => 'R'
+        ROOT => 'G'
     end
 end""")
 
+# Definitions are visible after them until the end of their block, and may replace earlier ones.
+@bp_check(run_calc(markov_algo_parse("""@markovjunior 1 begin
+    @calc pos() = 2
+    @sequence begin
+        @calc pos() = pos() + 3
+        @fill 'w' pixel(min=pos(), size=1)
+    end
+    @fill 'R' pixel(min=pos(), size=1)
+end""")) == "bRbbwbbbbb")
+# Grammar rules are a block too, where each rule sees the definitions before it.
+@bp_check(run_calc(markov_algo_parse("""@markovjunior 1 begin
+    @grammar begin
+        @calc size_a() = 1
+        ROOT => split(x, A(size_a()), B)
+        @calc size_a() = 3
+        B => split(x, C(size_a()), D)
+        A => 'R'
+        C => 'G'
+        D => @sequence begin
+            @calc start() = 2
+            @fill 'Y' pixel(min=start(), size=1)
+        end
+    end
+end""")) == "RGGGbYbbbb")
+check_parse_fails("""@markovjunior 1 begin
+    @sequence begin
+        @calc f() = 1
+        @fill 'w'
+    end
+    @rewrite (f()) b => w
+end""")
+check_parse_fails("""@markovjunior 1 begin
+    @grammar begin
+        @calc f() = 1
+        ROOT => 'R'
+    end
+    @rewrite (f()) b => w
+end""")
+check_grammar_parse_fails("ROOT => split(x, A(later()), _)\n @calc later() = 1\n A => 'R'")
+check_grammar_parse_fails("ROOT => split(x, A, B(leaf()))\n A => @sequence begin\n @calc leaf() = 1\n @fill 'R'\n end\n B => 'G'")
+# A leaf is exactly one Op, not a block of them.
+check_grammar_parse_fails("ROOT => begin\n @fill 'R'\n end")
+check_grammar_parse_fails("ROOT => begin\n @fill 'R'\n @rewrite R => G\n end")
+# An Op leaf's `@calc` definitions are written above its rule, along with the rule's own.
+check_roundtrip(markov_algo_parse("""@markovjunior begin
+    @grammar begin
+        @calc n() = 2
+        ROOT => split(x, A, B)
+        A => (@rewrite (n()) b => R) * n()
+        B => 'G'
+    end
+end"""))
+
 # Definitions only check their shape when parsing.
 markov_algo_parse("@markovjunior begin\n @calc f() = anything(at_all)\n @fill 'R'\nend")
-check_parse_fails("@markovjunior begin\n @calc f() = 1\n @calc f() = 2\nend")
 check_parse_fails("@markovjunior begin\n @calc f = 1\nend")
 check_parse_fails("@markovjunior begin\n @calc max(a) = a\nend")
 check_parse_fails("@markovjunior begin\n @calc\nend")
-# User functions can't take the name of a function an Op's calculations get, even if written after the Op;
-#    but only the algorithm's own Ops reserve names.
-check_parse_fails("@markovjunior 1 begin\n @rewrite (2) b => w\n @calc cell_at(a) = a\nend")
+# User functions can't take the name of a function provided to a calculation which can see them.
 check_parse_fails("@markovjunior 1 begin\n @calc size_max() = 1\n @rewrite (2) b => w\nend")
 check_parse_fails("@markovjunior 1 begin\n @calc grid_cell_at(a) = a\n @grammar begin\n ROOT => 'R'\n end\nend")
 markov_algo_parse("@markovjunior 1 begin\n @calc grid_cell_at(a) = a\n @rewrite (grid_cell_at(1)) b => w\nend")
-# Calls in a grammar check their arguments when parsing, but not the function itself.
-check_grammar_parse_fails("ROOT => split(x, A(f(nope)))\n A => 'R'")
-markov_algo_parse("@markovjunior begin\n @grammar begin\n ROOT => split(x, A(f()))\n A => 'R'\n end\nend")
+markov_algo_parse("@markovjunior 1 begin\n @rewrite (2) b => w\n @calc cell_at(a) = a\nend")
 
 end)()

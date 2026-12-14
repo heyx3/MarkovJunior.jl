@@ -1,7 +1,6 @@
 # Thresholds are an expression indicating how many times some Op should run.
 
-"Threshold calculations only get the algorithm's common inputs (see `algo_calc_env()`)"
-const THRESHOLD_CALC_ENV = algo_calc_env()
+const THRESHOLD_CALC_ENV = ALGO_CALC_ENV
 
 "
 How many times something should happen (e.g. how many rewrites, or how many sequence repetitions).
@@ -18,6 +17,10 @@ Base.show(io::IO, t::Threshold) = print(io, "Threshold(`", t.calc, "`)")
 
 # Thresholds are always written wrapped in `threshold(...)`, so their position never needs guessing.
 dsl_format(th::Threshold) = string("threshold(", th.calc, ")")
+
+"The calculations of the given threshold, if it is one, for `markov_op_calcs()`"
+threshold_calcs(th::Threshold) = (th.calc, )
+threshold_calcs(::Any) = ()
 
 "Logs a problem with a threshold during a run, without stopping the algorithm"
 threshold_log_error(msg...) = @logic_err("Threshold error: ", msg...)
@@ -47,10 +50,7 @@ else
     nothing
 end
 
-"
-Compiles a threshold (optionally wrapped in `threshold(...)`), turning calculation errors into parse errors.
-Like any calculation, user functions it calls aren't checked until it runs.
-"
+"Compiles a threshold (optionally wrapped in `threshold(...)`), turning calculation errors into parse errors"
 function parse_markovjunior_threshold(inputs::MacroParserInputs, location, threshold_expr)::Threshold
     inner = unwrap_markovjunior_threshold(threshold_expr)
     calc_expr = isnothing(inner) ? threshold_expr : inner

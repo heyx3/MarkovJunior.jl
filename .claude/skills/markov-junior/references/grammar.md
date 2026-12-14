@@ -19,7 +19,7 @@ Full docs: `docs/dsl.md` (*`@grammar`*), plus the heavily-commented `scenes/` th
     Interior => Room
     Solid => 'N'                                              # colors are chars; symbols are bare names
     Door => 'b'
-    Room => begin @fill 'Y' uv(center=0.5, size=texel) end *3 # Op leaf, runs like @within_box
+    Room => (@fill 'Y' uv(center=0.5, size=texel)) *3       # Op leaf, runs like @within_box
     Ground => [ G ; N ]                                       # block, stretched (nearest) over the box
     Roof => _                                                 # untouched
 end
@@ -27,8 +27,10 @@ end
 
 ## Rules and alternatives
 
-* A rule's right side is `split`, `repeat`, `inset`, `place`, `mirror`, another symbol, a color char, an Op block
-  (`begin ... end`, runs on the region like `@within_box`), a pixel block, or `_` (leave untouched).
+* A rule's right side is `split`, `repeat`, `inset`, `place`, `mirror`, another symbol, a color char, a single Op
+  (runs on the region like `@within_box`), a pixel block, or `_` (leave untouched).
+  A plain `begin ... end` block is a parse error; for several Ops, or `@calc` statements of the leaf's own,
+  use `@sequence begin ... end`. A weight after an Op needs parentheses: `(@fill 'R') *3`.
 * Several rules for one symbol are **alternatives**, picked by weight (`/2`, `*3`) among those whose guard passes.
   A guard is written on the left: `Sym(condition)`.
 * An alternative that doesn't fit its region (pixels too big, `repeat` gets 0 copies, empty `inset` core, bad runtime

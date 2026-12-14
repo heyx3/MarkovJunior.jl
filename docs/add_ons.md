@@ -306,6 +306,14 @@ function MJ.parse_markovjunior_op(::Val{Symbol("@my_op")}, inputs::MJ.MacroParse
 end
 ````
 
+If your Op uses calculator expressions, compile them while parsing with `parse_markovjunior_calc()`.
+For stringification, implement `markov_op_calcs()` to provide all your `CalcProgram` instances;
+  they are used to write any `@calc` definitions you may need.
+
+If your Op contains a block of other Ops, parse it with `parse_markovjunior_sequence_main_block()`
+  (which also adds an inner scope for `@calc` statements).
+Stringify such a block with `dsl_format_ops_lines()`.
+
 Now you can use this new Op in your algorithms!
 
 ## Custom Biases
@@ -332,6 +340,8 @@ The workflow for new Biases is more complicated than new Ops:
 5. Convert the Bias to and from a DSL string: `dsl_format`, `parse_markovjunior_bias`
   The DSL syntax for a bias is a function call (`my_bias(a, b/c)`),
   compared to a macro for Ops (`@my_op a b/c`).
+  If it uses calculator expressions, compile them with `parse_markovjunior_calc()`
+    and return them from `markov_bias_calcs()`, so the `@calc` definitions they need get written too.
 1. Add constraints to where and how the bias is used (e.g. only one may exist at a time):
   `markov_bias_validate`.
   See its doc-string for more info on how it works.

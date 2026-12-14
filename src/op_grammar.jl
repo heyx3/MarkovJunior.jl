@@ -19,14 +19,15 @@ using ..MarkovJunior: @logic_logln, @logic_err, @markovjunior_assert,
                       STANDARD_END_OF_OP_TICK_PRIORITY, STANDARD_MIN_COMPILE_TIME_TICK_PRIORITY, combine_op_results,
                       markov_opalgo_tick, markov_opalgo_on_subgrid, markov_opbias_update_all!,
                       markov_allocator_acquire_array, markov_allocator_release_array, markov_allocator_with_array,
-                      AlgoCalcInputs, algo_calc_env, algo_calc_evaluate, algo_calc_cell_at, algo_calc_cell_at_offset,
-                      CALC_BOX_AXIS_INPUTS, CalcBox, eval_calc_box,
+                      AlgoCalcInputs, ALGO_CALC_ENV, algo_calc_evaluate, algo_calc_cell_at, algo_calc_cell_at_offset,
+                      CALC_BOX_AXIS_INPUTS, CalcBox, eval_calc_box, calc_box_calcs,
                       MacroParserInputs, raise_parse_error, with_parser_stacktrace,
                       parse_markovjunior_block, parse_markovjunior_calc, parse_markovjunior_calc_box,
-                      try_parse_markovjunior_calc!, parse_markovjunior_rewrite_block,
+                      try_parse_markovjunior_calc!, with_calc_inner_stack, parse_markovjunior_rewrite_block,
                       parse_markovjunior_sequence_main_block, check_markovjunior_scoped_ops,
                       scale_ops_block_dims!, scale_ops_normalize_block,
-                      dsl_format_rewrite_dest, dsl_format_rewrite_md_array
+                      dsl_format_rewrite_dest, dsl_format_rewrite_md_array,
+                      markov_op_calcs, dsl_format_calc_defs
 import ..MarkovJunior: markov_algo_run, markov_op_reallocates_grid, dsl_format, parse_markovjunior_op
 #
 
@@ -55,13 +56,15 @@ const CALC_FUNCTIONS = (
     ),
     grid_cell_at = CalcFunction(algo_calc_cell_at, 1, CalcInterpreter.VARIADIC; needs_context = true)
 )
-const CALC_ENV = algo_calc_env(functions = CALC_FUNCTIONS, inputs = (:depth, ), arrays = (:grid_size, ))
+const CALC_ENV = CalcEnvironment(ALGO_CALC_ENV; functions = CALC_FUNCTIONS, inputs = (:depth, ),
+                                arrays = (:grid_size, ))
 "The calculations for a child's size also get `len`, the length of the parent region along the axis"
-const CALC_SIZE_ENV = algo_calc_env(functions = CALC_FUNCTIONS, inputs = (:depth, :len), arrays = (:grid_size, ))
+const CALC_SIZE_ENV = CalcEnvironment(ALGO_CALC_ENV; functions = CALC_FUNCTIONS, inputs = (:depth, :len),
+                                     arrays = (:grid_size, ))
 
 "`place()` boxes get the same inputs as other `@grammar` calculations, plus the box inputs for each axis"
-const CALC_BOX_ENV = algo_calc_env(functions = CALC_FUNCTIONS, inputs = (:depth, CALC_BOX_AXIS_INPUTS...),
-                                   arrays = (:grid_size, ))
+const CALC_BOX_ENV = CalcEnvironment(ALGO_CALC_ENV; functions = CALC_FUNCTIONS,
+                                    inputs = (:depth, CALC_BOX_AXIS_INPUTS...), arrays = (:grid_size, ))
 
 "
 Regions nested deeper than this become errors, painted with `ERROR_COLOR`,
@@ -235,16 +238,16 @@ end
 struct ProdBlock
     block::Array{UpscaleCellDest}
 end
-"Runs Ops within the region, like `@within_box`"
-struct ProdOps
-    ops::Vector{AbstractMarkovOp}
+"Runs an Op within the region, like `@within_box`"
+struct ProdOp
+    op::AbstractMarkovOp
 end
 
 "
 A method to fill in a particular region, either by generating child nodes
   or writing pixels into it (a.k.a. a leaf node).
 "
-const Production = Union{ProdSplit, ProdRepeat, ProdInset, ProdPlace, ProdMirror, ProdRename, ProdColor, ProdBlock, ProdOps}
+const Production = Union{ProdSplit, ProdRepeat, ProdInset, ProdPlace, ProdMirror, ProdRename, ProdColor, ProdBlock, ProdOp}
 
 "
 Production rules are often referenced by their index in a master list.
@@ -779,13 +782,12 @@ function markov_algo_run(op::MarkovOpGrammar,
                 continue
             end
             production = op.rules[leaf.symbol_index][leaf.rule_index].production
-            if !isa(production, ProdOps)
+            if !isa(production, ProdOp)
                 continue
             end
 
-            # This must be a set of Ops to run in the leaf, so do that.
-            @logic_logln("Running ", length(production.ops), " ops for `",
-                           op.symbols[leaf.symbol_index],
+            # This must be an Op to run in the leaf, so do that.
+            @logic_logln("Running an op for `", op.symbols[leaf.symbol_index],
                            "` within ", leaf.min, " to ", leaf.max)
             leaf_result::OpChangedGrid = markov_opalgo_on_subgrid(
                 algo, algo_state,
@@ -795,14 +797,7 @@ function markov_algo_run(op::MarkovOpGrammar,
             ) do inner_biases, inner_bias_states
                 # Note that since the grid can't be reallocated in here,
                 #   the bias states never get re-initialized and are therefore type-stable.
-                inner_result::OpChangedGrid = nothing
-                for inner_op in production.ops
-                    inner_result = combine_op_results(inner_result, markov_algo_run(
-                        inner_op, algo, algo_state,
-                        inner_biases, inner_bias_states
-                    ))
-                end
-                return inner_result
+                return markov_algo_run(production.op, algo, algo_state, inner_biases, inner_bias_states)
             end
 
             # Finish bookkeeping for this leaf.
@@ -834,7 +829,7 @@ try_expand!(rule, rule_i, run_region_expansion_context) = throw(MethodError(
 ))
 
 # Any leaf production rule is pretty simple -- push that leaf onto the stack.
-function try_expand!(p::Union{ProdColor, ProdBlock, ProdOps}, rule_i::Int,
+function try_expand!(p::Union{ProdColor, ProdBlock, ProdOp}, rule_i::Int,
                      ctx::RunRegionExpansion{N})::Bool where {N}
     push!(ctx.run_state.found_leaves, RunLeaf{N}(
         ctx.region.symbol_index, rule_i,
@@ -1069,7 +1064,7 @@ function try_expand!(p::ProdPlace, rule_i::Int, ctx::RunRegionExpansion{N})::Boo
     region_size = run_region_size(region)
 
     # Calculate the box, relative to this region.
-    local_box = eval_calc_box(log_error, p.box, region_size, ctx.calc_inputs.calc_macros) do calc, axis_inputs
+    local_box = eval_calc_box(log_error, p.box, region_size) do calc, axis_inputs
         eval_calc(calc, ctx, 0; axis_inputs...)
     end
     if isnothing(local_box)
@@ -1503,11 +1498,9 @@ dsl_format_production(op::MarkovOpGrammar, p::ProdMirror) = string("mirror(",
 dsl_format_production(op::MarkovOpGrammar, p::ProdRename) = dsl_format_symbol(op, p.symbol_index)
 dsl_format_production(op::MarkovOpGrammar, p::ProdColor) = "'$(dsl_format(p.color))'"
 dsl_format_production(op::MarkovOpGrammar, p::ProdBlock) = dsl_format_rewrite_md_array(dsl_format_rewrite_dest, p.block)
-dsl_format_production(op::MarkovOpGrammar, p::ProdOps) = string(
-    "begin\n        ",
-    iter_join(Iterators.map(dsl_format, p.ops), "\n        ")...,
-    "\n    end"
-)
+# An Op (macro call) would swallow anything written after it such as a weight,
+#   so surround it in parens.
+dsl_format_production(op::MarkovOpGrammar, p::ProdOp) = "($(dsl_format(p.op)))"
 
 
 ##  Top-level  ##
@@ -1520,14 +1513,29 @@ dsl_format_rule(op::MarkovOpGrammar, symbol_index::Int, rule::DefRule) = string(
     is_default_weight(rule.weight) ? "" : " *($(rule.weight))"
 )
 
+"Collects every calculation in a part of a rule into `output` and returns it"
+collect_rule_calcs!(output::Vector{CalcProgram}, c::CalcProgram) = push!(output, c)
+collect_rule_calcs!(output::Vector{CalcProgram}, b::CalcBox) = append!(output, calc_box_calcs(b))
+collect_rule_calcs!(output::Vector{CalcProgram}, v::Vector) = foldl(collect_rule_calcs!, v; init = output)
+collect_rule_calcs!(output::Vector{CalcProgram}, p::ProdOp) = append!(output, markov_op_calcs(p.op))
+collect_rule_calcs!(output::Vector{CalcProgram}, d::DefAnyStruct) =
+    foldl((o, f) -> collect_rule_calcs!(o, getfield(d, f)), fieldnames(typeof(d)); init = output)
+collect_rule_calcs!(output::Vector{CalcProgram}, ::Any) = output
+
+# Each rule is preceded by the `@calc` definitions it needs,
+#    since rules are written grouped by symbol rather than in their original order.
 dsl_format(op::MarkovOpGrammar) = string(
     "@grammar ",
     op.inherit_biases ? "inherit_biases " : "",
     "begin\n    ",
     iter_join(
-        (dsl_format_rule(op, symbol_index, rule)
+        (line
            for (symbol_index, symbol_rules) in enumerate(op.rules)
-             for rule in symbol_rules),
+             for rule in symbol_rules
+               for line in (
+                   dsl_format_calc_defs(collect_rule_calcs!(CalcProgram[ ], rule))...,
+                   dsl_format_rule(op, symbol_index, rule)
+               )),
         "\n    "
     )...,
     "\nend"
@@ -1891,14 +1899,14 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
                                                  allow_list=false, allow_lookup=false)
         n_block_dims = scale_ops_block_dims!(inputs, (block, ))
         return ProdBlock(scale_ops_normalize_block(UpscaleCellDest, block, n_block_dims))
-    elseif Base.isexpr(expr, :macrocall) || Base.isexpr(expr, :block)
+    elseif Base.isexpr(expr, :macrocall)
         ops = parse_markovjunior_sequence_main_block(expr, loc, inputs)
-        check_markovjunior_scoped_ops(inputs, loc, "@grammar", ops)
-        return ProdOps(ops)
+        check_markovjunior_scoped_ops(inputs, loc, "`@grammar`", ops)
+        return ProdOp(only(ops))
     else
         raise_parse_error(loc, inputs,
             "Expected `split()`, `repeat()`, `inset()`, `place()`, `mirror()`, ",
-            "another symbol, a 'C' color, `_`, a `[ ... ]` block, or Ops; got `",
+            "another symbol, a 'C' color, `_`, a `[ ... ]` block, or an Op; got `",
             expr, "`"
         )
     end
@@ -1921,111 +1929,118 @@ function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInp
         end
     end
 
-    # Scan the rule definitions; extract their parts and grab all defined symbols.
-    symbol_idx_lookup = Dict{Symbol, Int}(
-        ROOT_SYMBOL => ROOT_SYMBOL_INDEX,
-        NOOP_SYMBOL => NOOP_SYMBOL_INDEX
-    )
-    symbols = [ Symbol(), Symbol() ]
-    symbols[ROOT_SYMBOL_INDEX] = ROOT_SYMBOL
-    symbols[NOOP_SYMBOL_INDEX] = NOOP_SYMBOL
-    rule_sources = Vector{@NamedTuple{loc::Any, symbol_idx::Int, guard::Any, rhs::Any}}()
-    parse_markovjunior_block(rule_defs) do rule_loc, line
-        rule_loc = something(rule_loc, loc)
+    # The rules are their own scope for `@calc` statements, and each rule only sees the ones before it.
+    return with_calc_inner_stack(inputs) do
+        # Scan the rule definitions; extract their parts and grab all defined symbols.
+        symbol_idx_lookup = Dict{Symbol, Int}(
+            ROOT_SYMBOL => ROOT_SYMBOL_INDEX,
+            NOOP_SYMBOL => NOOP_SYMBOL_INDEX
+        )
+        symbols = [ Symbol(), Symbol() ]
+        symbols[ROOT_SYMBOL_INDEX] = ROOT_SYMBOL
+        symbols[NOOP_SYMBOL_INDEX] = NOOP_SYMBOL
+        rule_sources = Vector{@NamedTuple{loc::Any, symbol_idx::Int, guard::Any, rhs::Any, n_calc_defs::Int}}()
+        parse_markovjunior_block(rule_defs) do rule_loc, line
+            rule_loc = something(rule_loc, loc)
 
-        # First handle @calc statements -- users may keep them among our rules for convenience.
-        if try_parse_markovjunior_calc!(inputs, rule_loc, line)
-            return nothing
-        end
-
-        # Otherwise it's a real rule, like `Node => split(...)`.
-        with_parser_stacktrace(inputs, "Rule $(length(rule_sources) + 1)") do
-            lhsExpr = nothing
-            rhsExpr = nothing
-            if !@capture(line, lhsExpr_ => rhsExpr_)
-                raise_parse_error(rule_loc, inputs,
-                                  "Expected a rule like `Name => production`; got `", line, "`")
+            # First handle @calc statements -- users may keep them among our rules for convenience.
+            if try_parse_markovjunior_calc!(inputs, rule_loc, line)
+                return nothing
             end
 
-            # The left side should be `Node` or `Node(guard)`.
-            nameExpr = nothing
-            guardExpr = nothing
-            if @capture(lhsExpr, nameExpr_Symbol(guardExpr_))
-                # (local vars already captured)
-            elseif lhsExpr isa Symbol
-                nameExpr = lhsExpr
-            else
-                raise_parse_error(rule_loc, inputs,
-                    "Expected a symbol, optionally with a guard like `Room(size_min() > 3)`; got ",
-                    "`", lhsExpr, "`"
-                )
-            end
-            if nameExpr == NOOP_SYMBOL
-                raise_parse_error(rule_loc, inputs,
-                                  "`_` is a special name which can't have custom rules")
-            end
-
-            # Extract this rule definition.
-            symbol_index = get!(symbol_idx_lookup, nameExpr) do
-                push!(symbols, nameExpr)
-                length(symbols)
-            end
-            push!(rule_sources, (loc=rule_loc, symbol_idx=symbol_index, guard=guardExpr, rhs=rhsExpr))
-        end
-    end
-    if !any(r -> (r.symbol_idx == ROOT_SYMBOL_INDEX), rule_sources)
-        raise_parse_error(loc, inputs,
-                          "`@grammar` needs a `", ROOT_SYMBOL, "` rule, for the whole grid")
-    end
-
-    # Now that we have all the metadata, parse each rule.
-    # Hide the existing bias stack for the duration of this grammar,
-    #    unless 'inherit_biases' is true.
-    rules_per_symbol = [ DefRule[ ] for _ in symbols ]
-    outer_bias_stack = inputs.bias_stack
-    if !inherit_biases
-        inputs.bias_stack = Stack{Vector{AbstractMarkovBias}}(16)
-    end
-    try
-        for (rule_i, rule) in enumerate(rule_sources)
-            with_parser_stacktrace(inputs, "Rule $rule_i, for `$(symbols[rule.symbol_idx])`") do
-                guard = if isnothing(rule.guard)
-                    nothing
-                else
-                    parse_markovjunior_calc(inputs, rule.loc, rule.guard, CALC_ENV, "Guard")
+            # Otherwise it's a real rule, like `Node => split(...)`.
+            with_parser_stacktrace(inputs, "Rule $(length(rule_sources) + 1)") do
+                lhsExpr = nothing
+                rhsExpr = nothing
+                if !@capture(line, lhsExpr_ => rhsExpr_)
+                    raise_parse_error(rule_loc, inputs,
+                                      "Expected a rule like `Name => production`; got `", line, "`")
                 end
 
-                # Separate the weight (a trailing `*N` or `/N`) from the production.
-                # Note that productions are never arithmetic,
-                #   so any top-level multiplication or division is a weight.
-                productionExpr = nothing
-                weightExprs = nothing
-                divisorExpr = nothing
-                weight_expr = if @capture(rule.rhs, *(productionExpr_, weightExprs__)) && !isempty(weightExprs)
-                    if length(weightExprs) == 1
-                        weightExprs[1]
+                # The left side should be `Node` or `Node(guard)`.
+                nameExpr = nothing
+                guardExpr = nothing
+                if @capture(lhsExpr, nameExpr_Symbol(guardExpr_))
+                    # (local vars already captured)
+                elseif lhsExpr isa Symbol
+                    nameExpr = lhsExpr
+                else
+                    raise_parse_error(rule_loc, inputs,
+                        "Expected a symbol, optionally with a guard like `Room(size_min() > 3)`; got ",
+                        "`", lhsExpr, "`"
+                    )
+                end
+                if nameExpr == NOOP_SYMBOL
+                    raise_parse_error(rule_loc, inputs,
+                                      "`_` is a special name which can't have custom rules")
+                end
+
+                # Extract this rule definition.
+                symbol_index = get!(symbol_idx_lookup, nameExpr) do
+                    push!(symbols, nameExpr)
+                    length(symbols)
+                end
+                push!(rule_sources, (loc=rule_loc, symbol_idx=symbol_index, guard=guardExpr, rhs=rhsExpr,
+                                     n_calc_defs=length(inputs.calc_stack)))
+            end
+        end
+        if !any(r -> (r.symbol_idx == ROOT_SYMBOL_INDEX), rule_sources)
+            raise_parse_error(loc, inputs,
+                              "`@grammar` needs a `", ROOT_SYMBOL, "` rule, for the whole grid")
+        end
+
+        # Now that we have all the metadata, parse each rule.
+        # Hide the existing bias stack for the duration of this grammar,
+        #    unless 'inherit_biases' is true.
+        rules_per_symbol = [ DefRule[ ] for _ in symbols ]
+        outer_bias_stack = inputs.bias_stack
+        if !inherit_biases
+            inputs.bias_stack = Stack{Vector{AbstractMarkovBias}}(16)
+        end
+        all_calc_defs = inputs.calc_stack
+        try
+            for (rule_i, rule) in enumerate(rule_sources)
+                inputs.calc_stack = all_calc_defs[1:rule.n_calc_defs]
+                with_parser_stacktrace(inputs, "Rule $rule_i, for `$(symbols[rule.symbol_idx])`") do
+                    guard = if isnothing(rule.guard)
+                        nothing
                     else
-                        Expr(:call, :*, weightExprs...)
+                        parse_markovjunior_calc(inputs, rule.loc, rule.guard, CALC_ENV, "Guard")
                     end
-                elseif @capture(rule.rhs, productionExpr_ / divisorExpr_)
-                    :( 1 / $divisorExpr )
-                else
-                    productionExpr = rule.rhs
-                    1
+
+                    # Separate the weight (a trailing `*N` or `/N`) from the production.
+                    # Note that productions are never arithmetic,
+                    #   so any top-level multiplication or division is a weight.
+                    productionExpr = nothing
+                    weightExprs = nothing
+                    divisorExpr = nothing
+                    weight_expr = if @capture(rule.rhs, *(productionExpr_, weightExprs__)) && !isempty(weightExprs)
+                        if length(weightExprs) == 1
+                            weightExprs[1]
+                        else
+                            Expr(:call, :*, weightExprs...)
+                        end
+                    elseif @capture(rule.rhs, productionExpr_ / divisorExpr_)
+                        :( 1 / $divisorExpr )
+                    else
+                        productionExpr = rule.rhs
+                        1
+                    end
+
+                    # Parse and store.
+                    weight = parse_markovjunior_calc(inputs, rule.loc, weight_expr, CALC_ENV, "Weight")
+                    production = parse_production_rule(inputs, rule.loc, productionExpr, symbol_idx_lookup)
+                    push!(rules_per_symbol[rule.symbol_idx], DefRule(guard, weight, production))
                 end
-
-                # Parse and store.
-                weight = parse_markovjunior_calc(inputs, rule.loc, weight_expr, CALC_ENV, "Weight")
-                production = parse_production_rule(inputs, rule.loc, productionExpr, symbol_idx_lookup)
-                push!(rules_per_symbol[rule.symbol_idx], DefRule(guard, weight, production))
             end
+        finally
+            inputs.bias_stack = outer_bias_stack
+            inputs.calc_stack = all_calc_defs
         end
-    finally
-        inputs.bias_stack = outer_bias_stack
+
+        return MarkovOpGrammar(inherit_biases, symbols, rules_per_symbol)
     end
-
-    return MarkovOpGrammar(inherit_biases, symbols, rules_per_symbol)
 end
-
+ 
 
 end # module

@@ -108,12 +108,14 @@ For data that must change *during* a run, use a custom Op writing to the data st
 @calc half(a) = a / 2
 ```
 
-* Usable in any threshold, box, or `@grammar` calculation. Can be written anywhere an Op can, but is always global.
-  A name defined twice is a parse error.
+* Usable in any threshold, box, or `@grammar` calculation. Can be written anywhere an Op or grammar rule can,
+  and is visible to everything after it until the end of its block (a block of Ops, or a `@grammar`'s rules).
+* Redefining a name replaces it from then on; the new body can call the old one (`@calc f() = f() + 1`).
+  A body only sees definitions before it, so recursion is impossible.
 * Arguments are evaluated once, by value. A body sees the caller's environment (`size`, `area`, ...) plus its own
-  parameters. Recursion is capped, so it errors rather than hangs.
-* From Julia, `push!(algo.calc_macros, calc_macro_parse("half(a) = a / 3"))` replaces one between runs,
-  which is how runs get parameterized.
+  parameters. Calls are resolved and compiled while parsing, so unknown functions are parse errors.
+* From Julia, `markov_algo_parse(src; calc_overrides = [ calc_macro_parse("half(a) = a / 3") ])` replaces every
+  definition of that name (or adds it), which is how runs get parameterized.
 
 ## `@event`: tagged event (a named tick)
 
@@ -345,7 +347,7 @@ end field(-O)                         # biases pick which regions run (up to the
     Wall => Solid
     Interior(size_max() > 12) => Room                    # `(...)` = guard: only if true
     Solid => 'N'                                         # a color char paints the region
-    Room => begin @fill 'Y' uv(center=0.5, size=texel) end   # an Op block runs on the region
+    Room => @fill 'Y' uv(center=0.5, size=texel)             # an Op runs on the region
     Roof => _                                            # untouched
 end
 ```
@@ -432,6 +434,6 @@ env -u JMJ_BUILD_WITH_TOOL julia --startup-file=no -t auto scripts/render_png.jl
   `iso` (default for 3D: voxel raytrace from the +X+Y+Z corner, Z up, with shadows, AO, edge lines,
   and the scene's `@pragma GuiMaterial`; black is empty and blue is glass by default; `--hide wE` empties more colors),
   and `slices` (every Z layer tiled, best for interiors). `--yaw`/`--pitch` move the iso camera.
-* `--calc "name() = 8"` (repeatable) adds/replaces `@calc` functions before the run.
+* `--calc "name() = 8"` (repeatable) adds/replaces `@calc` functions when parsing (`calc_overrides`).
 * `--max-ticks N` renders a partial run; `--print` also dumps the grid as cell chars, for exact reading.
 * The first run of a scene spends most of its time in JIT (10-25s); the render itself takes about a second.

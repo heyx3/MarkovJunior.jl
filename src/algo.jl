@@ -99,11 +99,6 @@ struct MarkovAlgorithm
     pragmas_chronological::Vector{Pair{Symbol, Int}} # Each key to its index -- `args = pragmas_map[key][value]`
     pragmas_map::Dict{Symbol, Vector{Vector{Any}}} # Each key maps to a list of its arguments each time it was invoked, in chronological order
 
-    # User functions for calculations, from `@calc` statements anywhere in the algorithm.
-    # Calls look these up by name whenever they run, so users may add or replace them between runs
-    #    (e.g. `push!(algo.calc_macros, calc_macro_parse("room_width() = 8"))`) to parameterize the algorithm.
-    calc_macros::OrderedDict{Symbol, CalcInterpreter.CalcMacro}
-
     # "Add-ons" can be added by the user after parsing is finished,
     #    to inject per-instance parameters.
     add_ons::Dict{Symbol, Any}
@@ -115,7 +110,6 @@ Base.:(==)(a::MarkovAlgorithm, b::MarkovAlgorithm) = (
     a.sequence == b.sequence &&
     a.pragmas_chronological == b.pragmas_chronological &&
     a.pragmas_map == b.pragmas_map &&
-    a.calc_macros == b.calc_macros &&
     a.add_ons == b.add_ons
 )
 
@@ -267,39 +261,6 @@ end
 ##  Calculator setup
 
 "
-Generates a calculator environment with the algorithm's common definitions,
-  plus any custom ones you want to add.
-
-Your custom definitions can override the built-ins.
-"
-@inline algo_calc_env(; constants = (), functions = (), inputs = (), arrays = ()) = CalcEnvironment(
-    constants = (
-        x=1, y=2, z=3, w=4,
-        ncolors=N_CELL_TYPES,
-        CalcInterpreter.named_pairs(constants)...
-    ),
-    functions = (
-        cell_at = CalcFunction(
-            algo_calc_cell_at,
-            1, CalcInterpreter.VARIADIC
-            ;
-            needs_context = true
-        ),
-        CalcInterpreter.named_pairs(functions)...
-    ),
-    inputs = (
-        :area, :ndims, :seed,
-        inputs...
-    ),
-    arrays = (
-        :size, :region_min,
-        arrays...
-    ),
-    chars = CELL_CODE_BY_CHAR,
-    macros = true
-)
-
-"
 The values of the algorithm's common calculation inputs,
   plus what's needed to evaluate a calculation.
 
@@ -308,7 +269,6 @@ This struct is the 'context' for any calculator functions that need one (see `Ca
 "
 struct AlgoCalcInputs{N, TGrid<:CellGrid{N}}
     rng::PRNG
-    calc_macros::CalcMacros
 
     grid::TGrid # The current grid
     size::NTuple{N, Int}
@@ -324,20 +284,14 @@ Gathers the common calculation inputs for the given grid.
 `size` defaults to the grid's resolution, `area` to `AlgoState.grid_area`
   (or to the product of `size`, if that was overridden), `ndims` to the length of `size`,
   and `region_min` to `AlgoState.region_min`.
-
-`macros` are extra user functions for these calculations, e.g. an Op's own helpers.
-The algorithm's `@calc` functions take priority over them, so users can override them by name.
-Merging them makes a new table, so prefer building these inputs once per Op run rather than per evaluation.
 "
 function AlgoCalcInputs(algo::MarkovAlgorithm, algo_state::AlgoState, grid::TGrid
                         ;
                         size::Optional{NTuple{N, <:Integer}} = nothing,
                         area::Optional{Int} = nothing,
                         ndims::Optional{Int} = nothing,
-                        region_min::Optional{NTuple{N, <:Integer}} = nothing,
-                        macros::CalcMacros = CalcInterpreter.NO_CALC_MACROS
+                        region_min::Optional{NTuple{N, <:Integer}} = nothing
                        ) where {N, TGrid<:CellGrid{N}}
-    all_macros::CalcMacros = algo_calc_macros(algo, macros)
     final_size::NTuple{N, Int} = isnothing(size) ? Base.size(grid) : convert(NTuple{N, Int}, size)
     final_area::Int = if exists(area)
         area
@@ -352,7 +306,7 @@ function AlgoCalcInputs(algo::MarkovAlgorithm, algo_state::AlgoState, grid::TGri
     else
         algo_state.region_min::NTuple{N, Int}
     end
-    return AlgoCalcInputs{N, TGrid}(algo_state.rng, all_macros, grid,
+    return AlgoCalcInputs{N, TGrid}(algo_state.rng, grid,
                                     final_size, final_area, final_ndims,
                                     algo_state.run_seed, final_region_min)
 end
@@ -364,38 +318,12 @@ algo_calc_values(c::AlgoCalcInputs) = (
     region_min = c.region_min
 )
 
-"
-Builds the set of user functions available to an Op's calculations:
-  your own set (or none), followed by the `@calc` definitions.
-"
-algo_calc_macros(algo::MarkovAlgorithm, op_macros::CalcMacros = CalcInterpreter.NO_CALC_MACROS)::CalcMacros =
-    isempty(op_macros) ? algo.calc_macros : merge(op_macros, algo.calc_macros)
-
-"
-Evaluates a calculation with the common MJ algo inputs, followed by any custom ones you defined.
-
-If using the precompiled version, make sure it was created with `algo_calc_precompile()`.
-"
-@inline algo_calc_evaluate(on_error, p::CalcProgram, c::AlgoCalcInputs; inputs...) = calc_evaluate(
-    p, c.rng, on_error, c.calc_macros, c
+"Evaluates a calculation (or a precompiled one) with the common MJ algo inputs, followed by any custom ones you defined"
+@inline algo_calc_evaluate(on_error, p::Union{CalcProgram, CalcPrecompiled}, c::AlgoCalcInputs; inputs...) = calc_evaluate(
+    p, c.rng, merge(algo_calc_values(c), values(inputs))
     ;
-    algo_calc_values(c)...,
-    inputs...
+    on_error, context = c
 )
-@inline algo_calc_evaluate(on_error, p::CalcPrecompiled, c::AlgoCalcInputs; inputs...) = calc_evaluate(
-    p, c.rng, on_error, c
-    ;
-    algo_calc_values(c)...,
-    inputs...
-)
-
-"
-Precompiles a calculation, using the same functions `AlgoCalcInputs` would get
-  (so pass the same `macros` you give it).
-"
-algo_calc_precompile(p::CalcProgram, algo::MarkovAlgorithm,
-                     macros::CalcMacros = CalcInterpreter.NO_CALC_MACROS
-                    )::CalcPrecompiled = calc_precompile(p, algo_calc_macros(algo, macros))
 
 "
 Implements calculator function `cell_at(x, y, ...)`:
@@ -427,6 +355,28 @@ function algo_calc_cell_at_offset(inputs::AlgoCalcInputs{N}, offset::NTuple{N, I
 
     return checkbounds(Bool, inputs.grid, pos...) ? Int(inputs.grid[pos...]) : default
 end
+
+"
+The calculator environment with the algorithm's common definitions.
+Individual Ops can extend/override this environment with `CalcEnvironment(ALGO_CALC_ENV; extras...)`.
+"
+const ALGO_CALC_ENV = CalcEnvironment(
+    constants = (
+        x=1, y=2, z=3, w=4,
+        ncolors=N_CELL_TYPES
+    ),
+    functions = (
+        cell_at = CalcFunction(
+            algo_calc_cell_at,
+            1, CalcInterpreter.VARIADIC
+            ;
+            needs_context = true
+        ),
+    ),
+    inputs = (:area, :ndims, :seed),
+    arrays = (:size, :region_min),
+    chars = CELL_CODE_BY_CHAR
+)
 
 
 #################################

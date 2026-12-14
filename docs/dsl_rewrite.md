@@ -126,7 +126,7 @@ When there are two arguments, the first is taken to be the rules if it looks lik
   (a `src => dest` rule or a `begin` block), and otherwise the threshold.
 Wrapping a threshold in `threshold(...)` removes any doubt; printed algorithms always do this.
 
-If the threshold fails while running (e.g. calling a `@calc` function that doesn't exist, or giving `true`),
+If the threshold fails while running (e.g. reading an array out of range, or giving `true`),
   an error is printed to `stderr` and it's treated as 1.
 
 ## Symmetry

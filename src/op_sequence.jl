@@ -90,6 +90,10 @@ end
 
 markov_op_reallocates_grid(s::MarkovOpSequence) = any(markov_op_reallocates_grid, s.ops)
 
+markov_op_calcs(s::MarkovOpSequence) = Iterators.flatten((
+    threshold_calcs(s.threshold),
+    markov_biases_calcs(s.biases)
+))
 dsl_format(s::MarkovOpSequence) = string(
     "@sequence ",
     if isnothing(s.threshold)
@@ -103,10 +107,7 @@ dsl_format(s::MarkovOpSequence) = string(
     end,
      " ",
     "begin\n    ",
-    iter_join(
-        Iterators.map(dsl_format, s.ops),
-        "\n    "
-    )...,
+    iter_join(dsl_format_ops_lines(s.ops), "\n    ")...,
     "\nend begin\n    ",
     iter_join(
         Iterators.map(dsl_format, s.biases),
@@ -116,15 +117,18 @@ dsl_format(s::MarkovOpSequence) = string(
 )
 
 "
-Parses the block of Ops for `@sequence` (and other Op which runs nested Ops).
-`@calc` statements may be mixed in, but an error is thrown if they're the only kind of statement.
+Parses a block of Ops (or a lone inline Op).
+Used by `@sequence`, and anyone else who wants to define nested Ops.
+
+Introduces its own inner scope for `@calc` statements,
+  and throws a parse error if those are the only thing in the block.
 "
 function parse_markovjunior_sequence_main_block(expr, src,
                                                 inputs::MacroParserInputs,
                                                )::Vector{AbstractMarkovOp}
-    function process_op(o_expr, i::Optional{Int})
+    function process_op(o_expr, inner_src, i::Optional{Int})
         if !Base.isexpr(o_expr, :macrocall)
-            raise_parse_error(src, inputs, "Operation isn't a macro-call: `", o_expr, "`")
+            raise_parse_error(inner_src, inputs, "Operation isn't a macro-call: `", o_expr, "`")
         end
         (o_name, o_src, o_args...) = o_expr.args
 
@@ -133,36 +137,20 @@ function parse_markovjunior_sequence_main_block(expr, src,
         end
     end
 
-    if Base.isexpr(expr, :macrocall)
-        if try_parse_markovjunior_calc!(inputs, src, expr)
-            raise_parse_error(src, inputs,
-                              "This block only has `@calc` statements, but it needs at least one Op")
-        else
-            return AbstractMarkovOp[  process_op(expr, nothing)  ]
-        end
-    elseif Base.isexpr(expr, :block)
-        output = AbstractMarkovOp[ ]
-        parse_markovjunior_block(expr.args) do inner_src, line
-            if !try_parse_markovjunior_calc!(inputs, something(inner_src, src), line)
-                push!(output, process_op(line, length(output)))
-            end
-        end
+    # For simplicity, make the expr always a block.
+    if !Base.isexpr(expr, :block)
+        expr = Expr(:block, src, expr)
+    end
 
-        if isempty(output)
-            raise_parse_error(src, inputs, "This block has no Ops, e.g. only `@calc` statements??")
-        else
-            return output
-        end
+    # Parse the Ops (and @calc statements, etc).
+    output = AbstractMarkovOp[ ]
+    parse_markovjunior_scope(inputs, expr.args) do inner_src, line
+        push!(output, process_op(line, inner_src, length(output)+1))
+    end
+    if isempty(output)
+        raise_parse_error(src, inputs, "This block has no Ops")
     else
-        raise_parse_error(
-            src, inputs,
-            "Expected a block of operations; got `",
-            if expr isa Expr
-                tuple("`", expr.head, "` expression")
-            else
-                tuple(typeof(expr))
-            end...
-        )
+        return output
     end
 end
 

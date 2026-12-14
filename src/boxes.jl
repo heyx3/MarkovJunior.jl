@@ -50,7 +50,7 @@ Use of any of these in a scalar parameter causes it to get evaluated once per-ax
 const CALC_BOX_AXIS_INPUTS = (:len, :center, :texel)
 
 "`@fill` and `@within_box` box calculations get the algorithm's common inputs plus the axis inputs"
-const CALC_BOX_ENV = algo_calc_env(inputs = CALC_BOX_AXIS_INPUTS)
+const CALC_BOX_ENV = CalcEnvironment(ALGO_CALC_ENV; inputs = CALC_BOX_AXIS_INPUTS)
 
 "Logs a problem with box calculation during a run, without stopping the algorithm"
 box_log_error(msg...) = @logic_err("Box error: ", msg...)
@@ -63,9 +63,12 @@ Returns true under the following conditions:
 * The expression was wrapped in `each(...)`.
 * The expression mentions a per-axis input, implicitly opting into per-axis evaluation.
 "
-calc_box_param_is_per_axis(b::CalcBox, i::Int, macros::CalcMacros)::Bool =
+calc_box_param_is_per_axis(b::CalcBox, i::Int)::Bool =
     b.param_is_list[i] || b.param_each[i] ||
-    calc_mentions(b.param_values[i][1], CALC_BOX_AXIS_INPUTS, macros)
+    calc_mentions(b.param_values[i][1], CALC_BOX_AXIS_INPUTS)
+
+"The box's calculations, for `markov_op_calcs()`"
+calc_box_calcs(b::CalcBox) = Iterators.flatten(b.param_values)
 
 
 "
@@ -83,11 +86,8 @@ The caller should put them into the calc context too.
 
 Any time a calculation fails to produce a finite number,
   0 is used in its place and `log_error(msg...)` is called.
-
-`macros` are user functions the calculations may call.
 "
-function eval_calc_box(evaluate, log_error, b::CalcBox, area_size::Vec{N, <:Integer},
-                       macros::CalcMacros)::Optional{BoxI{N}} where {N}
+function eval_calc_box(evaluate, log_error, b::CalcBox, area_size::Vec{N, <:Integer})::Optional{BoxI{N}} where {N}
     n_axes = if b.param_is_list[1]
         length(b.param_values[1])
     elseif b.param_is_list[2]
@@ -110,7 +110,7 @@ function eval_calc_box(evaluate, log_error, b::CalcBox, area_size::Vec{N, <:Inte
 
     # Values shared by every axis are evaluated once, up front.
     param_shared_values::NTuple{2, Float64} = ntuple(Val(2)) do i
-        if calc_box_param_is_per_axis(b, i, macros)
+        if calc_box_param_is_per_axis(b, i)
             NaN
         else
             to_number(b.param_values[i][1], NamedTuple())
@@ -180,7 +180,7 @@ end
 "
 function eval_calc_box(b::CalcBox, calc_inputs::AlgoCalcInputs{N})::Optional{BoxI{N}} where {N}
     area_size = Vec{N, Int}(calc_inputs.size...)
-    return eval_calc_box(box_log_error, b, area_size, calc_inputs.calc_macros) do calc, axis_inputs
+    return eval_calc_box(box_log_error, b, area_size) do calc, axis_inputs
         algo_calc_evaluate(calc, calc_inputs; axis_inputs...) do e
             box_log_error(e.msg, "; using 0")
             0

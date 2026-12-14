@@ -35,12 +35,13 @@ Supported syntax:
   A uniform `t` from 0 to 1 is raised to the power `p`, then mapped from `a` to `b`
     (for `Int` and `Bool` intervals, into equal-sized bins starting from `a`).
   The first argument must be written as an interval; `curve` is reserved for this and isn't a normal function.
-* User functions (`CalcMacro`), if the environment allows them: calls to unknown functions are looked up
-    by name each time they're evaluated, in a table given to `calc_evaluate()`.
+* User functions (`CalcMacro`), from an ordered list of definitions given when compiling (see `CalcDefs`).
 
-Compile with `calc_compile(expr, env)`, then evaluate with `calc_evaluate(program, rng[, on_error[, macros]]; inputs...)`.
+Compile with `calc_compile(expr, env[, defs])`,
+  then evaluate with `calc_evaluate(program, rng[, inputs]; on_error, context)`,
+  or evaluate it for many inputs in a row with `calc_evaluate_each()`.
 For a calculation evaluated very many times (e.g. once per pixel), `calc_precompile()` turns it into
-  specialized Julia code: far faster to evaluate, at the cost of invoking Julia's compiler once
+  specialized Julia code: far faster to evaluate, at the cost of up-front JIT work
   (see `CalcPrecompiled`).
 
 Printing a `CalcProgram` gives source which behaves the same, but isn't necessarily the original text.
@@ -54,9 +55,9 @@ using ..DeterministicMath
 
 export CalcValue, CalcError,
        CalcFunction, CalcEnvironment, CalcProgram,
-       CalcMacro, CalcMacros, calc_macro_parse, calc_macro_expr,
-       calc_compile, calc_evaluate, calc_throw,
-       calc_is_constant, calc_constant_value, calc_mentions,
+       CalcMacro, CalcDefs, calc_macro_parse, calc_macro_expr,
+       calc_compile, calc_evaluate, calc_evaluate_each, calc_throw,
+       calc_is_constant, calc_constant_value, calc_mentions, calc_used_defs,
        CalcPrecompiled, calc_precompile
 
 
@@ -92,7 +93,7 @@ context_suffix(context) = string(", from ", context)
 
 "Converts a Julia array or tuple into a vector of `CalcValue`, or throws a `CalcError`"
 to_calc_array(x::Union{AbstractVector, Tuple}, name::Symbol)::Vector{CalcValue} =
-    CalcValue[ to_calc_value(e, "array `$name`") for e in x ]
+    CalcValue[ to_calc_value(element, "array `$name`") for element in x ]
 to_calc_array(x, name::Symbol) = calc_error("Input `", name, "` should be a 1D array or tuple; got a ", typeof(x))
 
 
@@ -125,22 +126,14 @@ CalcFunction(f, min_args::Integer, max_args::Integer; kw...) = CalcFunction(f, m
 "Without an argument count, the function accepts any number of arguments (checked only when it's called)"
 CalcFunction(f; kw...) = CalcFunction(f, 0:VARIADIC; kw...)
 
-format_arg_count(n_args::UnitRange{Int}) = if first(n_args) == last(n_args)
-    string(first(n_args))
-elseif last(n_args) == VARIADIC
-    string(first(n_args), " or more")
-else
-    string(first(n_args), " to ", last(n_args))
-end
-
 "The errors which a function called by a calculation may throw, which become a `CalcError`"
 const CalcFunctionErrors = Union{DomainError, DivideError, InexactError, OverflowError,
                                  ArgumentError, BoundsError, MethodError, ErrorException}
 
 "Calls a function from inside a calculation, turning its common errors into `CalcError`"
-function call_calc_function(f::CalcFunction, name::Symbol, context, args::CalcValue...)::CalcValue
+function call_calc_function(func::CalcFunction, name::Symbol, context, args::CalcValue...)::CalcValue
     result = try
-        f.needs_context ? f.f(context, args...) : f.f(args...)
+        func.needs_context ? func.f(context, args...) : func.f(args...)
     catch e
         if e isa CalcFunctionErrors
             calc_error("`", name, "(", join(args, ", "), ")` failed: ", sprint(showerror, e))
@@ -277,14 +270,11 @@ A user-defined function, written in the calculator language like `half(a) = a / 
 
 Its arguments are evaluated once, by the caller, like a normal function's
   (so with `twice(a) = a + a`, `twice(1:6)` is always even).
-But its body is like a macro's:
-* Defining one needs no `CalcEnvironment`, and its body isn't checked when it's defined.
-  It's compiled when a call to it is first evaluated, in the environment of the calculation making that call
-    (so the body may use that environment's inputs, arrays, and functions, as well as its own parameters).
-* Calls look it up by name every time they're evaluated, in the table passed to `calc_evaluate()`,
-    so macros may be added or replaced between evaluations without recompiling their callers.
+But its body is like a macro's: defining one needs no `CalcEnvironment`, and its body isn't checked then.
+It's compiled into each calculation that calls it, in that calculation's environment
+  (so the body may use that environment's inputs, arrays, and functions, as well as its own parameters).
 
-Create one from its definition with `calc_macro_parse()`.
+Create one from its definition with `calc_macro_parse()`, and give it to calculations in a `CalcDefs`.
 "
 struct CalcMacro
     params::Vector{Symbol}
@@ -293,38 +283,43 @@ end
 Base.:(==)(a::CalcMacro, b::CalcMacro) = (a.params == b.params) && (a.body == b.body)
 Base.hash(macro_def::CalcMacro, h::UInt) = hash(macro_def.body, hash(macro_def.params, hash(CalcMacro, h)))
 
-"A table of user functions, by name"
-const CalcMacros = AbstractDict{Symbol, CalcMacro}
-const NO_CALC_MACROS = Dict{Symbol, CalcMacro}()
-
-"Calls to user functions can't nest deeper than this, so infinite recursion becomes a `CalcError`"
-const MAX_MACRO_DEPTH = 64
+"
+The user functions a calculation can call, as an ordered list of `name => CalcMacro`.
+A call goes to the last function in the list with that name,
+  except within a function's body, which only sees the functions before it in the list.
+So a function can never call itself (directly or not),
+  but it can call an earlier function of the same name which it replaces.
+"
+const CalcDefs = AbstractVector{Pair{Symbol, CalcMacro}}
+const NO_CALC_DEFS = Pair{Symbol, CalcMacro}[ ] # Never modify this!
 
 "
 Parses a user function's definition, like `:( half(a) = a / 2 )` or the string `\"half(a) = a / 2\"`,
   returning `name => CalcMacro`.
-Only the definition's shape is checked here; the body is checked when a call to it runs.
+Only the definition's shape is checked here; the body is checked when a calculation calling it is compiled.
 Throws a `CalcError` if the definition is malformed.
 "
 calc_macro_parse(src::AbstractString)::Pair{Symbol, CalcMacro} = calc_macro_parse(Meta.parse(src))
 function calc_macro_parse(def)::Pair{Symbol, CalcMacro}
-    if !Base.isexpr(def, (:(=), :function), 2) || !Base.isexpr(def.args[1], :call)
+    nameExpr = paramExprs = bodyExpr = nothing
+    if !@capture(def, (nameExpr_(paramExprs__) = bodyExpr_) | (function nameExpr_(paramExprs__) bodyExpr_ end))
         calc_error("A user function is defined like `name(a, b) = a + b`; got `", def, "`")
     end
-    (name, params...) = def.args[1].args
-    if !isa(name, Symbol)
-        calc_error("A user function's name must be a plain name; got `", name, "` in `", def, "`")
-    elseif haskey(BUILTIN_FUNCTIONS, name) || (name in RESERVED_FUNCTION_NAMES) || (name == :(:))
-        calc_error("`", name, "` is built into the calculator language, so it can't be a user function")
+
+    if !isa(nameExpr, Symbol)
+        calc_error("A user function's name must be a plain name; got `", nameExpr, "` in `", def, "`")
+    elseif haskey(BUILTIN_FUNCTIONS, nameExpr) || (nameExpr in RESERVED_FUNCTION_NAMES) || (nameExpr == :(:))
+        calc_error("`", nameExpr, "` is built into the calculator language, so it can't be a user function")
     end
-    for param in params
+    for param in paramExprs
         if !isa(param, Symbol)
-            calc_error("User function `", name, "` has a parameter which isn't a plain name: `", param, "`")
-        elseif count(==(param), params) > 1
-            calc_error("User function `", name, "` has the parameter `", param, "` more than once")
+            calc_error("User function `", nameExpr, "` has a parameter which isn't a plain name: `", param, "`")
+        elseif count(==(param), paramExprs) > 1
+            calc_error("User function `", nameExpr, "` has the parameter `", param, "` more than once")
         end
     end
-    return name => CalcMacro(collect(Symbol, params), normalize_expr(def.args[2]))
+
+    return nameExpr => CalcMacro(collect(Symbol, paramExprs), normalize_expr(bodyExpr))
 end
 
 "Gets the source of a user function's definition, which `calc_macro_parse()` turns back into the same macro"
@@ -351,9 +346,8 @@ Other character literals are a compile error.
 `constants` and `functions` can be given as a `NamedTuple`, a `Dict`, or a collection of `Pair`s;
   `chars` as a `Dict` or a collection of `Pair`s.
 
-If `macros` is true, calling an unknown function isn't an error while compiling:
-  it's assumed to be a user function (see `CalcMacro`), looked up when the call is evaluated.
-Otherwise it's a compile error, as the environment's user doesn't offer any user functions.
+To extend an existing environment, pass it first (e.g. `CalcEnvironment(base; inputs = (:t, ))`):
+  the new definitions are added to its own, and may replace its constants, functions, and chars.
 "
 struct CalcEnvironment
     constants::Dict{Symbol, CalcValue}
@@ -363,29 +357,16 @@ struct CalcEnvironment
     # Each generated array function, mapped to its array and query (`nothing` for element access).
     array_functions::Dict{Symbol, Tuple{Symbol, Any}}
     chars::Dict{Char, CalcValue}
-    macros::Bool
 end
-"
-The environment a user function's body is compiled in: the caller's environment,
-  plus the function's parameters as inputs (which hide any constants or inputs with the same names)
-"
-calc_macro_body_env(env::CalcEnvironment, params::Vector{Symbol}) = CalcEnvironment(
-    filter(((name, _), ) -> !in(name, params), env.constants),
-    env.functions,
-    union(env.inputs, params),
-    env.arrays,
-    env.array_functions,
-    env.chars,
-    env.macros
-)
-function CalcEnvironment(; constants = (), functions = (), inputs = (), arrays = (), chars = (),
-                           macros::Bool = false)
-    all_constants = copy(BUILTIN_CONSTANTS)
+CalcEnvironment(; kw...) = CalcEnvironment(BUILTIN_CALC_ENV; kw...)
+function CalcEnvironment(base::CalcEnvironment
+                         ; constants = (), functions = (), inputs = (), arrays = (), chars = ())
+    all_constants = copy(base.constants)
     for (name, value) in named_pairs(constants)
         all_constants[Symbol(name)] = to_calc_value(value, "constant `$name`")
     end
 
-    all_functions = copy(BUILTIN_FUNCTIONS)
+    all_functions = copy(base.functions)
     for (name, f) in named_pairs(functions)
         if Symbol(name) in RESERVED_FUNCTION_NAMES
             calc_error("`", name, "` is reserved by the calculator language and can't be a user function")
@@ -393,14 +374,15 @@ function CalcEnvironment(; constants = (), functions = (), inputs = (), arrays =
         all_functions[Symbol(name)] = (f isa CalcFunction) ? f : CalcFunction(f)
     end
 
-    input_set = Set{Symbol}(Symbol.(inputs))
+    # Note that everything is checked again, as the new definitions may clash with the base's.
+    input_set = union!(copy(base.inputs), Symbol.(inputs))
     for name in input_set
         if haskey(all_constants, name)
             calc_error("`", name, "` can't be both a constant and an input")
         end
     end
 
-    array_set = Set{Symbol}(Symbol.(arrays))
+    array_set = union!(copy(base.arrays), Symbol.(arrays))
     array_functions = Dict{Symbol, Tuple{Symbol, Any}}()
     for array_name in array_set
         # The array's element access has no query, and comes first.
@@ -419,14 +401,20 @@ function CalcEnvironment(; constants = (), functions = (), inputs = (), arrays =
         end
     end
 
-    char_values = Dict{Char, CalcValue}()
-    for (c, value) in chars
-        char_values[c] = to_calc_value(value, "character `$(repr(c))`")
+    char_values = copy(base.chars)
+    for (char, value) in chars
+        char_values[char] = to_calc_value(value, "character `$(repr(char))`")
     end
 
-    return CalcEnvironment(all_constants, all_functions, input_set, array_set, array_functions,
-                           char_values, macros)
+    return CalcEnvironment(all_constants, all_functions, input_set, array_set, array_functions, char_values)
 end
+
+"The environment with nothing but the language's built-ins, which every other environment extends"
+const BUILTIN_CALC_ENV = CalcEnvironment(
+    BUILTIN_CONSTANTS, BUILTIN_FUNCTIONS,
+    Set{Symbol}(), Set{Symbol}(), Dict{Symbol, Tuple{Symbol, Any}}(),
+    Dict{Char, CalcValue}()
+)
 
 "Iterates over `name => value` pairs, from a `NamedTuple`, a `Dict`, or a collection of `Pair`s"
 named_pairs(x::Union{NamedTuple, AbstractDict}) = pairs(x)
@@ -492,28 +480,30 @@ struct CalcNodeSwitch <: CalcNode
     matches::CalcFunction # From the environment
 end
 struct CalcNodeInterval <: CalcNode
-    a::CalcNode
-    b::CalcNode
+    end_a::CalcNode
+    end_b::CalcNode
 end
 "A random interval whose uniform sample is raised to some power, leaning toward one end"
 struct CalcNodeCurvedInterval <: CalcNode
-    a::CalcNode
-    b::CalcNode
+    end_a::CalcNode
+    end_b::CalcNode
     power::CalcNode
 end
+"A parameter of a user function, read from its slot (see `CalcNodeUserCall`)"
+struct CalcNodeParam <: CalcNode
+    slot::Int
+end
 "
-A call to a user function (see `CalcMacro`), which is looked up by name every time it's evaluated.
-Its body is compiled in the caller's environment plus its parameters, and cached until the macro is replaced.
+A call to a user function (see `CalcMacro`):
+  the arguments are evaluated into the parameters' slots, then the body is evaluated.
+Every call to the same user function within a calculation shares its slots and compiled body,
+  which is safe because a user function can never be inside a call to itself.
 "
-struct CalcNodeMacroCall <: CalcNode
+struct CalcNodeUserCall <: CalcNode
     name::Symbol
-    args::Vector{CalcNode} # Evaluated by the caller, then given to the body as its parameters
-    arg_exprs_for_errors::Vector{Any}
-    # Note that this excludes any user functions' parameters,
-    #   so a user function never sees the parameters of the one calling it.
-    outermost_env::CalcEnvironment
-    # Kept as one immutable tuple so concurrent evaluations never see a mismatched pair.
-    cached_macro_and_program::Base.RefValue{Any}
+    args::Vector{CalcNode}
+    first_param_slot::Int
+    body::CalcNode
 end
 
 
@@ -528,58 +518,54 @@ struct CalcProgram
     # The inputs and arrays which the calculation actually uses, in the order of their slots.
     input_names::Vector{Symbol}
     array_names::Vector{Symbol}
+    n_param_slots::Int
+
+    # The user functions it calls (directly or not), in the order they were defined,
+    #   along with their indices in the definitions it was compiled with.
+    used_defs::Vector{Pair{Symbol, CalcMacro}}
+    used_def_indices::Vector{Int}
 end
 
-# Programs are compared and printed by their source;
-#    note that the same source compiled in different environments compares equal.
-Base.:(==)(a::CalcProgram, b::CalcProgram) = (a.expr == b.expr)
-Base.hash(p::CalcProgram, h::UInt) = hash(p.expr, hash(CalcProgram, h))
+# Programs are compared by their source and the user functions they call;
+#   note that the same source compiled in different environments compares equal.
+Base.:(==)(a::CalcProgram, b::CalcProgram) = (a.expr == b.expr) && (a.used_defs == b.used_defs)
+Base.hash(program::CalcProgram, h::UInt) = hash(program.used_defs, hash(program.expr, hash(CalcProgram, h)))
 # `show_unquoted()` prints source code, even for a bare literal (e.g. a `Char` keeps its quotes).
-Base.print(io::IO, p::CalcProgram) = Base.show_unquoted(io, p.expr)
-Base.show(io::IO, p::CalcProgram) = print(io, "CalcProgram(`", p, "`)")
+# Note that the user functions it calls aren't printed (see `calc_used_defs()`).
+Base.print(io::IO, program::CalcProgram) = Base.show_unquoted(io, program.expr)
+Base.show(io::IO, program::CalcProgram) = print(io, "CalcProgram(`", program, "`)")
 
 "Whether the calculation always gives the same value (which is then available from `calc_constant_value()`)"
-calc_is_constant(p::CalcProgram)::Bool = p.root isa CalcNodeConst
-calc_constant_value(p::CalcProgram)::CalcValue = if calc_is_constant(p)
-    p.root.value
+calc_is_constant(program::CalcProgram)::Bool = program.root isa CalcNodeConst
+calc_constant_value(program::CalcProgram)::CalcValue = if calc_is_constant(program)
+    program.root.value
 else
-    error("Calculation `", p, "` isn't constant")
+    error("Calculation `", program, "` isn't constant")
 end
 
 "
-Finds whether the calculation mentions any of the given input (or array) names,
-  either directly or in the body of any nested user function calls.
-
-Works by examining the source, so it intentionally includes dead code
-  which is normally optimized away.
+Whether the calculation uses any of the given input (or array) names,
+  either directly or in the body of a user function it calls.
+Note that branches which were folded away while compiling don't count.
 "
-function calc_mentions(program::CalcProgram, names, macros::CalcMacros = NO_CALC_MACROS)::Bool
-    checked_macros = Set{Symbol}()
-    mentions(x, hidden_names::Vector{Symbol}) = false
-    mentions(name::Symbol, hidden_names::Vector{Symbol}) = (name in names) && !(name in hidden_names)
-    function mentions(expr::Expr, hidden_names::Vector{Symbol})
-        if expr.head == :call
-            if any(arg -> mentions(arg, hidden_names), @view expr.args[2:end])
-                return true
-            end
+calc_mentions(program::CalcProgram, names)::Bool =
+    any(in(names), program.input_names) || any(in(names), program.array_names)
 
-            # A user function's body only sees its own parameters, not its caller's.
-            fn_name = expr.args[1]
-            if (fn_name isa Symbol) && haskey(macros, fn_name) && !(fn_name in checked_macros)
-                push!(checked_macros, fn_name)
-                macro_def = macros[fn_name]
-                return mentions(macro_def.body, macro_def.params)
-            else
-                return false
-            end
-        elseif expr.head == :comparison
-            # Operators are between the values.
-            return any(i -> mentions(expr.args[i], hidden_names), 1:2:length(expr.args))
-        else
-            return any(arg -> mentions(arg, hidden_names), expr.args)
+"
+Gets the user functions which the given calculations call (directly or not), in the order they were defined,
+  e.g. to print them alongside the calculations.
+The calculations must have been compiled with the same definitions, or with prefixes of the same definitions.
+They may be `CalcProgram`s or `CalcPrecompiled`s.
+"
+function calc_used_defs(calculations)::Vector{Pair{Symbol, CalcMacro}}
+    defs_by_index = Dict{Int, Pair{Symbol, CalcMacro}}()
+    for calculation in calculations
+        program = calc_program(calculation)
+        for (def_index, def) in zip(program.used_def_indices, program.used_defs)
+            defs_by_index[def_index] = def
         end
     end
-    return mentions(program.expr, Symbol[ ])
+    return Pair{Symbol, CalcMacro}[ defs_by_index[def_index] for def_index in sort!(collect(keys(defs_by_index))) ]
 end
 
 
@@ -588,36 +574,54 @@ end
 
 mutable struct CalcCompiler
     env::CalcEnvironment
+    defs::CalcDefs
     input_names::Vector{Symbol}
     array_names::Vector{Symbol}
-    # The environment which user functions' bodies are compiled in (plus their own parameters).
-    # It's `env` itself, except within a user function's body, where `env` also has that function's parameters.
-    macro_env::CalcEnvironment
+
+    # Within a user function's body, only the functions defined before it are visible,
+    #   and its own parameters are the only ones (not its caller's).
+    n_visible_defs::Int
+    param_slots::Dict{Symbol, Int}
+
+    # Each user function's first parameter slot and compiled body, by its index in `defs`.
+    compiled_defs::Dict{Int, Tuple{Int, CalcNode}}
+    n_param_slots::Int
 end
 
 "Gets the slot of the given input or array name, adding it if it's new"
 function get_slot!(names::Vector{Symbol}, name::Symbol)::Int
-    i = findfirst(==(name), names)
-    if isnothing(i)
+    slot = findfirst(==(name), names)
+    if isnothing(slot)
         push!(names, name)
         return length(names)
     else
-        return i
+        return slot
     end
 end
 
 "
 Checks and compiles the given Julia expression (or literal) into a calculation.
+Calls to user functions are resolved from `defs` (see `CalcDefs`),
+  and the bodies of the ones it calls are compiled into it.
 Throws a `CalcError` if it's not valid.
 "
-function calc_compile(expr, env::CalcEnvironment = CalcEnvironment())::CalcProgram
-    return calc_compile(expr, env, env)
-end
-function calc_compile(expr, env::CalcEnvironment, macro_env::CalcEnvironment)::CalcProgram
+function calc_compile(expr, env::CalcEnvironment = CalcEnvironment(), defs::CalcDefs = NO_CALC_DEFS)::CalcProgram
+    # A user function can't share a name with the environment's functions, which would always win.
+    for (name, _) in defs
+        if haskey(env.functions, name) || haskey(env.array_functions, name)
+            calc_error("User function `", name, "` has the same name as a function this calculation provides")
+        end
+    end
+
     expr = normalize_expr(expr)
-    compiler = CalcCompiler(env, Symbol[ ], Symbol[ ], macro_env)
+    compiler = CalcCompiler(env, defs, Symbol[ ], Symbol[ ],
+                            length(defs), Dict{Symbol, Int}(),
+                            Dict{Int, Tuple{Int, CalcNode}}(), 0)
     root = compile_node(compiler, expr)
-    return CalcProgram(expr, root, compiler.input_names, compiler.array_names)
+
+    used_def_indices = sort!(collect(keys(compiler.compiled_defs)))
+    return CalcProgram(expr, root, compiler.input_names, compiler.array_names, compiler.n_param_slots,
+                       Pair{Symbol, CalcMacro}[ defs[def_index] for def_index in used_def_indices ], used_def_indices)
 end
 
 "
@@ -626,13 +630,16 @@ Copies the expression without any `LineNumberNode`s, and with single-expression 
 "
 normalize_expr(x) = x
 function normalize_expr(e::Expr)
-    args = Any[ normalize_expr(a) for a in e.args if !isa(a, LineNumberNode) ]
+    args = Any[ normalize_expr(arg) for arg in e.args if !isa(arg, LineNumberNode) ]
     return ((e.head == :block) && (length(args) == 1)) ? args[1] : Expr(e.head, args...)
 end
 
 compile_node(::CalcCompiler, x::Union{Bool, Integer, AbstractFloat}) = CalcNodeConst(to_calc_value(x))
 function compile_node(compiler::CalcCompiler, name::Symbol)
-    if haskey(compiler.env.constants, name)
+    # Parameters hide the environment's constants and inputs.
+    if haskey(compiler.param_slots, name)
+        return CalcNodeParam(compiler.param_slots[name])
+    elseif haskey(compiler.env.constants, name)
         return CalcNodeConst(compiler.env.constants[name])
     elseif name in compiler.env.inputs
         return CalcNodeInput(get_slot!(compiler.input_names, name))
@@ -653,7 +660,20 @@ function compile_node(compiler::CalcCompiler, expr::Expr)
     if expr.head == :call
         return compile_call(compiler, expr)
     elseif expr.head == :comparison
-        return compile_comparison(compiler, expr)
+        # Args alternate between values and operators: a < b <= c.
+        value_nodes = CalcNode[ compile_node(compiler, value) for value in expr.args[1:2:end] ]
+        op_names = Symbol[ ]
+        ops = CalcFunction[ ]
+        for op_name in expr.args[2:2:end]
+            if !isa(op_name, Symbol) || !haskey(compiler.env.functions, op_name) ||
+               !in(2, compiler.env.functions[op_name].n_args)
+            #begin
+                calc_error("Unsupported comparison `", op_name, "` in `", expr, "`")
+            end
+            push!(op_names, op_name)
+            push!(ops, compiler.env.functions[op_name])
+        end
+        return try_fold(CalcNodeComparison(value_nodes, op_names, ops), expr)
     elseif expr.head in (Symbol("&&"), Symbol("||"))
         @assert length(expr.args) == 2
         (lhs, rhs) = compile_node.(Ref(compiler), expr.args)
@@ -663,12 +683,14 @@ function compile_node(compiler::CalcCompiler, expr::Expr)
         if length(expr.args) < 3
             calc_error("`if` needs an `else` branch, in `", expr, "`")
         end
-        condition = compile_node(compiler, expr.args[1])
+        (condition_expr, true_expr, false_expr) = expr.args
+        condition = compile_node(compiler, condition_expr)
         if condition isa CalcNodeConst
             # Only compile the branch that will be taken.
-            return compile_node(compiler, expr.args[expect_bool(condition.value, expr) ? 2 : 3])
+            return compile_node(compiler, expect_bool(condition.value, expr) ? true_expr : false_expr)
+        else
+            return CalcNodeIf(condition, compile_node(compiler, true_expr), compile_node(compiler, false_expr))
         end
-        return CalcNodeIf(condition, compile_node(compiler, expr.args[2]), compile_node(compiler, expr.args[3]))
     elseif expr.head == :block
         if length(expr.args) != 1
             calc_error("A block in a calculation must contain exactly one expression; got `", expr, "`")
@@ -713,13 +735,73 @@ function compile_call(compiler::CalcCompiler, expr::Expr)
         if power isa CalcNodeConst
             check_curve_power(power.value)
         end
-        return CalcNodeCurvedInterval(interval.a, interval.b, power)
+        return CalcNodeCurvedInterval(interval.end_a, interval.end_b, power)
     end
 
-    if fn_name == :switch
-        return compile_switch(compiler, expr)
-    elseif fn_name == :snap_gradient
-        return compile_snap_gradient(compiler, expr)
+    # `switch()` and `snap_gradient()`, which both compare a value to each key in order
+    #   and only evaluate the result of the first key that matches (or else the default):
+    if fn_name in (:switch, :snap_gradient)
+        is_case(arg) = @capture(arg, _ => _)
+        # Note that the patterns match any function name (`_`),
+        #   because the underscore in `snap_gradient` means something to `@capture`.
+        valueExpr = defaultExpr = caseExprs = stopExprs = nothing
+        if fn_name == :switch
+            if !@capture(expr, _(valueExpr_, caseExprs__, defaultExpr_))
+                calc_error("Expected `switch(value, key => result, ..., default)`, got `", expr, "`")
+            elseif !all(is_case, caseExprs)
+                calc_error("Each `switch` argument between the value and the default must be `key => result`, ",
+                           "in `", expr, "`")
+            elseif is_case(defaultExpr)
+                calc_error("`switch` needs a default value as its last argument, in `", expr, "`")
+            end
+            match_name = :(==)
+            case_exprs = caseExprs
+        else
+            # The starting value is the default, used when `t` reaches no stop.
+            if !@capture(expr, _(valueExpr_, defaultExpr_, stopExprs__))
+                calc_error("Expected `snap_gradient(t, first_value, stop => value, ...)`, got `", expr, "`")
+            elseif is_case(defaultExpr)
+                calc_error("`snap_gradient` needs a starting value before its stops, in `", expr, "`")
+            elseif !all(is_case, stopExprs)
+                calc_error("Each `snap_gradient` argument after the starting value must be `stop => value`, ",
+                           "in `", expr, "`")
+            end
+            match_name = :(>=)
+            # The last stop that `t` reaches wins, so check them from the end.
+            case_exprs = reverse(stopExprs)
+        end
+
+        matches = compiler.env.functions[match_name]
+        value_node = compile_node(compiler, valueExpr)
+        key_nodes = CalcNode[ ]
+        result_nodes = CalcNode[ ]
+        for case_expr in case_exprs
+            keyExpr = resultExpr = nothing
+            @capture(case_expr, keyExpr_ => resultExpr_)
+            key_node = compile_node(compiler, keyExpr)
+            # While every earlier case was decided, a constant key with a constant value is decided now,
+            #   like a constant `if` condition: only the taken result is compiled.
+            if isempty(key_nodes) && (value_node isa CalcNodeConst) && (key_node isa CalcNodeConst) &&
+               !matches.needs_context
+            #begin
+                if expect_bool(call_calc_function(matches, match_name, nothing, value_node.value, key_node.value),
+                               expr)
+                #begin
+                    return compile_node(compiler, resultExpr)
+                else
+                    continue
+                end
+            end
+            push!(key_nodes, key_node)
+            push!(result_nodes, compile_node(compiler, resultExpr))
+        end
+        default_node = compile_node(compiler, defaultExpr)
+
+        if isempty(key_nodes)
+            return default_node
+        else
+            return CalcNodeSwitch(value_node, key_nodes, result_nodes, default_node, match_name, matches)
+        end
     end
 
     # Rounding to Int, e.g. `floor(Int, x)`:
@@ -747,99 +829,70 @@ function compile_call(compiler::CalcCompiler, expr::Expr)
         end
     end
 
-    # User functions, if allowed, are anything else; they're looked up when the call runs.
-    # The arguments belong to this calculation, so they're compiled now.
-    if !haskey(compiler.env.functions, fn_name) && compiler.env.macros
-        return CalcNodeMacroCall(fn_name, CalcNode[ compile_node(compiler, arg) for arg in raw_args ],
-                                 collect(Any, raw_args), compiler.macro_env, Ref{Any}(nothing))
+    # Normal functions:
+    if haskey(compiler.env.functions, fn_name)
+        func = compiler.env.functions[fn_name]
+        if !in(length(raw_args), func.n_args)
+            n_args_description = if first(func.n_args) == last(func.n_args)
+                string(first(func.n_args))
+            elseif last(func.n_args) == VARIADIC
+                string(first(func.n_args), " or more")
+            else
+                string(first(func.n_args), " to ", last(func.n_args))
+            end
+            calc_error("`", fn_name, "` takes ", n_args_description, " arguments; got `", expr, "`")
+        end
+        return try_fold(CalcNodeCall(fn_name, func, CalcNode[ compile_node(compiler, arg) for arg in raw_args ]),
+                        expr)
     end
 
-    # Normal functions:
-    if !haskey(compiler.env.functions, fn_name)
+    # User functions:
+    def_index = findlast(def -> (def.first == fn_name), @view compiler.defs[1:compiler.n_visible_defs])
+    if isnothing(def_index)
         calc_error("Unknown function `", fn_name, "`")
     end
-    func = compiler.env.functions[fn_name]
-    if !in(length(raw_args), func.n_args)
-        calc_error("`", fn_name, "` takes ", format_arg_count(func.n_args), " arguments; got `", expr, "`")
+    macro_def = compiler.defs[def_index].second
+    if length(raw_args) != length(macro_def.params)
+        calc_error("User function `", fn_name, "` takes ", length(macro_def.params), " arguments; ",
+                   "got `", expr, "`")
     end
-    return try_fold(CalcNodeCall(fn_name, func, CalcNode[ compile_node(compiler, arg) for arg in raw_args ]), expr)
-end
+    # The arguments belong to the caller, so they're compiled with the caller's parameters.
+    arg_nodes = CalcNode[ compile_node(compiler, arg) for arg in raw_args ]
+    # Compile the body, if this calculation hasn't already.
+    if !haskey(compiler.compiled_defs, def_index)
+        first_param_slot = compiler.n_param_slots + 1
+        compiler.n_param_slots += length(macro_def.params)
 
-function compile_comparison(compiler::CalcCompiler, expr::Expr)
-    # Args alternate between values and operators: a < b <= c.
-    value_nodes = CalcNode[ compile_node(compiler, value) for value in expr.args[1:2:end] ]
-    op_names = Symbol[ ]
-    ops = CalcFunction[ ]
-    for op_name in expr.args[2:2:end]
-        if !isa(op_name, Symbol) || !haskey(compiler.env.functions, op_name) ||
-           !in(2, compiler.env.functions[op_name].n_args)
-        #begin
-            calc_error("Unsupported comparison `", op_name, "` in `", expr, "`")
-        end
-        push!(op_names, op_name)
-        push!(ops, compiler.env.functions[op_name])
-    end
-    return try_fold(CalcNodeComparison(value_nodes, op_names, ops), expr)
-end
-
-"Whether the expression is a case of a `switch()` or `snap_gradient()`, `key => result`"
-is_calc_case(e)::Bool = Base.isexpr(e, :call, 3) && (e.args[1] == :(=>))
-
-function compile_switch(compiler::CalcCompiler, expr::Expr)
-    if length(expr.args) < 3
-        calc_error("Expected `switch(value, key => result, ..., default)`, got `", expr, "`")
-    end
-    case_exprs = expr.args[3:(end-1)]
-    default_expr = expr.args[end]
-    if !all(is_calc_case, case_exprs)
-        calc_error("Each `switch` argument between the value and the default must be `key => result`, ",
-                   "in `", expr, "`")
-    elseif is_calc_case(default_expr)
-        calc_error("`switch` needs a default value as its last argument, in `", expr, "`")
-    end
-    return compile_cases(compiler, expr, :(==), expr.args[2], case_exprs, default_expr)
-end
-
-function compile_snap_gradient(compiler::CalcCompiler, expr::Expr)
-    if length(expr.args) < 3
-        calc_error("Expected `snap_gradient(t, first_value, stop => value, ...)`, got `", expr, "`")
-    end
-    first_expr = expr.args[3]
-    stop_exprs = expr.args[4:end]
-    if is_calc_case(first_expr)
-        calc_error("`snap_gradient` needs a starting value before its stops, in `", expr, "`")
-    elseif !all(is_calc_case, stop_exprs)
-        calc_error("Each `snap_gradient` argument after the starting value must be `stop => value`, ",
-                   "in `", expr, "`")
-    end
-    # The last stop that `t` reaches wins, so check them from the end.
-    return compile_cases(compiler, expr, :(>=), expr.args[2], reverse(stop_exprs), first_expr)
-end
-
-"Compiles a `CalcNodeSwitch`, using the environment's function `match_name` to compare the value to each key"
-function compile_cases(compiler::CalcCompiler, expr::Expr, match_name::Symbol,
-                       value_expr, case_exprs::Vector, default_expr)::CalcNode
-    matches = compiler.env.functions[match_name]
-    value = compile_node(compiler, value_expr)
-    keys = CalcNode[ ]
-    results = CalcNode[ ]
-    for case_expr in case_exprs
-        key = compile_node(compiler, case_expr.args[2])
-        # While every earlier case was decided, a constant key with a constant value is decided now,
-        #   like a constant `if` condition: only the taken result is compiled.
-        if isempty(keys) && (value isa CalcNodeConst) && (key isa CalcNodeConst) && !matches.needs_context
-            if expect_bool(call_calc_function(matches, match_name, nothing, value.value, key.value), expr)
-                return compile_node(compiler, case_expr.args[3])
+        caller_n_visible_defs = compiler.n_visible_defs
+        caller_param_slots = compiler.param_slots
+        compiler.n_visible_defs = def_index - 1
+        compiler.param_slots = Dict{Symbol, Int}(
+            param => (first_param_slot + param_i - 1) for (param_i, param) in enumerate(macro_def.params)
+        )
+        body = try
+            compile_node(compiler, macro_def.body)
+        catch e
+            if e isa CalcError
+                calc_error("In user function `", fn_name, "`: ", e.msg)
             else
-                continue
+                rethrow()
             end
+        finally
+            compiler.n_visible_defs = caller_n_visible_defs
+            compiler.param_slots = caller_param_slots
         end
-        push!(keys, key)
-        push!(results, compile_node(compiler, case_expr.args[3]))
-    end
-    default = compile_node(compiler, default_expr)
 
-    return isempty(keys) ? default : CalcNodeSwitch(value, keys, results, default, match_name, matches)
+        compiler.compiled_defs[def_index] = (first_param_slot, body)
+    end
+    (first_param_slot, body) = compiler.compiled_defs[def_index]
+
+    # A body which always gives the same value can replace the call,
+    #   unless the arguments still need to be evaluated (for their randomness or errors).
+    if (body isa CalcNodeConst) && all(arg -> arg isa CalcNodeConst, arg_nodes)
+        return body
+    else
+        return CalcNodeUserCall(fn_name, arg_nodes, first_param_slot, body)
+    end
 end
 
 children(node::CalcNodeCall) = node.args
@@ -870,8 +923,8 @@ function try_fold(node::CalcNode, expr)::CalcNode
 end
 
 
-################
-#  Evaluating
+##################
+#  Interpreting
 
 # Deliberately not specialized on the RNG type, so that the precompiled evaluator works for any RNG.
 struct CalcEvalState
@@ -879,65 +932,31 @@ struct CalcEvalState
     context::Any # Given to functions which need it (see `CalcFunction`)
     input_values_by_slot::Vector{CalcValue}
     array_values_by_slot::Vector{Vector{CalcValue}}
-
-    # For user functions, which compile into their own programs that need their own inputs:
-    macros::CalcMacros
-    all_given_inputs_and_arrays::Any
-    macro_depth::Int
+    param_values_by_slot::Vector{CalcValue}
 end
 
-"The default error handler for `calc_evaluate()`, which simply throws the error"
-calc_throw(e::CalcError) = throw(e)
-
-"
-Evaluates the calculation, using the given RNG for random intervals.
-Pass the values of the environment's inputs and arrays as keyword arguments;
-  only the ones the calculation actually uses are required, and any others are ignored.
-
-If something goes wrong, a `CalcError` (whose message names the calculation) is passed to `on_error`,
-  whose return value becomes the result of the calculation.
-By default it throws the error; you could instead log it and return a sane fallback value.
-
-`macros` holds the user functions (see `CalcMacro`) which calls are looked up in,
-  if the calculation was compiled in an environment that allows them.
-
-`context` is passed to any functions which need it (see `CalcFunction`).
-"
-function calc_evaluate(program::CalcProgram, rng::AbstractRNG = Random.default_rng(), on_error = calc_throw,
-                       macros::CalcMacros = NO_CALC_MACROS, context = nothing
-                       ; inputs...)::CalcValue
+"Evaluates the calculation without handling its errors (see `calc_evaluate()`)"
+function evaluate_unchecked(program::CalcProgram, rng::AbstractRNG, inputs::NamedTuple, context)::CalcValue
     if program.root isa CalcNodeConst
         return program.root.value
     end
 
-    try
-        return evaluate_program(program, rng, context, macros, values(inputs), 0)
-    catch e
-        if !isa(e, CalcError)
-            rethrow()
-        end
-        return to_calc_value(on_error(CalcError(string("In `", program, "`: ", e.msg))),
-                             "the error handler")
-    end
-end
-
-"Evaluates a program, throwing any `CalcError` as-is"
-function evaluate_program(program::CalcProgram, rng::AbstractRNG, context, macros::CalcMacros,
-                          all_given_inputs_and_arrays, macro_depth::Int)::CalcValue
     function get_given(name)
-        if !haskey(all_given_inputs_and_arrays, name)
+        if !haskey(inputs, name)
             calc_error("Missing input `", name, "`")
         end
-        return all_given_inputs_and_arrays[name]
+        return inputs[name]
     end
     state = CalcEvalState(
         rng, context,
         CalcValue[ to_calc_value(get_given(name), "input `$name`") for name in program.input_names ],
         Vector{CalcValue}[ to_calc_array(get_given(name), name) for name in program.array_names ],
-        macros, all_given_inputs_and_arrays, macro_depth
+        Vector{CalcValue}(undef, program.n_param_slots)
     )
     return eval_node(program.root, state)
 end
+"The message of an error thrown by `evaluate_unchecked()`, or `nothing` if the calculation isn't to blame"
+calc_failure_message(::CalcProgram, e)::Union{String, Nothing} = (e isa CalcError) ? e.msg : nothing
 
 function expect_bool(value::CalcValue, context)::Bool
     if !isa(value, Bool)
@@ -1020,7 +1039,7 @@ function eval_node(node::CalcNodeSwitch, state)::CalcValue
     return eval_node(node.default, state)
 end
 eval_node(node::CalcNodeInterval, state::CalcEvalState)::CalcValue =
-    sample_interval(eval_node(node.a, state), eval_node(node.b, state), state.rng)
+    sample_interval(eval_node(node.end_a, state), eval_node(node.end_b, state), state.rng)
 
 "Numbers which aren't `Bool`; an interval mixing `Int` and `Float64` is a `Float64` interval"
 const CalcNumber = Union{Int, Float64}
@@ -1047,8 +1066,8 @@ function sample_interval(a, b, rng)
 end
 
 function eval_node(node::CalcNodeCurvedInterval, state::CalcEvalState)::CalcValue
-    end_a = eval_node(node.a, state)
-    end_b = eval_node(node.b, state)
+    end_a = eval_node(node.end_a, state)
+    end_b = eval_node(node.end_b, state)
     return sample_curved_interval(end_a, end_b, eval_node(node.power, state), state.rng)
 end
 "Picks a random value from `a` to `b` which leans toward one end (see `curve()` in the calculator language)"
@@ -1058,40 +1077,25 @@ function sample_curved_interval(end_a::CalcValue, end_b::CalcValue, power::CalcV
     return sample_curved(end_a, end_b, det_pow(rand(rng, Float64), power_f))
 end
 
-function eval_node(node::CalcNodeMacroCall, state::CalcEvalState)::CalcValue
-    # Find the user function.
-    macro_def = get(state.macros, node.name, nothing)
-    if isnothing(macro_def)
-        calc_error("Unknown function `", node.name, "`")
-    elseif length(macro_def.params) != length(node.args)
-        calc_error("User function `", node.name, "` takes ", length(macro_def.params), " arguments; ",
-                     "got ", length(node.args))
-    elseif state.macro_depth >= MAX_MACRO_DEPTH
-        calc_error("User function calls are nested more than ", MAX_MACRO_DEPTH, " deep, ",
-                   "at `", node.name, "`; is it infinitely recursive?")
+eval_node(node::CalcNodeParam, state::CalcEvalState)::CalcValue = state.param_values_by_slot[node.slot]
+function eval_node(node::CalcNodeUserCall, state::CalcEvalState)::CalcValue
+    # Every argument is evaluated before any parameter is set,
+    #   because an argument may call the same function (which shares these slots).
+    args = node.args
+    if length(args) == 1
+        state.param_values_by_slot[node.first_param_slot] = eval_node(args[1], state)
+    elseif length(args) > 1
+        arg_values = CalcValue[ eval_node(arg, state) for arg in args ]
+        copyto!(state.param_values_by_slot, node.first_param_slot, arg_values, 1, length(arg_values))
     end
 
-    # Evaluate the arguments once each, before the body sees them.
-    arg_values = ntuple(i -> eval_node(node.args[i], state), length(node.args))
-
     try
-        # Compile the body if the macro is new or was replaced since last time.
-        (cached_macro, program) = something(node.cached_macro_and_program[], (nothing, nothing))
-        if cached_macro !== macro_def
-            program = calc_compile(macro_def.body,
-                                   calc_macro_body_env(node.outermost_env, macro_def.params),
-                                   node.outermost_env)
-            node.cached_macro_and_program[] = (macro_def, program)
-        end
-
-        # The body sees the caller's inputs, with the parameters on top.
-        body_inputs = merge(state.all_given_inputs_and_arrays, NamedTuple{Tuple(macro_def.params)}(arg_values))
-        return evaluate_program(program, state.rng, state.context, state.macros, body_inputs, state.macro_depth + 1)
+        return eval_node(node.body, state)
     catch e
         if !isa(e, CalcError)
             rethrow()
         end
-        calc_error("In user function `", node.name, "(", join(node.arg_exprs_for_errors, ", "), ")`: ", e.msg)
+        calc_error("In user function `", node.name, "`: ", e.msg)
     end
 end
 
@@ -1109,8 +1113,8 @@ sample_curved(a::CalcNumber, b::CalcNumber, t::Float64)::Float64 =
 function sample_curved(a::Int, b::Int, t::Float64)::Int
     # Split into equal bins, one per value, starting from `a`.
     n_values = abs(b - a) + 1
-    bin = min(floor(Int, t * n_values), n_values - 1)
-    return a + (bin * sign(b - a))
+    bin_i = min(floor(Int, t * n_values), n_values - 1)
+    return a + (bin_i * sign(b - a))
 end
 sample_curved(a::Bool, b::Bool, t::Float64)::Bool = Bool(sample_curved(Int(a), Int(b), t))
 
@@ -1120,7 +1124,7 @@ sample_curved(a::Bool, b::Bool, t::Float64)::Bool = Bool(sample_curved(Int(a), I
 
 "
 A calculation turned into specialized Julia code, for when it's evaluated very many times (e.g. once per pixel).
-Make one with `calc_precompile()`, then evaluate it with `calc_evaluate()` like a `CalcProgram`.
+Make one with `calc_precompile()`, then evaluate it like a `CalcProgram`.
 Its results, including its use of the RNG, are identical to evaluating the original `CalcProgram`.
 
 The calculation's structure is encoded as the type parameter `TTree`, a nested tuple of `Symbol`s and `Int`s,
@@ -1130,10 +1134,6 @@ Its literal values live in the `consts` field rather than the type,
   so calculations differing only in their numbers share compiled code.
 
 Differences from evaluating the `CalcProgram`:
-* User functions (see `CalcMacro`) are inlined from the table given to `calc_precompile()`;
-    changing that table afterwards has no effect, so precompile again if it changes.
-  A recursive user function can't be inlined, so `calc_precompile()` throws a `CalcError`;
-    evaluate the `CalcProgram` instead.
 * Error messages are less detailed (`calc_evaluate()` still passes them to `on_error`).
 * Array inputs which aren't a tuple or a `Vector` of `Bool`, `Int`, or `Float64`
     (e.g. a `Vector{Float32}` or a B+ `Vec`) are copied every evaluation, so prefer those types.
@@ -1147,23 +1147,24 @@ struct CalcPrecompiled{TTree, TConsts<:Tuple, TFuncs<:Tuple}
     consts::TConsts
     funcs::TFuncs # User-injected Julia functions, which can't be type parameters
 end
-Base.print(io::IO, p::CalcPrecompiled) = print(io, p.program)
-Base.show(io::IO, p::CalcPrecompiled) = print(io, "CalcPrecompiled(`", p.program, "`)")
+Base.print(io::IO, precompiled::CalcPrecompiled) = print(io, precompiled.program)
+Base.show(io::IO, precompiled::CalcPrecompiled) = print(io, "CalcPrecompiled(`", precompiled.program, "`)")
 
-mutable struct PrecompiledEncoder
+# Queries about the calculation are answered by its `CalcProgram`.
+calc_program(program::CalcProgram) = program
+calc_program(precompiled::CalcPrecompiled) = precompiled.program
+calc_is_constant(precompiled::CalcPrecompiled)::Bool = calc_is_constant(precompiled.program)
+calc_constant_value(precompiled::CalcPrecompiled)::CalcValue = calc_constant_value(precompiled.program)
+calc_mentions(precompiled::CalcPrecompiled, names)::Bool = calc_mentions(precompiled.program, names)
+
+struct PrecompiledEncoder
     consts::Vector{Any}
     funcs::Vector{Any}
-    macros::CalcMacros
-    macro_stack::Vector{Symbol}
 end
 
-"
-Turns a compiled calculation into specialized Julia code (see `CalcPrecompiled`).
-User functions are inlined from `macros`.
-Throws a `CalcError` if the calculation can't be precompiled (i.e. it uses a recursive user function).
-"
-function calc_precompile(program::CalcProgram, macros::CalcMacros = NO_CALC_MACROS)::CalcPrecompiled
-    encoder = PrecompiledEncoder(Any[ ], Any[ ], macros, Symbol[ ])
+"Turns a compiled calculation into specialized Julia code (see `CalcPrecompiled`)"
+function calc_precompile(program::CalcProgram)::CalcPrecompiled
+    encoder = PrecompiledEncoder(Any[ ], Any[ ])
     tree = (:root, (program.input_names..., ), (program.array_names..., ),
             encode_node(encoder, program, program.root))
     consts = (encoder.consts..., )
@@ -1184,25 +1185,25 @@ end
 #   (:and, lhs, rhs), (:or, lhs, rhs), (:if, condition, if_true, if_false)
 #   (:switch, value, (keys...), (results...), default, match_fn)
 #   (:interval, a, b), (:curve, a, b, power)
-#   (:macro, (args...), (params...), body), where the body sees only the parameters and top-level inputs/arrays.
-#   (:error, message), which raises a `CalcError` if it's evaluated.
+#   (:param, slot)
+#   (:user_call, (args...), (param_slots...), body), with the body inlined at every call.
 
-function encode_fn(encoder::PrecompiledEncoder, name::Symbol, f::CalcFunction)::Tuple
-    if haskey(BUILTIN_FUNCTIONS, name) && (BUILTIN_FUNCTIONS[name] === f)
+function encode_fn(encoder::PrecompiledEncoder, name::Symbol, func::CalcFunction)::Tuple
+    if haskey(BUILTIN_FUNCTIONS, name) && (BUILTIN_FUNCTIONS[name] === func)
         return (:builtin, name)
-    elseif haskey(BUILTIN_ROUNDING_TO_INT, name) && (BUILTIN_ROUNDING_TO_INT[name] === f)
+    elseif haskey(BUILTIN_ROUNDING_TO_INT, name) && (BUILTIN_ROUNDING_TO_INT[name] === func)
         return (:builtin_int, name)
     else
-        i = findfirst(g -> g === f.f, encoder.funcs)
-        if isnothing(i)
-            push!(encoder.funcs, f.f)
-            i = length(encoder.funcs)
+        func_i = findfirst(other_f -> (other_f === func.f), encoder.funcs)
+        if isnothing(func_i)
+            push!(encoder.funcs, func.f)
+            func_i = length(encoder.funcs)
         end
-        return (f.needs_context ? :injected_with_context : :injected, i, name)
+        return (func.needs_context ? :injected_with_context : :injected, func_i, name)
     end
 end
 encode_args(encoder::PrecompiledEncoder, program::CalcProgram, nodes)::Tuple =
-    (Any[ encode_node(encoder, program, n) for n in nodes ]..., )
+    (Any[ encode_node(encoder, program, node) for node in nodes ]..., )
 
 function encode_node(encoder::PrecompiledEncoder, ::CalcProgram, node::CalcNodeConst)::Tuple
     push!(encoder.consts, node.value)
@@ -1221,7 +1222,7 @@ encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeCal
 encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeComparison)::Tuple = (
     :comparison,
     encode_args(encoder, program, node.args),
-    (Any[ encode_fn(encoder, name, f) for (name, f) in zip(node.op_names, node.ops) ]..., )
+    (Any[ encode_fn(encoder, name, func) for (name, func) in zip(node.op_names, node.ops) ]..., )
 )
 encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeAnd)::Tuple =
     (:and, encode_args(encoder, program, (node.lhs, node.rhs))...)
@@ -1238,80 +1239,50 @@ encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeSwi
     encode_fn(encoder, node.match_name, node.matches)
 )
 encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeInterval)::Tuple =
-    (:interval, encode_args(encoder, program, (node.a, node.b))...)
+    (:interval, encode_args(encoder, program, (node.end_a, node.end_b))...)
 encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeCurvedInterval)::Tuple =
-    (:curve, encode_args(encoder, program, (node.a, node.b, node.power))...)
-function encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeMacroCall)::Tuple
-    # Problems which the interpreter would only find when the call runs become errors at that point in the code.
-    error_node(msg...) = (:error, Symbol(msg...))
-
-    macro_def = get(encoder.macros, node.name, nothing)
-    if isnothing(macro_def)
-        return error_node("Unknown function `", node.name, "`")
-    elseif length(macro_def.params) != length(node.args)
-        return error_node("User function `", node.name, "` takes ", length(macro_def.params), " arguments; ",
-                          "got ", length(node.args))
-    elseif node.name in encoder.macro_stack
-        calc_error("User function `", node.name, "` is recursive, so it can't be precompiled")
-    elseif length(encoder.macro_stack) >= MAX_MACRO_DEPTH
-        return error_node("User function calls are nested more than ", MAX_MACRO_DEPTH, " deep, ",
-                          "at `", node.name, "`")
-    end
-
-    args = encode_args(encoder, program, node.args)
-    body_program = try
-        calc_compile(macro_def.body, calc_macro_body_env(node.outermost_env, macro_def.params),
-                     node.outermost_env)
-    catch e
-        if !isa(e, CalcError)
-            rethrow()
-        end
-        return error_node("In user function `", node.name, "`: ", e.msg)
-    end
-
-    push!(encoder.macro_stack, node.name)
-    body = try
-        encode_node(encoder, body_program, body_program.root)
-    finally
-        pop!(encoder.macro_stack)
-    end
-    return (:macro, args, (macro_def.params..., ), body)
-end
+    (:curve, encode_args(encoder, program, (node.end_a, node.end_b, node.power))...)
+encode_node(::PrecompiledEncoder, ::CalcProgram, node::CalcNodeParam)::Tuple = (:param, node.slot)
+encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeUserCall)::Tuple = (
+    :user_call,
+    encode_args(encoder, program, node.args),
+    ((node.first_param_slot - 1 .+ (1:length(node.args)))..., ),
+    encode_node(encoder, program, node.body)
+)
 
 "Converts an array input for a `CalcPrecompiled`, avoiding a copy where possible"
-precompiled_array(x::Tuple, context::String) = map(e -> to_calc_value(e, context), x)
+precompiled_array(x::Tuple, context::String) = map(element -> to_calc_value(element, context), x)
 # Other vector types (e.g. B+ `Vec`) may implement the array queries differently, so only plain `Vector`s are kept.
 precompiled_array(x::Vector{<:CalcValue}, ::String) = x
-precompiled_array(x::AbstractVector, context::String) = CalcValue[ to_calc_value(e, context) for e in x ]
+precompiled_array(x::AbstractVector, context::String) = CalcValue[ to_calc_value(element, context) for element in x ]
 precompiled_array(x, context::String) = calc_error(context, " should be a 1D array or tuple; got a ", typeof(x))
 
 # Generating code from the tree.
 # As explained in `CalcPrecompiled`'s doc, these functions must not specialize on the tree's types!
 
-"Where each name the generated code refers to comes from"
+"Where each value the generated code refers to comes from"
 struct PrecompiledScope
-    available_names::Vector{Symbol} # The fields of the `inputs` NamedTuple
     # Inputs and arrays converted at the start, by name:
-    top_level_inputs::Dict{Symbol, Symbol}
-    top_level_arrays::Dict{Symbol, Symbol}
-    params::Dict{Symbol, Symbol} # The current user function's parameters, by name
+    inputs::Dict{Symbol, Symbol}
+    arrays::Dict{Symbol, Symbol}
+    # The current user function's parameters, by slot:
+    params::Dict{Int, Symbol}
 end
 
-top_level_locals(scope::PrecompiledScope, is_array::Bool) = is_array ? scope.top_level_arrays : scope.top_level_inputs
+tree_field(@nospecialize(tree), i::Int) = getfield(tree, i)
+tree_fields(@nospecialize(tree), first_i::Int = 1)::Vector{Any} =
+    Any[ getfield(tree, i) for i in first_i:nfields(tree) ]
 
-tree_field(@nospecialize(t), i::Int) = getfield(t, i)
-tree_fields(@nospecialize(t), first_i::Int = 1)::Vector{Any} = Any[ getfield(t, i) for i in first_i:nfields(t) ]
-
-function emit_fn_call(@nospecialize(fn), arg_exprs::Vector{Any})::Expr
-    kind = tree_field(fn, 1)::Symbol
+function emit_fn_call(@nospecialize(fn_tree), arg_exprs::Vector{Any})::Expr
+    kind = tree_field(fn_tree, 1)::Symbol
     (f_expr, name) = if kind === :builtin
-        name = tree_field(fn, 2)::Symbol
+        name = tree_field(fn_tree, 2)::Symbol
         (BUILTIN_FUNCTIONS[name].f, name)
     elseif kind === :builtin_int
-        name = tree_field(fn, 2)::Symbol
+        name = tree_field(fn_tree, 2)::Symbol
         (BUILTIN_ROUNDING_TO_INT[name].f, name)
     elseif kind in (:injected, :injected_with_context)
-        (:( p.funcs[$(tree_field(fn, 2)::Int)] ), tree_field(fn, 3)::Symbol)
+        (:( precompiled.funcs[$(tree_field(fn_tree, 2)::Int)] ), tree_field(fn_tree, 3)::Symbol)
     else
         error("Unhandled function kind: ", kind)
     end
@@ -1321,56 +1292,38 @@ function emit_fn_call(@nospecialize(fn), arg_exprs::Vector{Any})::Expr
     return :( $to_calc_value($f_expr($(arg_exprs...)), $(string("function `", name, "`"))) )
 end
 
-"Reads and converts an input (`is_array = false`) or array (`is_array = true`) from the `inputs` NamedTuple"
-emit_conversion(name::Symbol, is_array::Bool)::Expr = if is_array
-    :( $precompiled_array(inputs.$name, $(string("Input `", name, "`"))) )
-else
-    :( $to_calc_value(inputs.$name, $(string("input `", name, "`"))) )
-end
 emit_missing(name::Symbol)::Expr = :( $calc_error($(string("Missing input `", name, "`"))) )
 
-"Gets an input (`is_array = false`) or array (`is_array = true`) by name"
-function emit_name(scope::PrecompiledScope, name::Symbol, is_array::Bool)::Any
-    if !is_array && haskey(scope.params, name)
-        return scope.params[name]
-    elseif haskey(top_level_locals(scope, is_array), name)
-        return top_level_locals(scope, is_array)[name]
-    elseif name in scope.available_names
-        # Only a user function's body uses this name, so it's converted where it's used.
-        return emit_conversion(name, is_array)
-    else
-        return emit_missing(name)
-    end
-end
-
-function emit_node(@nospecialize(t), scope::PrecompiledScope)::Any
-    kind = tree_field(t, 1)::Symbol
-    child(i) = emit_node(tree_field(t, i), scope)
+function emit_node(@nospecialize(tree), scope::PrecompiledScope)::Any
+    kind = tree_field(tree, 1)::Symbol
+    child(i) = emit_node(tree_field(tree, i), scope)
+    # Missing inputs already threw at the start, so they're never reached here.
+    emit_name(name::Symbol, locals::Dict{Symbol, Symbol}) = get(() -> emit_missing(name), locals, name)
     if kind === :const
-        return :( p.consts[$(tree_field(t, 2)::Int)] )
+        return :( precompiled.consts[$(tree_field(tree, 2)::Int)] )
     elseif kind === :input
-        return emit_name(scope, tree_field(t, 2)::Symbol, false)
+        return emit_name(tree_field(tree, 2)::Symbol, scope.inputs)
     elseif kind === :array_element
-        array = emit_name(scope, tree_field(t, 2)::Symbol, true)
-        return :( $array_element($array, $(child(4)), $(QuoteNode(tree_field(t, 3)::Symbol))) )
+        array = emit_name(tree_field(tree, 2)::Symbol, scope.arrays)
+        return :( $array_element($array, $(child(4)), $(QuoteNode(tree_field(tree, 3)::Symbol))) )
     elseif kind === :array_query
-        array = emit_name(scope, tree_field(t, 2)::Symbol, true)
-        query = ARRAY_QUERIES[String(tree_field(t, 4)::Symbol)]
-        return :( $array_query($array, $query, $(QuoteNode(tree_field(t, 3)::Symbol))) )
+        array = emit_name(tree_field(tree, 2)::Symbol, scope.arrays)
+        query = ARRAY_QUERIES[String(tree_field(tree, 4)::Symbol)]
+        return :( $array_query($array, $query, $(QuoteNode(tree_field(tree, 3)::Symbol))) )
     elseif kind === :call
-        return emit_fn_call(tree_field(t, 2), Any[ child(i) for i in 3:nfields(t) ])
+        return emit_fn_call(tree_field(tree, 2), Any[ child(arg_i) for arg_i in 3:nfields(tree) ])
     elseif kind === :comparison
         # Like the interpreter, each value is only evaluated if the comparisons before it passed.
-        value_exprs = Any[ emit_node(v, scope) for v in tree_fields(tree_field(t, 2)) ]
-        fns = tree_fields(tree_field(t, 3))
-        function emit_chain(i::Int, lhs::Symbol)::Expr
+        value_exprs = Any[ emit_node(value_tree, scope) for value_tree in tree_fields(tree_field(tree, 2)) ]
+        fn_trees = tree_fields(tree_field(tree, 3))
+        function emit_chain(op_i::Int, lhs::Symbol)::Expr
             rhs = gensym("rhs")
-            passed = emit_fn_call(fns[i], Any[ lhs, rhs ])
-            name = string(tree_field(fns[i], nfields(fns[i])))
+            passed = emit_fn_call(fn_trees[op_i], Any[ lhs, rhs ])
+            name = string(tree_field(fn_trees[op_i], nfields(fn_trees[op_i])))
             return :(
-                let $rhs = $(value_exprs[i + 1])
+                let $rhs = $(value_exprs[op_i + 1])
                     if $expect_bool($passed, $name)
-                        $((i == length(fns)) ? true : emit_chain(i + 1, rhs))
+                        $((op_i == length(fn_trees)) ? true : emit_chain(op_i + 1, rhs))
                     else
                         false
                     end
@@ -1389,15 +1342,15 @@ function emit_node(@nospecialize(t), scope::PrecompiledScope)::Any
         return :( $expect_bool($(child(2)), "if") ? $(child(3)) : $(child(4)) )
     elseif kind === :switch
         # Like the interpreter, keys are evaluated until one matches, and only its result is evaluated.
-        key_exprs = Any[ emit_node(k, scope) for k in tree_fields(tree_field(t, 3)) ]
-        result_exprs = Any[ emit_node(r, scope) for r in tree_fields(tree_field(t, 4)) ]
-        match_fn = tree_field(t, 6)
-        match_name = string(tree_field(match_fn, nfields(match_fn)))
+        key_exprs = Any[ emit_node(key_tree, scope) for key_tree in tree_fields(tree_field(tree, 3)) ]
+        result_exprs = Any[ emit_node(result_tree, scope) for result_tree in tree_fields(tree_field(tree, 4)) ]
+        match_fn_tree = tree_field(tree, 6)
+        match_name = string(tree_field(match_fn_tree, nfields(match_fn_tree)))
         value = gensym("value")
         chain = child(5)
-        for i in length(key_exprs):-1:1
-            matched = emit_fn_call(match_fn, Any[ value, key_exprs[i] ])
-            chain = :( $expect_bool($matched, $match_name) ? $(result_exprs[i]) : $chain )
+        for case_i in length(key_exprs):-1:1
+            matched = emit_fn_call(match_fn_tree, Any[ value, key_exprs[case_i] ])
+            chain = :( $expect_bool($matched, $match_name) ? $(result_exprs[case_i]) : $chain )
         end
         return :( let $value = $(child(2))
                       $chain
@@ -1406,20 +1359,19 @@ function emit_node(@nospecialize(t), scope::PrecompiledScope)::Any
         return :( $sample_interval($(child(2)), $(child(3)), rng) )
     elseif kind === :curve
         return :( $sample_curved_interval($(child(2)), $(child(3)), $(child(4)), rng) )
-    elseif kind === :macro
+    elseif kind === :param
+        return scope.params[tree_field(tree, 2)::Int]
+    elseif kind === :user_call
         # Each argument is evaluated once, in order, before the body.
-        # The body only sees its own parameters and the top-level inputs.
-        arg_exprs = Any[ emit_node(a, scope) for a in tree_fields(tree_field(t, 2)) ]
-        params = Symbol[ p for p in tree_fields(tree_field(t, 3)) ]
-        param_locals = Symbol[ gensym(p) for p in params ]
-        body_scope = PrecompiledScope(scope.available_names, scope.top_level_inputs, scope.top_level_arrays,
-                                      Dict(zip(params, param_locals)))
+        # The body only sees its own parameters and the inputs.
+        arg_exprs = Any[ emit_node(arg_tree, scope) for arg_tree in tree_fields(tree_field(tree, 2)) ]
+        param_slots = Int[ slot for slot in tree_fields(tree_field(tree, 3)) ]
+        param_locals = Symbol[ gensym("param") for _ in param_slots ]
+        body_scope = PrecompiledScope(scope.inputs, scope.arrays, Dict(zip(param_slots, param_locals)))
         return Expr(:let,
             Expr(:block, (:( $local_name = $arg ) for (local_name, arg) in zip(param_locals, arg_exprs))...),
-            emit_node(tree_field(t, 4), body_scope)
+            emit_node(tree_field(tree, 4), body_scope)
         )
-    elseif kind === :error
-        return :( $calc_error($(String(tree_field(t, 2)::Symbol))) )
     else
         error("Unhandled precompiled node: ", kind)
     end
@@ -1427,17 +1379,22 @@ end
 
 "Generates the code for a `CalcPrecompiled`, given the names of the inputs it's evaluated with"
 function emit_precompiled(@nospecialize(tree), input_names::Vector{Symbol})::Expr
-    scope = PrecompiledScope(input_names, Dict{Symbol, Symbol}(), Dict{Symbol, Symbol}(), Dict{Symbol, Symbol}())
+    scope = PrecompiledScope(Dict{Symbol, Symbol}(), Dict{Symbol, Symbol}(), Dict{Int, Symbol}())
 
-    # Like the interpreter, the top level's inputs and arrays are all converted up-front.
+    # Like the interpreter, the inputs and arrays are all converted up-front.
     prelude = Any[ ]
     for (field_i, is_array) in ((2, false), (3, true))
         for name in tree_fields(tree_field(tree, field_i))
             name::Symbol
             if name in input_names
                 local_name = gensym(name)
-                top_level_locals(scope, is_array)[name] = local_name
-                push!(prelude, :( $local_name = $(emit_conversion(name, is_array)) ))
+                (is_array ? scope.arrays : scope.inputs)[name] = local_name
+                conversion = if is_array
+                    :( $precompiled_array(inputs.$name, $(string("Input `", name, "`"))) )
+                else
+                    :( $to_calc_value(inputs.$name, $(string("input `", name, "`"))) )
+                end
+                push!(prelude, :( $local_name = $conversion ))
             else
                 push!(prelude, emit_missing(name))
             end
@@ -1451,33 +1408,106 @@ function emit_precompiled(@nospecialize(tree), input_names::Vector{Symbol})::Exp
     end
 end
 
-@generated function evaluate_precompiled(p::CalcPrecompiled{TTree}, rng::AbstractRNG, context,
-                                         inputs::NamedTuple{TNames}
-                                        ) where {TTree, TNames}
-    return emit_precompiled(TTree, Symbol[ n for n in TNames ])
+@generated function evaluate_unchecked(precompiled::CalcPrecompiled{TTree}, rng::AbstractRNG,
+                                       inputs::NamedTuple{TNames}, context
+                                      ) where {TTree, TNames}
+    return emit_precompiled(TTree, Symbol[ name for name in TNames ])
+end
+# The generated code calls functions directly, so their errors haven't become `CalcError`s yet.
+calc_failure_message(::CalcPrecompiled, e)::Union{String, Nothing} = if e isa CalcError
+    e.msg
+elseif e isa CalcFunctionErrors
+    sprint(showerror, e)
+else
+    nothing
+end
+
+
+################
+#  Evaluating
+
+"The default error handler for `calc_evaluate()`, which simply throws the error"
+calc_throw(e::CalcError) = throw(e)
+
+"
+Evaluates the calculation (a `CalcProgram` or `CalcPrecompiled`), using the given RNG for random intervals.
+`inputs` is a `NamedTuple` of the values of the environment's inputs and arrays (e.g. `(t = 0.5, size = (4, 4))`);
+  only the ones the calculation actually uses are required, and any others are ignored.
+
+If something goes wrong, a `CalcError` (whose message names the calculation) is passed to `on_error`,
+  whose return value becomes the result of the calculation.
+By default it throws the error; you could instead log it and return a sane fallback value.
+
+`context` is passed to any functions which need it (see `CalcFunction`).
+
+To evaluate a calculation many times in a row, `calc_evaluate_each()` is faster.
+"
+function calc_evaluate(calculation::Union{CalcProgram, CalcPrecompiled}, rng::AbstractRNG = Random.default_rng(),
+                       inputs::NamedTuple = NamedTuple()
+                       ; on_error = calc_throw, context = nothing)::CalcValue
+    try
+        return evaluate_unchecked(calculation, rng, inputs, context)
+    catch e
+        msg = calc_failure_message(calculation, e)
+        if isnothing(msg)
+            rethrow()
+        end
+        return call_error_handler(on_error, calculation, msg)
+    end
 end
 
 "
-Evaluates a precompiled calculation, exactly like evaluating its `CalcProgram`
-  (except that its user functions were fixed when it was precompiled, so there's no `macros` parameter).
+Evaluates the calculation once for each element of `inputs_each` (an iterable of `NamedTuple`s, like `inputs` in
+  `calc_evaluate()`), in order, passing each element and its result to `on_result(inputs, result)`.
+Everything else behaves exactly like calling `calc_evaluate()` on each element, including the use of the RNG
+  and of `on_error`; but it's faster, as the cost of catching errors is paid once rather than every time.
+
+Note that the elements may contain extra fields which the calculation ignores,
+  e.g. to tell `on_result` where the result goes.
+Errors thrown by `on_result` are never caught.
 "
-function calc_evaluate(p::CalcPrecompiled, rng::AbstractRNG = Random.default_rng(), on_error = calc_throw,
-                       context = nothing
-                       ; inputs...)::CalcValue
-    try
-        return evaluate_precompiled(p, rng, context, values(inputs))
-    catch e
-        msg = if e isa CalcError
-            e.msg
-        elseif e isa CalcFunctionErrors
-            sprint(showerror, e)
-        else
-            rethrow()
+function calc_evaluate_each(on_result, calculation::Union{CalcProgram, CalcPrecompiled}, rng::AbstractRNG,
+                            inputs_each
+                            ; on_error = calc_throw, context = nothing)::Nothing
+    next = iterate(inputs_each)
+    while !isnothing(next)
+        (inputs, iteration_state) = next
+
+        # Evaluate under one `try` until something fails, then handle it and start a new `try` after it.
+        # Note that `on_result()` runs within the `try` too, and its errors mustn't be blamed on the calculation.
+        # Also note that the `catch` doesn't read `next`: a `Union` (non-isbits here) which is assigned in the `try`
+        #   gets heap-allocated on every assignment.
+        is_evaluating = false
+        try
+            while true
+                is_evaluating = true
+                result = evaluate_unchecked(calculation, rng, inputs, context)
+                is_evaluating = false
+                on_result(inputs, result)
+
+                next = iterate(inputs_each, iteration_state)
+                if isnothing(next)
+                    break
+                end
+                (inputs, iteration_state) = next
+            end
+        catch e
+            msg = is_evaluating ? calc_failure_message(calculation, e) : nothing
+            if isnothing(msg)
+                rethrow()
+            end
+            on_result(inputs, call_error_handler(on_error, calculation, msg))
+            next = iterate(inputs_each, iteration_state)
         end
-        return to_calc_value(on_error(CalcError(string("In `", p.program, "`: ", msg))),
-                             "the error handler")
     end
+    return nothing
 end
+
+"Passes a failed evaluation's error to `on_error`, whose result becomes the calculation's"
+call_error_handler(on_error, calculation, msg::String)::CalcValue = to_calc_value(
+    on_error(CalcError(string("In `", calc_program(calculation), "`: ", msg))),
+    "the error handler"
+)
 
 
 #################
@@ -1501,29 +1531,31 @@ end
            end )
     )
         program = calc_compile(src, env)
-        calc_evaluate(program, Random.Xoshiro(1); x = 3, a = (1, 2, 3))
-        calc_evaluate(program, Random.Xoshiro(1), e -> 0; x = 3.5, a = [ 1.5, 2.5 ])
+        calc_evaluate(program, Random.Xoshiro(1), (x = 3, a = (1, 2, 3)))
+        calc_evaluate(program, Random.Xoshiro(1), (x = 3.5, a = [ 1.5, 2.5 ]); on_error = e -> 0)
         string(program)
         # Precompiling exercises the encoder and code generator;
-        #    each calculation's own code is still compiled when it's first evaluated.
+        #   each calculation's own code is still compiled when it's first evaluated.
         precompiled = calc_precompile(program)
         emit_precompiled(typeof(precompiled).parameters[1], Symbol[ :x, :a ])
     end
 
-    macro_env = CalcEnvironment(inputs = (:x, ), arrays = (:a, ), chars = Dict('b' => 0), macros = true)
-    macros = Dict(calc_macro_parse(:( half(v) = v / 2 )),
-                  calc_macro_parse("k() = half(a_sum()) + 'b'"))
-    program = calc_compile(:( half(x) * k() ), macro_env)
-    calc_evaluate(program, Random.Xoshiro(1), calc_throw, macros; x = 3, a = (1, 2, 3))
-    string(calc_macro_expr(:half, macros[:half]))
-    precompiled = calc_precompile(program, macros)
+    defs_env = CalcEnvironment(inputs = (:x, ), arrays = (:a, ), chars = Dict('b' => 0))
+    defs = [ calc_macro_parse(:( half(v) = v / 2 )),
+             calc_macro_parse("k() = half(a_sum()) + 'b'"),
+             calc_macro_parse("half(v) = half(v) + half(1:2)") ]
+    program = calc_compile(:( half(x) * k() ), defs_env, defs)
+    calc_evaluate(program, Random.Xoshiro(1), (x = 3, a = (1, 2, 3)))
+    string(calc_macro_expr(defs[1]...))
+    calc_used_defs((program, ))
+    precompiled = calc_precompile(program)
     emit_precompiled(typeof(precompiled).parameters[1], Symbol[ :x, :a ])
-    calc_evaluate(calc_precompile(calc_compile(:( x * 2 ), env)), Random.Xoshiro(1); x = 3.0)
+    calc_evaluate(calc_precompile(calc_compile(:( x * 2 ), env)), Random.Xoshiro(1), (x = 3.0, ))
 
     context_env = CalcEnvironment(inputs = (:x, ),
                                   functions = (at = CalcFunction((c, i) -> c[i], 1; needs_context = true), ))
     program = calc_compile(:( at(x) + at(1) ), context_env)
-    calc_evaluate(program, Random.Xoshiro(1), calc_throw, NO_CALC_MACROS, (5, 6); x = 2)
+    calc_evaluate(program, Random.Xoshiro(1), (x = 2, ); context = (5, 6))
     emit_precompiled(typeof(calc_precompile(program)).parameters[1], Symbol[ :x ])
 end
 

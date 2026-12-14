@@ -1646,6 +1646,10 @@ dsl_format(@nospecialize md::RewriteRule_MD) = string(
     end...
 )
 
+markov_op_calcs(op::MarkovOpRewrite) = Iterators.flatten((
+    threshold_calcs(op.threshold),
+    markov_biases_calcs(op.biases)
+))
 dsl_format(@nospecialize op::MarkovOpRewrite) = string(
     "@rewrite ",
     exists(op.threshold) ? dsl_format(op.threshold) : "",

@@ -34,8 +34,12 @@ Contracts shared by `@within_box`, `@within_regions` and `@grammar`'s Op leaves,
 * **`area`:** thresholds' `area` is `AlgoState.grid_area` (`size_prod()` normally), set via
   `markov_opalgo_on_subgrid(...; n_cells)`. Pass `n_cells` if your view contains cells that aren't really "yours".
 
-**Calculator environments:** a new one must be built with `CalcEnvironment(...; macros = true)` to accept user `@calc`
-functions, and its evaluations must be passed `algo.calc_macros`. Reuse `CALC_AXIS_CONSTANTS` for `x y z w`.
+**Calculator environments:** build one with `CalcEnvironment(ALGO_CALC_ENV; ...)`, and compile with `parse_markovjunior_calc()` so the
+visible `@calc` definitions get inlined. An Op parsing its own nested block must do so within `with_calc_inner_stack()`
+(the sequence parsers already do), and should implement `markov_op_calcs()` so `dsl_format` can write the `@calc`
+definitions its calculations need; nested blocks of Ops are formatted with `dsl_format_ops_lines()`.
+A bias with calculations implements `markov_bias_calcs()`, and every Op that writes biases includes them in its
+`markov_op_calcs()` via `markov_biases_calcs()`.
 
 ## Conventions
 

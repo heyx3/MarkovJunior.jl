@@ -194,25 +194,36 @@ As another example, previous versions of the `@fill` Op looked for `@pragma fast
 
 ## `@calc`
 
-Defines a function, to be used in various calculations throughout the algorithm.
-An example of where these can be used is calculating the [Threshold](#threshold) for a rewrite Op.
+Defines a function, to be used in [various calculations throughout the algorithm](#calculations)
 
-For simplicity, they are not scoped or chronological -- it can be written anywhere in the algorithm source and then that function is defined *everywhere*.
-Even so, it is allowed to reference things specific to a particular context in which it's called. As long as it's only called in that context!
+These definitions are scoped in an intuitive way -- calculator expressions can reference any
+  `@calc` definition that came before them in the same or higher scope.
+`@calc` can also shadow previous definitions, referencing that older one in their own definition.
+For example:
 
 ````julia
-@calc half(a) = a / 2
-@calc shorter(a) = round(Int, half(a) * 0.7)
-
-# Outputs a different random value every time it's called
-@calc pick_room_width() = (0.6:1.0) * size(short())
+@calc my_param() = 5
+...
+@sequence begin
+    # Inside this sequence, `my_param()` is 6!
+    @calc my_param() = my_param()+1
+    ...
+end
+# Now it's 5 again.
 ````
 
-You can manually insert functions to an already-parsed algorithm, parameterizing its behavior,
-  with `push!(algo.calc_macros, calc_macro_parse("my_param() = 5.2"))`.
+You may not redefine built-in functions -- doing so causes a parse error.
 
-User functions are hidden by the functions provided by particular context,
-  and both are hidden by the major built-in functions like `max` and `lerp`.
+For fun hacks, you may override the implementation of any `@calc` statement when parsing an algorithm.
+Overriding a function replaces *all* `@calc` statements that try to define/redefine it.
+You can also use this to define *new* calculations, and write an algorithm that assumes the override to exist.
+
+````julia
+markov_algo_parse(src; calc_overrides = [
+    # Now my_param() is always 5.2 *everywhere* (the +1 redefinition has no effect):
+    MarkovJunior.calc_macro_parse("my_param() = 5.2")
+])
+````
 
 ## `@event`
 
@@ -620,7 +631,7 @@ The leaf nodes of this tree fill their space with a single color, a block (using
     # Rooms are usually filled with empty space.
     # If they are tall enough, they sometimes have stuff hanging from the ceiling.
     Room => 'b'
-    Room(size(y) > 3) => begin
+    Room(size(y) > 3) => (@sequence begin
         # Mark the walkable bottom area of the room with Yellow.
         @fill 'Y' pixel(min=1, size=(len, 2))
         # Fill the rest with some hanging details.
@@ -630,7 +641,7 @@ The leaf nodes of this tree fill their space with a single color, a block (using
         end
         # Undo the markings.
         @rewrite Y => b
-    end  /3
+    end) /3
 
     # Ground consists of grass sitting on top of rock.
     # This hard-coded 1-wide 2-tall block is stretched across every Ground region.

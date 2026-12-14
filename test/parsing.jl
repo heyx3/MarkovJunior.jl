@@ -1074,7 +1074,6 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
             Any[ ]
         ]
     ),
-    MJ.OrderedDict{Symbol, MJ.CalcMacro}(),
     Dict{Symbol, Any}()
 )
 

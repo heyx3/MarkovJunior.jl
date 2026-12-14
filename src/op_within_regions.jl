@@ -319,6 +319,12 @@ dsl_format(r::WithinRegionsRule) = string(
     (r.mask_color == WITHIN_REGIONS_DEFAULT_MASK) ? "" : "($(dsl_format(r.mask_color)))",
     " => ", dsl_format(r.op)
 )
+# Each rule's Op is written inline, so its calculations' definitions come before this Op.
+markov_op_calcs(op::MarkovOpWithinRegions) = Iterators.flatten((
+    threshold_calcs(op.threshold),
+    markov_biases_calcs(op.biases),
+    Iterators.flatten(markov_op_calcs(rule.op) for rule in op.rules)
+))
 dsl_format(op::MarkovOpWithinRegions) = string(
     "@within_regions ",
 
@@ -469,7 +475,7 @@ function parse_markovjunior_op(::Val{Symbol("@within_regions")}, inputs::MacroPa
                     catch e
                         raise_parse_error(rule_loc, inputs, "Invalid colors `", colorsExpr, "`")
                     end
-                    check_markovjunior_scoped_ops(inputs, rule_loc, "@within_regions", ops)
+                    check_markovjunior_scoped_ops(inputs, rule_loc, "`@within_regions`", ops)
                     push!(rules, WithinRegionsRule(color_set, mask_color, only(ops)))
                 end
             end
