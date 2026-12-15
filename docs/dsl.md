@@ -10,8 +10,31 @@ This represents a sequence of operations that generate a grid of colored pixels,
 You could also think of it as defining an *animation*,
   which transforms a blank grid into an image/scene.
 
-You can turn a parsed algorithm back into a DSL string with `dsl_format(algo)`.
-However the result looks much worse than the original -- whitespace, comments and other niceties are lost!
+## Table of Contents
+
+- [`@markovjunior` DSL syntax](#markovjunior-dsl-syntax)
+  - [Table of Contents](#table-of-contents)
+  - [Notes about Julia](#notes-about-julia)
+  - [Grid pixels](#grid-pixels)
+  - [Parameters](#parameters)
+  - [Main Sequence](#main-sequence)
+  - [Calculations](#calculations)
+  - [`@pragma`](#pragma)
+  - [`@calc`](#calc)
+  - [`@event`](#event)
+  - [`@rewrite`](#rewrite)
+  - [`@fill`](#fill)
+  - [`@sequence`](#sequence)
+  - [`@within_box`](#within_box)
+  - [`@within_regions`](#within_regions)
+    - [Args](#args)
+    - [Color sets](#color-sets)
+    - [Non-square regions](#non-square-regions)
+  - [`@grammar`](#grammar)
+  - [`@upscale`](#upscale)
+  - [`@downscale`](#downscale)
+  - [`@convolve`](#convolve)
+  - [`@not_animated`](#not_animated)
 
 ## Notes about Julia
 
@@ -61,34 +84,81 @@ Inside the `begin ... end` block of `@markovjunior` should be a chronological se
 For example:
 
 ````julia
-@markovjunior begin
-    @pragma viz 2     # Special notes to the interpreter, no effect on the core algorithm
-    @sequence (length/12) begin    # Do this a few times, proportional to grid length
-        @rewrite 1  b => R         # Place a single red pixel somewhere in the image
-        @rewrite Rbb => RwR        # Randomly connect new pathways to the red pixel
-        @rewrite w => R            # Finish the pathways to make a perfect maze
-        @rewrite area/100  b => R  # Randomly remove some maze walls to form rooms, proportional to grid volume
-        @rewrite Rb => RG          # Add walls around this area before starting the next one.
+@markovjunior 2 begin  # This algorithm only runs on 2D grids
+    @pragma viz 2          # Special notes to the interpreter, no effect on the core algorithm
+    @calc BorderSize() = 5 # Custom function definition, used below
+
+    # Divide the region up at a high level.
+    @grammar begin
+        ROOT => inset(BorderSize(), Border, Main)
+        Border => 'N' # Border area is brown
+
+        Main => @sequence begin
+            # Generate several areas, proportional to the grid's length along each axis.
+            @sequence (size_average()/6) begin  # If the grid is 24x24, this'll run 4 times
+
+                # Grow an organic area to operate in.
+                @rewrite 1 b => P
+                @rewrite (area/10) Pb => PP
+
+                # Generate a maze within that area.
+                @rewrite 1  P => B
+                @rewrite BPP => BgB
+                @rewrite g => B
+
+                # Randomly remove some walls to form a more interesting floor-plan.
+                @rewrite area/100  B=>P
+
+                # Surround the area with Green to mark it as taken,
+                #   then turn the inside back into plain black/white.
+                @rewrite Bb => BG
+                @rewrite [BP] => [bw]
+            end
+        end
     end
-    # Now open some trivial connections between walls, if possible.
-    @rewrite (area/100) begin
-        wRGGRw   => wwwwww
-        wRG_GRw  => wwwwwww # Stomp over whatever was between the two walls, to make things interesting
-        wRG__GRw => wwwwwwww # Slightly larger stomp
+
+    # Next open some trivial connections between areas, if possible.
+    # *Ensuring* there are connections requires more complex code which I won't bother with here.
+    # Use Yellow to represent these hallways.
+    @rewrite (area/50) begin  # If the grid is 24x24, this'll run up to 12 times
+         wGGw  => _YY_  # Underscore means "wildcard" on left and "don't change" on right
+        wG_Gw  => _YYY_ # Stomp over whatever was between the two walls, to make things interesting
+        wG__Gw => _YYYY_ # Larger stomp
     end
 
     # Emit a "tagged event", which pauses the algorithm for users to view its current state.
     @event BeforeFinalSteps
     # If users need to *modify* the grid during a tagged event, prepend the name with '!'.
-    # The IPC server only accepts grid writes during these events;
-    #    in native Julia it's up to you to avoid modifying the grid except during these events!
+    # These are the ONLY time you may modify the grid state by hand!
     @event !BeforeFinalSteps
 
-    # Finally, place a "player start" square.
-    @fill B pixel(min=0, size=4)
-    @fill T pixel(min=0, size=1)
+    # Pick an area to be the "player start" room, painting it with blue hues.
+    @within_region 1 w => @sequence begin
+        @fill 'I'
+        @rewrite 1 I => B
+    end
+
+    # Clean up the various marker colors to be a plain floor.
+    @rewrite [GY] => w
+
+    # Double the grid size and start filling in smaller details.
+    @upscale
 end
 ````
+
+## Calculations
+
+Many number, boolean, and color values across the DSL can be arbitrary calculator expressions.
+For example the number of times a `@rewrite` Op runs (its "threshold" -- `@rewrite 5 R=>G` is 5)
+  may be relative to the grid size (`@rewrite (area/100) ...`),
+  or randomized (`@rewrite (2:5) ...`),
+  or anything else.
+
+All calculator math is guaranteed to run deterministically across different machines
+  (though not across different Julia versions),
+  only at the cost of some performance and extremely small imprecision.
+
+For a full rundown, see [this document](dsl_calculations.md).
 
 ## `@pragma`
 
@@ -119,6 +189,39 @@ Our built-in GUI tool checks pragmas for the 3D materials of different cell type
 As another example, previous versions of the `@fill` Op looked for `@pragma fast_fills`
   and, if found, would always finish in a single tick.
 
+## `@calc`
+
+Defines a function, to be used in [various calculations throughout the algorithm](#calculations)
+
+These definitions are scoped in an intuitive way -- calculator expressions can reference any
+  `@calc` definition that came before them in the same or higher scope.
+`@calc` can also shadow previous definitions, referencing that older one in their own definition.
+For example:
+
+````julia
+@calc my_param() = 5
+...
+@sequence begin
+    # Inside this sequence, `my_param()` is 6!
+    @calc my_param() = my_param()+1
+    ...
+end
+# Now it's 5 again.
+````
+
+You may not redefine built-in functions -- doing so causes a parse error.
+
+For fun hacks, you may override the implementation of any `@calc` statement when parsing an algorithm.
+Overriding a function replaces *all* `@calc` statements that try to define/redefine it.
+You can also use this to define *new* calculations, and write an algorithm that assumes the override to exist.
+
+````julia
+markov_algo_parse(src; calc_overrides = [
+    # Now my_param() is always 5.2 *everywhere* (the +1 redefinition has no effect):
+    MarkovJunior.calc_macro_parse("my_param() = 5.2")
+])
+````
+
 ## `@event`
 
 This is a no-op which inserts a "tagged event", sort of like a named tick.
@@ -139,7 +242,7 @@ To support modification, prepend the event name with `!`:
 The `!` stays part of the tag that users receive (e.g. `Symbol("!BeforeSpawnPlacement")`),
   so they can tell that the grid is writable.
 When the algorithm resumes, it checks what users changed so that secondary state,
-  like all active [Biases](#bias-and-weights), can update itself.
+  like all active [Biases](dsl_biases.md), can update itself.
 This costs a copy and scan of the whole grid each time, plus whatever the Biases need to do,
   so use it sparingly.
 
@@ -150,10 +253,10 @@ Mutable events are not cosmetic -- if a mutable event is the first Op of a `@seq
 
 ## `@rewrite`
 
-The primary operation in this algorithm is `@rewrite`, which executes one or more rewrite rules
+The primary operation in this algorithm is `@rewrite`, which executes one or more "rewrite rules"
   until no more rule applications are possible or some threshold is reached.
 The rules are applied in a uniform-random order,
-  though you can [use weights and "bias" terms](#bias-and-weights) to change that.
+  though you can use weights and Biases to change that.
 
 The official syntax for this operation is `@rewrite [threshold] rules [bias]`;
   the rules can be a single rule or a `begin ... end` block of them;
@@ -161,7 +264,7 @@ The official syntax for this operation is `@rewrite [threshold] rules [bias]`;
 We'll go into detail on everything, but here is a quick cheat sheet of **all** the features:
 
 ````julia
-@rewrite  (length/2 : area/50) #= <-- a Threshold range for how many times to run =#     begin
+@rewrite  (size_average()/2 : area/50) #= <-- a Threshold range for how many times to run =#     begin
     # Rules go here.
     # If you only have one, you don't need to wrap it in this `begin end` block!
 
@@ -169,27 +272,39 @@ We'll go into detail on everything, but here is a quick cheat sheet of **all** t
     # These have higher precedence than anything else, including biases and weights.
     PRIORITIZE(earliest)
 
-    R => b        # Basic rule
-    R => G   * 2  # Twice as likely as other rules
-    R => G  %0.75 # Forbidden in exactly 25% of grid pixels, randomly chosen when the @rewrite starts.
-    R => G  %(0.5:0.9) # Forbidden in anywhere from 10% to 50% of grid pixels, randomly chosen when the @rewrite starts.
+    R => b        # Basic rule, replace any Red pixel with black
+    R => G   * 2  # Red with Green; twice as likely as other rules
+    R => Y  %0.75 # Red with Yellow; forbidden in exactly 25% of grid pixels, randomly chosen when the @rewrite starts.
+
+    # Replace Red with Magenta.
+    # Only allowed in between 50% of grid pixels
+    #   and (100/log(gridWidth*10)) % of grid pixels,
+    #   randomly chosen when the @rewrite starts.
+    R => M  %(0.5:(1/log(size(x)*10)))
 
     # Underscore means "wildcard" on source pixels and "don't change" on destination pixels.
+    # This rule finds Red-anything-Blue, and replaces that Blue with Green.
     R_B => __G
 
+    # Source pixels can be matched with a set of colors using square brackets.
     YY[Gb] => RYY     # Third source pixel may be Green or black
+    # Destination pixels can be picked based on which source pixel was there.
     YY[Gb] => YY[bG]  # Third pixel swaps between Green and black
+    # Destination pixels can also be chosen randomly.
     YY[Gb] => YY{Gb}  # Third pixel may or may not swap
 
-    Y__    => Y[3][2]   # Second and third pixel swap places
+    # Destination pixels can reference source pixels by index.
+    # This rule swaps any pair of pixels next to a Yellow,
+    #   and with 50% chance marks the Yellow as Orange to stop swaps from happening again.
+    Y__    => {YO}[3][2]
 
-    # This rule only matches in the +X and +/-Y directions.
-    # It also restricts the algorithm to 2D grids and higher, since it mentions a second axis.
+    # Rules can restrict their "symmetry" -- which axes they may point along.
+    # This rule only matches in the +X, -Y, and +Y directions.
+    # Naming the Y axis means that this algorithm may not run on a 1D grid.
     RGB => UMb  \[+x, Y]
-    # You could also write those symmetries using numbers.
-    # With letters you only have XYZW, so beyond 4D you need to use these,
-    #    however to pick a single direction you also have to put the number in parentheses.
-    # Add 'W...' or '4...' to the end to let it lay along all subsequent dimensions starting at 4D,
+    # You can also write symmetries using numbers.
+    # However to pick a single direction with an axis number, you must wrap it in parentheses.
+    # Add 'a...' to the end to let the rule run along all axes from a onward,
     #    in both directions.
     RGB => YMb  \[+(1), 2, 4...]
 
@@ -198,9 +313,9 @@ We'll go into detail on everything, but here is a quick cheat sheet of **all** t
     RGB => YMb  /2  \[+x]
 
     # Get ready: here's a wacky rule that uses all the features at once.
-    R_[Bb]w => [2]_[bB]{wbR}  %(0.4:0.6)  *4   \[-(1), z...]
+    R_[Bb]w => [2]_[bB]{wbR}  %(area/500)  *4   \[-(1), z...]
 
-    # One last thing: multidimensional rewrite rules (with multidimensional symmetries)!
+    # One last thing: multidimensional rewrite rules!
     # They can do everything the above rules can do, but I'm keeping it simple in this example.
     [
         R G B
@@ -210,8 +325,8 @@ We'll go into detail on everything, but here is a quick cheat sheet of **all** t
         S T U
         O w w ;;;;
         # Now start a new 3D slice along the fourth dimension!
-        # 'RR' is along the fourth axis.
-        R R R
+        # 'RL' is along the fourth axis.
+        L R R
         R R R ;;;
         R R R
         R R R
@@ -224,479 +339,25 @@ We'll go into detail on everything, but here is a quick cheat sheet of **all** t
         B B B ;;;
         b b b
         b b b
-    ] \[ # Now the symmetry modifier: Allow the block to only flip along the Z axis and swap the X/Y axes.
+    ] \[ # Now the symmetry modifier (by default the block can be oriented and flipped any which way):
+        # First we specify that block XY can only map to grid XY or grid YX.
         (x, y)[ (+x, +y), (+y, +x) ]
-        # Z is the only choice left for the block's Z,
-        #   and not specifing anything means it can flip either way along that Z axis.
-        # However we can add a "chirality" constraint between it and the Y axis,
-        #   so that their handedness is preserved.
-        {y, z}
+        # By elimination, the block Z must point along grid +/-Z (or +/-W, etc).
+        # We use a "chirality" constraint linking block Z to block XY,
+        #   preventing the three axes from flipping their handedness on the grid.
+        {x, y, z}
     ]
 end begin
-    # Biases go here (see below).
-    # If you only have one, you don't need to put it in a `begin end` block!
+    # If you have any biases (see below), they go after rules.
+    # If you have more than one bias, they must go in a `begin ... end` block like this.
     field(G <- R, soft)
     field(G -> Y, recompute)
 end
 ````
 
-### Rewrite rules
+For all the details, [see the companion doc](dsl_rewrite.md).
 
-The format of a single rewrite rule is `source => dest [modifiers]`,
-  where both `source` and `dest` are an ordered list of color characters.
-These lists represent a strip of pixels on the grid;
-  the algorithm finds instances of `source` and potentially replaces them with `dest`.
-
-The different modifiers are explained in detail below, but here is a quick reference in the same order they must appear in:
-  * The *mask* `%X` randomly forbids a specific amount of the grid from matching the first pixel of this rule,
-for example `%0.75` will randomly pick about one-fourth of the grid's pixels to not have the rule start there.
-You can also provide a randomized range in parentheses, like `%(0.5:0.9)`.
-Importantly, **all** rules in a single `@rewrite` op will use the same grid mask,
-for example a rule with `%0.2` covers a strict subset of the area affected by a rule with `%0.5`.
-  * The *weight* `*X` and `/X` change the chance of this rule being applied, relative to the others.
-For example `*2` makes the rule twice as likely to be chosen.
-  * The *symmetry* `\[ ... ]` lists the axes and directions this strip can run along:
-`\[ x,  -y ]` can run along -X, +X, and -Y.
-Add an ellipsis to allow every symmetry past a certain dimension, e.g. `W...` 
-  allows the rule to face down any axis from W up to infinity.
-
-Each color list is a string of color chars, e.g. `RGB` means "Red then Green then Blue".
-Source and destination strings must describe the same number of pixels,
-  so `RGB => wbgY` would throw an error.
-
-You may provide a set of colors for a single source pixel,
-  e.g. `RG[Bb]` means "Red then Green then (Blue or black)".
-In this case you may make a corresponding list in the destination pixel, e.g.
-  `RG[Bb] => RG[Yw]` means to replace the strip with "Red then Green then (Yellow if we were Blue; white if we were black)".
-Destination color sets must have as many elements as their corresponding source.
-
-You can use underscores, as a wildcard for source pixels and as "leave unchanged" for dest pixels.
-For example, the rule `R_[Bb] => BY_` means to find a strip of "Red then anything then (Blue or black)",
-  and replace with "Blue then Yellow then (whatever was there already)".
-
-Destination colors can take randomly from a set, by enclosing their options with braces:
-  `RGB => RG{wb}` turns Blue into either white or black.
-
-Finally, destination colors can take specific colors from their source by index:
-  `R_R => RR[2]` moves any color sandwiched between Reds to their edges.
-
-### Multiple rules
-
-You can provide a group of rewrite rules in a `begin ... end` block, for example:
-
-````julia
-@rewrite begin
-    # All Red pixels become either Green or white.
-    R => G
-    R => w
-    # All Yellow-Black pairs turn the black into white or Green.
-    Yb => _[wG]
-end
-````
-
-By default they all have an equal chance of being selected
-  (weighted by count, meaning if there's twice as many candidates for the second rule then it's twice as likely to be chosen).
-To change this, see [Priority](#priorities) and [Bias and weights](#bias-and-weights) below.
-
-### Priority
-
-In a block with multiple rules, you can change which rules are considered first.
-This is called the Priority, and it has higher precedence than other things which influence rules
-  (e.g. biases and weights).
-In fact, weights are completely ignored under certain Priorities!
-
-To select a Priority `x`, add it to the rules block (conventionally at the top) with `PRIORITIZE(x)`.
-Priorities may have extra arguments, e.g. `PRIORITIZE(x, 1, "hello")`,
-  but none of the built-in ones actually use this feature.
-
-* `PRIORITIZE(everything)` : **The default priority**.
-Each potential rule application has the same chance of being selected,
-   at least before weights and biases are applied.
-So if rule A has 100 possible applications and rule B has only one,
-  then rule A is 100x more likely to be chosen than B.
-If rule B has `*2` weighting, then A drops to 50x more likely.
-* `PRIORITIZE(fair)` : Every rule has the same chance of being picked,
-  at least before weights and biases are applied.
-This means that a rule with 200 possible applications and one with 2 possible applications
-  would have the same odds of being chosen.
-* `PRIORITIZE(earliest)` : Always choose the first rule that has at least one possible application.
-Rule weights are ignored under this Priority.
-* `PRIORITIZE(latest)` : Opposite of `earliest`, always choose the last rule that has at least one possible application.
-Rule weights are ignored under this Priority.
-* `PRIORITIZE(common)` : Always choose the rule with the most potential applications.
-The counts for each rule are scaled by that rule's weight.
-This is similar to the default `everything` behavior, except it *always* chooses the most popular rule.
-* `PRIORITIZE(rare)` : Always choose the rule with the fewest potential applications.
-The counts for each rule are scaled by that rule's weight.
-
-To define your own priorities, define a new `AbstractMarkovRewitePriority`
-  and implement the interface described in its doc-string.
-Custom priorities can take extra arguments with the syntax `PRIORITIZE(my_priority, ...)`.
-They can also force the rewrite op to end immediately,
-  by rule an invalid rule index or a rule that doesn't match anywhere.
-
-### Threshold
-
-By default `@rewrite` will apply its rules forever -- until there are no matches left.
-However you can provide a *threshold* as the first argument, to limit this.
-
-* If you want to restrict it to a hard-coded number of matches, pass that number:
-  `@rewrite 10 R=>G`.
-* If you want to make it relative to the total number of pixels/voxels in the grid,
-  pass a simple multiplication or division statement (**in parentheses** if using the simpler macro syntax):
-  `@rewrite (area/10) R=>G`. It's automatically rounded and clamped >=1.
-* If you want to make it relative to the average length of the grid along each axis,
-  pass a simple multiplication or division statement (**in parentheses** if using the simpler macro syntax):
-  `@rewrite (0.5*length) R=>G`. It's automatically rounded and clamped >=1.
-* If you want a randomized threshold value, pass a range: `@rewrite (area/100):20`.
-It's OK if the "max" is greater than the "min".
-
-### Symmetry
-
-By default each rule can be applied along any grid axis, and in either direction
-  (`+` meaning the first pixel of the rule is at the min end of the strip; `-` meaning it's at the max end).
-To change this, add the following modifier to the end of the rule: `\[ axis1, axis2, -(axis3)... ]`,
-  naming each matchable axis (using `x`/`y`/`z`/`w` and `1`/`2`/... interchangeably),
-  and optionally a single direction with `+(a)` or `-(a)`.
-
-Due to limitations of Julia's parser, parentheses are **required** when giving a direction for a numeric dimension,
-  e.g. `+(2)` vs `+y`.
-Otherwise `+2` is parsed as just `2` and permits either direction!
-
-Some examples:
-
-````julia
-# Single-rule example
-@rewrite RR => Yb  \[-x, Y]  # Only allowed to face -x, -Y, +Y
-
-# Multi-rule example
-@rewrite begin
-    RR => YY            # May run along any orthogonal direction
-    RR => Tb \[+(3)...] # Only able to point upward in the third, fourth, etc axes
-    RG => GR \[x, Y]    # Runs along any 2D direction, but e.g. on 3D grids it cannot point along the Z
-end
-````
-
-Symmetry axes put a lower-bound on the grid's dimensionality.
-For example, if you mention a Z axis in any rule's symmetry
-  then the whole algorithm cannot run on a 1D or 2D grid.
-
-This modifier must be written **after** the [weight modifier](#bias-and-weights) (see below).
-
-Note that symmetries are automatically restricted to prevent redundant matches.
-In particular:
-  * If the rewrite rule is a single pixel it will always be given the symmetry `\[ +(x) ]` --
-  any symmetry statement you provide is ignored.
-  * If the rewrite rule is symmetric along the strip in both source and destination
-  (meaning symmetries `-a` and `+a` are equivalent), then all symmetries are converted to the positive direction --
-  `\[ -x, y ]` becomes `\[ +x, +y ]`.
-
-### Bias and Weights
-
-As mentioned before, a `@rewrite` with multiple rules will normally choose what to do with uniform randomness.
-You can change this behavior by adding weights to each rule,
-  and/or a "bias" section to the end of the statement (as either a single expression or a block):
-
-````julia
-# A single bias term:
-@rewrite R=>G   field(R->Y & B)
-
-# Weighted rules, no bias term:
-@rewrite begin
-    R => G  *2   # Weight of 2, twice as common
-    Y => B       # Default weight of 1
-    B => Y  /2   # Half as common; could also write *0.5
-end
-
-# Several bias terms:
-@rewrite R=>G  begin
-    field(R->Y & B)
-    field(G->R, live)
-end
-````
-
-The various biases are described below.
-
-#### Weighted rules
-
-When a `@rewrite` has multiple rules to choose from, then by default each has a weight of 1.
-You can change this weight to any positive value.
-For example if a weight was changed to `0.2` then it's one-fifth as likely to be chosen
-  than under a uniform weighting.
-
-Weights are stated as a multiplication or division right after the rule,
-  and only allowed in blocks (since weight has no effect on a single rule anyway):
-
-````julia
-@rewrite begin
-    # Usually replace G with Y, sometimes replace it with R
-    G => Y  *3
-    G => R
-end
-````
-
-Weight modifiers must be specified after the mask (e.g. `%0.5  *3`)
-  and before the [symmetry modifier](#symmetry) (e.g. `*3  \[ -x ]`).
-
-#### Bias: Field
-
-> *This is our answer to the original MarkovJunior's `<field>` node.*
-
-A bias of `field(A)` will first compute a **pathing field** outward from all `A` cells,
-  storing integer distance from the nearest `A`.
-Then all rewrites are biased to stay as low as possible in this field, close to the original `A` cells.
-There are many ways to extend this behavior.
-
-* Provide multiple colors for the source cells: `field(RGBwbg)`.
-* Flip the bias to be *away* from source cells, using a minus sign: `field(-A)`.
-* Force the field to be recomputed any time paths are affected (e.g. when source cells are rewritten)
-  with a `live` parameter: `field(A, live)`.
-  * Without this parameter the field is computed once when the rewrite op starts,
-   which is much more performant.
-  Don't recompute unless you really need it!
-* Limit the cells in the pathing field by providing a "path": `field(A->BC)` will focus on paths
-  from `A` cells through `B` and/or `C` cells;
-  others are "outside" the pathing field and cannot be rewritten.
-  * If you want outside cells to not be forbidden but merely have the lowest Bias,
-  pass a `soft` parameter: `field(A->BC, soft)`.
-    * If using randomness (see below), you may want to change how severe the penalty is for outside cells: `field(A->BC, soft=3.5)`. The default is 2.
-  * When flipping the bias of a field with paths, like `field(-A->BC)`,
-  a friendlier syntax is available: `field(A<-BC)`.
-  Note that if a field is reversed, has paths, and is `soft`, then outside cells are rewritten *first*! And the randomization penalty (e.g. `soft=3.5`) becomes a bonus.
-  * To flip the pathing so that only writes *outside* the path are allowed, pass `forbidden`:
-  `field(A->BC, forbidden)`. Note that in this mode it makes no difference whether the path itself is flipped.
-* A field that has paths, like `field(A->BC)`, can also be assigned an "anchor": `field(A->BC & DE)`.
-  Cells are outside the pathing field if they don't have a connection to an anchor --
-  in this case, to a `D` or `E` cell through `A`, `B`, and `C` cells.
-  * With anchors, the distinction between source and path cells becomes important:
-  an anchor connection doesn't pass through source cells unless they're also listed as path cells!
-* To switch from deterministic Bias to weighted-random, pass `randomness=x` (or `random` which is equivalent to `randomness=0.5`).
-  The value ranges from 0 to 1:
-  * 0 is "not random", the default behavior.
-  * 0.5 is linear weighted-randomness, where an option 3x farther along the path is 3x less likely to be chosen (or *more* likely if the path is flipped).
-  * 1 is uniform-randomness, where distance along the path does not matter (and neither does being off the path if `soft` is true).
-A value of exactly 1 is equivalent to disabling the bias.
-  * When `soft` is true, options off the path are considered to have half as much weight
-  as the worst options on the path.
-* To help mix this bias with others, pass `scale=x` (default is 1).
-Higher values make this bias more important.
-* The final bias value for one potential rewrite is an average
-of the individual biases for each affected pixel.
-You can change the combination logic by passing `combo=X`.
-These different modes are *roughly* normalized,
-  so the bias always has about the same magnitude range of 0 to max-path-length:
-  * `average` (**default**)
-  * `max`
-  * `min`
-  * `first` (the min pixel of the rewrite rule)
-  * `deviation` (the amount of variation between pixels in the rewrite)
-  * `diff` (max bias - min bias)
-
-  `deviation` and `diff` are tuned for the handful of pixels in a rewrite rule,
-    and behave poorly for Ops that bias whole regions at once.
-  `diff` saturates to the full range above roughly 6 pixels,
-    and `deviation` tends to drown out other biases since large regions usually have a wide spread of distances.
-  `min` and `max` also favor bigger regions, which have more chances to contain an extreme pixel;
-    `average` is the safest choice there.
-
-#### Bias: Solve
-
-A bias of `solve(b->w)` will try to turn each `b` pixel into `w`.
-This is our version of original Markov Junior's "inference" node (a.k.a. `<observe>`).
-
-**TODO: Finish**
-
-#### Bias: Temperature
-
-This bias adds randomness to other biases, where `f` is the scale of the randomness.
-More precisely, a uniform-random value from 0 to `f` is added to the total Bias for each rewrite choice.
-
-Temperature works great for small-scale randomness, shuffling the most preferred moves
-  with the almost-most-preferred moves.
-It does not help for large-scale randomness, because low-bias moves cannot be chosen
-  except by raising the temperature so high that the other biases are meaningless.
-Instead, individual biases need to offer their own way of doing large-scale randomness.
-
-### Multidimensional matches
-
-A tweak to the syntax for rewrite rules allows you to match *blocks* of pixels -- 2D, 3D, and more!
-Instead of a flat string of characters like `a[bc]d_e[fgh]`, use Julia's multidimensional arrays, e.g.
-
-````julia
-# A 2D block rule:
-[ a b c
-  d e f
-] => [
-  b a f
-  e d c
-]
-
-# A 3D block rule, using the usual rewrite tricks:
-[ a   [ab]    c
-  d    e      f ;;;
-  g    h      i
-  j    k      l
-] => [
-  c    _      a
-  d    e      f ;;;
-  g [2, 1, 1] i  # Now taking by index requires 3 indices -- X, Y, Z!
-  j  {jkl}    l
-]
-
-# A 4D block rule, with modifiers:
-[ a b c
-  d e f ;;;
-  g h i
-  j k l ;;;;
-  m n o
-  p q r ;;;
-  s t u
-  v w x
-] => [
-  c b a
-  e d f ;;;
-  g g i
-  l k l ;;;;
-  m n o
-  p q r ;;;
-  s t u
-  v w x
-]  *2  \[
-    # Symmetry is now per-block-axis; read the section about it further below.
-
-    #   Horizontal (X and Y) axes of the block must stay horizontal,
-    #     but can rotate and flip amongst each other.
-    x[ x, y ],
-    y[ x, y ],
-
-    #   Z axis of the block must stay pointed upwards.
-    z[ +Z ]
-
-    #   Fourth axis of the block must stay along the fourth axis of the grid,
-    #      but may flip backwards along it.
-   # w[ W ]
-    # Does not actually need to be written because it's implicitly the only choice left for a 4D grid.
-]
-````
-
-> *If you're familiar with Julia, be aware that we flip the first two array axes internally.*
-> *Mathematicians think in terms of Row->Column, but we think about X->Y, so for us Column should be the first axis.*
-
-Blocks can have fewer dimensions than the grid itself, but not more.
-For example a 3D block can be used on a 4D grid but not a 2D grid.
-
-### Multidimensional symmetry
-
-By default, like with normal rewrite rules, blocks can be oriented any which way.
-This gets very complicated as you go beyond 2D, but there is a simple way to think about it:
-  a block's orientation on the grid is merely a process of selection.
-
-1. Pick a grid axis and sign (towards + or towards -), for the first block axis to orient along.
-2. Pick a *different* grid axis and a sign, for the second block axis to orient along.
-3. Repeat for the other block axes.
-
-This simple model leads to a surprisingly simple description of multidimensional symmetries:
-For each block axis, provide an explicit list of the axes/directions it may choose to orient along.
-The axis choices are made in the order you write,
-  and afterwards any unmentioned block axes can choose any available grid orientation.
-
-Here are examples of block symmetry modifiers:
-
-````julia
-# For a 2D block that only allows flipping of the X axis:
-\[   x[ x ], y[ +y ]   ]
-# If we assume the grid is always 2D, it can be simplified:
-\[   y[ +y ]   ]
-
-# For a 3D block that allows horizontal rotation/flips but no messing with the vertical:
-\[ x[x, y], y[x, y], z[ +z ] ]
-# Again, If we assume the grid is always 3D then it shortens a lot:
-\[z[+z]]
-````
-
-> **NOTE**: *you must add commas between the elements of a symmetry statement!*
-> *Otherwise the parser will break and throw a strange parsing error,*
-> * which is hard for us to catch and rethrow more clearly.*
-
-As with the simpler "strip" rewrite rules, you can use `a...`
-  to indicate matching with any extra dimensions starting at `a`.
-
-````julia
-\[
-    # Block's Y axis can face anywhere but the grid's Y axis.
-    y[ x, z... ]
-]
-````
-
-#### Grouping axes
-
-When two or more axes have a close relationship, you may group them together
-  and provide explicit permutations as tuples.
-For example, this permits the block X and Y axes to rotate amongst themselves but never flip.
-
-````julia
-\[  (x, y)[ (+x, +y), (+y, -x), (-x, -y), (-y, +x) ]  ]
-````
-
-> *This use-case actually has its own macro, `\[  (x, y)[ @rotations(x, y) ]  ]`.*
-> *The macro can be used with any number of axes too!*
-
-This next example either allows the block's X to flip,
-  or for the whole block to reorient along the grid's WZ plane.
-
-````julia
-\[
-    (x, y)[ (x, +y), (z, w), (w, z) ]
-]
-````
-
-Here is a 3D block symmetry that only allows full inversion of the block:
-
-````julia
-\[
-    (x, y, z)[ (+x, +y, +z), (-x, -y, -z) ]
-]
-````
-
-#### No-flipping axes
-
-One last feature is the ability to forbid sets of block axes from containing a flip,
-  no matter where they end up, with the syntax `{axes...}`.
-For example if a 2D block should be able to orient anywhere in a grid but only through rotations,
-  you can write `\[ {x,y} ]`.
-
-Suppose we're generating a 4D grid where the first axis is meant to be Time.
-The below 3D rewrite rule can be rotated any way in space --
-  not flipped, and none of its axes are allowed to stretch through Time.
-````julia
-[ a b c
-  d e f ;;;
-  g h i
-  j k l
-] => [
-  c b a
-  d e f ;;;
-  g h i
-  j k l
-] \[
-    {x, y, z},
-    x[ y, z, w ],
-    y[ 2, 3, 4 ],
-    z[ 2, z, 4 ],
-]
-````
-
-#### Symmetry macros
-
-To simplify the most common use-cases, some macros are provided that inject permutations.
-
-* `@rotations(axes...)` inserts the rotation permutations of two or more axes.
-You can limit the first two axes to only rotate between themselves by doing `\[   (x, y)[ @rotations(x, y) ]   ]`.
-You can limit the block axes `y`, `z`, and `w` to only rotate between three grid axes `x`, `y`, and `z`
-  by doing `\[   (y, z, w)[ @rotations(x, y, z) ]     ]`.
-* `@inversions(axes...)` inserts permutations where one or more axes flip.
-For example `\[  (x, y)[ (+y, +z), @inversions(y, z) ]   ]` turns into
-`\[   (x, y)[ (+y, +z), (-y, +z), (+y, -z), (-y, -z) ]   ]`.
+For info on the Biases you can attach to rewrite rules, [see the companion doc](dsl_biases.md).
 
 ## `@fill`
 
@@ -711,37 +372,49 @@ A rule can optionally filter which color pixels are affected,
 If this box's space is described with vectors, and not scalars,
   then the box can't be higher-dimensional than the grid!
 However it can be lower-dimensional -- for additional grid dimensions the box stretches along the entire space.
+For example a 2D box, when used in a 3D grid, implicitly stretches along the Z axis from top to bottom.
 
 The parameters are as follows:
 * `'C'` is the color to draw.
 * `S` is the kind of space covered by the box, either:
-  * `uv` for continuous space where 0 is the grid's min corner, 1 is the max corner,
-and box size is always at least one pixel (so you can pass `size=0` to draw exactly one pixel).
+  * `uv` for continuous space where 0 is the grid's min edge and 1 is the max edge.
 For example on an 8-pixel axis, `uv(min=0, size=0.5)` covers pixels 1-4 and `uv(min=0.5, size=0.5)` covers 5-8.
-  * `pixel` for integer pixel coordinates (starting at 1).
-You can still provide fractional values, in which case coordinates will be rounded.
+  * `pixel` for pixel coordinates (starting at 1).
 * `A` and `B` are the parameters defining the box, chosen among the following:
   * `min`
   * `max` (inclusive)
   * `size`
   * `center`
-* `X` and `Y` are the values for those parameters, either:
-  * A single number, representing the value along all axes
-  * A vector like `(3, 20)`, *which also forces the entire grid to have at least that many dimensions*.
+* `N` and `M` are the values for those parameters, either:
+  * A single value, used for every axis
+  * A vector like `[3, 20]` or `(3, 20)`, *which also forces the entire grid to have at least that many dimensions*.
 * `[rule]` is an optional condition for which pixels are affected, using `+` to whitelist and `-` to blacklist.
 For example `-RGB` means to affect every pixel in the box except Red Green and Blue;
 `+RGB` means to affect *no* pixels in the box except Red Green and Blue.
 * `[mask]` is an optional mask statement which randomly forbids some of the pixels in the same way as for [rewrite rules](#), for example `%0.75` forbids 25% of all pixels.
 
-Note that a 1D vector like `(5, )` has different behavior than a scalar like `5`
-  when extrapolating to higher dimensions.
-The 1D vector lets every axis from 2 onward take up the entire grid,
-  while the scalar value is used for every axis.
+Each parameter value is a [calculation](#calculations), evaluated every time the Op runs.
+This means it can be random(`pixel(min=3, size=1:10)`), use [`@calc`](#calc) functions,
+  and reference the [usual inputs](#calculations) plus these ones:
+* `len`: the length of the grid-axis being considered, always in pixels. For example `pixel(min=2, max=len-1)` covers everything but a one-pixel border.
+* `center`: the exact middle of the grid along the axis being considered: 0.5 for `uv`, and `len/2.0` for `pixel`.
+* `texel`: the size of one pixel, always in `uv` space -- `1/len`.
+  For example `uv(center=0.5, size=texel)` perfectly covers the middle pixel, while `uv(min=(0, 1-texel), max=1)` covers the last row of a 2D grid.
+
+A single value is normally evaluated once and shared by every axis,
+  for example `pixel(min=3, size=1:10)` always generates a square from 1x1 to 10x10.
+To instead evaluate it separately for each axis, wrap it in `each(...)`:
+  `pixel(min=3, size=each(1:10))`.
+This also happens automatically if you use one of the per-axis constants,
+  `len` or `center` or `texel`.
+
+The box's edges are rounded to the nearest pixel edge, then clamped to the grid.
+If that leaves the box empty (for example `size=0`), nothing happens.
 
 ## `@sequence`
 
 ````julia
-@sequence (length/10) begin
+@sequence (size_average()/10) begin
     # Redden 20% of the pixels in the top-left corner of the grid.
     @fill 'R' uv(min=0, size=0.5) %0.2
     # Turn one of them into green.
@@ -762,16 +435,17 @@ If no threshold is given, then (unlike `@rewrite`) the sequence runs exactly onc
   in this case it's simply a tool to group several operations, e.g. to apply a shared bias to all of them.
 
 The optional last argument to a sequence is a bias statement or block of statements,
-  identical to [bias for `@rewrite` statements](#bias-and-weights).
+  identical to the Bias syntax for `@rewrite` statements.
 These biases are inherited by all operations within it
   (primarily `@rewrite` but other ops may respect `bias` settings too).
+For more info on biases, [see the companion doc](dsl_biases.md).
 
 ## `@within_box`
 
 ````julia
 # Grow a maze in the middle half of the grid, leaving the rest alone.
 @within_box uv(min=0.25, size=0.5) begin
-    @fill 'w' uv(center=0.5, size=0) # The center of the box, not the grid
+    @fill 'w' uv(center=0.5, size=texel) # The center of the box, not the grid
     @rewrite wbb => wgw
     @rewrite g => w
 end
@@ -797,46 +471,185 @@ The inner operations may not reallocate the grid, so `@upscale` and `@downscale`
 ## `@within_regions`
 
 ````julia
-# Decorate the 3 rooms (connected areas of Gray/Teal floor) farthest from the entrance,
-#    and fill every Red lake with water.
-@within_regions 3 begin
-    gT => begin
-        @fill 'Y' uv(center=0.5, size=0) # A light in the middle of the room's bounding box
-        @rewrite (area/20) g => N
+@within_regions 10 begin
+
+    # In a solid-red region, generate a maze.
+    R => @sequence begin
+        @rewrite 1 _ => b
+        @rewrite bRR => bgb
+        @rewrite g => b
     end
-    R => @rewrite R => B
-end field(-O)
+
+    # In a solid Blue-and/or-Yellow region, fill with noisy gray.
+    BY => @rewrite(BY => g  %0.5)
+
+    # In a solid black-and/or-Yellow region, cut out the black.
+    #
+    # Any other nearby black/Yellow pixels should be masked out with Magenta,
+    #   to prevent us from wasting CPU time on them.
+    # The default mask color (used by the above regions) is black,
+    #   but that doesn't work here.
+    bY(M) => @rewrite b=>Y
+
+    # Pure-yellow regions will be randomly assigned as a BY or bY region.
+
+end field(-O) # Biases, listed at the end, decide which regions are chosen first.
+              # Important since it can only pick 10!
 ````
 
-The op `@within_regions [threshold] [inherit_biases] ['C'] begin ... end [bias]`
-  finds every connected region of certain colors, then runs a sequence of operations within each one,
-  as if that region's bounding box were the entire grid (just like [`@within_box`](#within_box)).
-The regions are found once at the start, so changes made within one region don't affect the others.
-Cells are connected along each axis, not diagonally.
+The op `@within_regions [args] rules [bias]`
+  splits the grid into separate connected regions by color,
+  then runs some operations on each one.
+Regions must connect orthogonally (diagonals are ignored).
+Operations within a region may not reallocate the grid.
 
-Each rule is formatted as some colors, an arrow, then one operation or a `begin ... end` block of them.
-A region is a connected group of cells whose colors are all in the same rule, e.g. `gT` above.
-Each color can only appear in one rule.
+Each region rule is formatted as a color set (e.g. `RGB`), then an arrow `=>`,
+  then an operation to run within that region.
+Remember that you can use `@sequence` to group several operations together.
 
-Regions usually aren't box-shaped, so the other cells in their bounding box are temporarily replaced
-  with "dummy" black pixels while the region's operations run, and put back afterwards.
-You can pick a different color for these dummy pixels with the `'C'` argument.
-Keep them in mind when writing the inner operations, e.g. `b => w` will also change the dummy pixels
-  (to no effect, as they're discarded), and `uv` boxes may land on a dummy pixel instead of the region.
-If you need inner operations to see something about the region's surroundings,
-  mark those cells beforehand with another color and include it in the rule.
+If there are multiple region rules, you must enclose them in a `begin ... end` block.
 
-The optional `threshold` limits how many regions are run, identical to [the Threshold for `@rewrite`](#threshold);
-  by default every region runs.
-The order of regions is random, unless the op has biases (including ones inherited from outer `@sequence`s).
-In that case, like `@rewrite`, the most desirable region is always picked next.
-A bias may also forbid regions entirely, and the op stops early if every remaining region is forbidden.
-Biases are recalculated before each pick, so `live` biases can react to the regions picked before.
-Region biases work best with the default `combo` for fields (see [the field bias](#bias-field)).
+### Args
 
-The op's biases and inherited biases are only used to choose regions, and don't apply within them,
-  unless you add `inherit_biases` (same as for `@within_box`).
-As with `@within_box`, the inner operations may not reallocate the grid.
+Like many Ops, this one can have a Threshold limiting how many times to run
+  (read: how many regions to operate in).
+It's normally a plain [Calculator](#calculations) expression, like `10` or `sin(area^2)/10`,
+  but to distinguish it from other params you can wrap it in `threshold(...)`.
+By default the threshold is infinite (all regions are operated on);
+  once you set a real threshold then [Biases](dsl_biases.md) become an important way
+  to control which regions are selected at all.
+Without any biases, regions are selected uniform-randomly.
+
+By default each region includes a 1-pixel border of the surrounding area to help rewrite rules
+  (see [Non-square regions](#non-square-regions)), but you can change this with e.g.
+  `border(2)` or `border(0)`.
+Note that this is not affected by the `along(...)` parameter mentioned below.
+
+You can whitelist the axes a region may connect along, using `along(x, z)`.
+Note that this does not restrict the `border(...)` param mentioned above --
+  borders extend out along every axis.
+
+Normally the biases that apply to this Op (both the ones it defines and the ones it inherits from outside)
+  are not used *within* each region.
+You can change this by adding `inherit_biases`, but be aware
+  those inherited biases will "forget" about what's going on outside the region until you zoom back out.
+
+This op's biases (both created and inherited) are only used to choose regions;
+  they do not apply within them.
+You can change this by adding the arg `inherit_biases`.
+
+### Color sets
+
+Region color-sets may share some colors as long as they each have at least one unique element;
+  for example if you have Red and Blue rooms which both use Yellow inside them, you can name `BY` and `RY`.
+
+If the grid contains a region with *only* these shared colors, not touching any of the unique ones,
+  it goes to a random applicable ruleset.
+In the above example, a block of disconnected Yellow can go to either `BY` or `RY`.
+
+### Non-square regions
+
+Many color-regions aren't shaped like boxes, so the smaller grid that a region operates within
+  usually has "external" pixels in it.
+You are allowed to read them, and even write to them,
+  but those external writes are reverted once the region's operations are finished.
+
+Any external pixels which share your region's colors are masked out,
+  so that your ops don't waste time on them.
+By default they are all set to black for the duration of the region work.
+You can override that with a color character:
+  `BY(R) => ...` temporarily replaces external Blue and Yellow pixels with Red.
+
+Within these regions, the ubiquitous [Calculator value](#calculations) `size`
+  includes the full bounds of the region plus its border
+  (by default it'll have a [1-pixel border](#args)).
+
+During a run within a region, the special [Calculator value](#calculations) `area` changes.
+It's supposed to represent the total number of pixels being operated on,
+  and usually that equals the product of the grid size along each axis (`size_prod()`),
+  but inside regions it is different (and potentially much smaller!)
+
+## `@grammar`
+
+A "split grammar" which recursively divides the grid into named regions, forming a tree.
+The leaf nodes of this tree fill their space with a single color, a block (using Nearest sampling),
+  or a complex sequence of Ops!
+
+````julia
+# Sample grammar for a 2D sidescrolling space.
+@grammar begin
+    # Split the world vertically into ground, then floors, then roof.
+    # Ground is always 3 pixels tall; roof is 15% of the total area height;
+    #   floors take everything else.
+    ROOT => split(y, Ground(3), Floors, Roof(0.15 * len))
+
+    # The Floors area splits into floors of randomized height, at least 4 pixels each.
+    Floors => repeat(y, Floor(each(4:6)))
+    # Without the 'each(...)', a random height would be chosen once and re-used for every floor!
+
+    # Each floor is an Interior surrounded on all sides by a 1-pixel wall.
+    Floor => inset(1, Solid, Interior)
+
+    # Define the colors used for different parts of the scene.
+    Solid => 'N'
+    Empty => 'b'
+    Door => 'G'
+
+    # Each interior is usually one room; large-enough interiors might be split into several.
+    Interior                  => Room
+    Interior(size(x) > 12) => split(x,
+        # This child node has a relative size of 1-3.
+        # The below Interior has a relative size of 2,
+        #   so this Room ranges from 1/3 to 3/5 of the interior space.
+        Room(w=1:3),
+
+        # Doorway takes up exactly one pixel of the interior space.
+        # The other relatively-sized nodes do not include this 1 pixel.
+        Doorway(1),
+
+        # Interior takes up a relative size of 2,
+        #   against the Room node's randomized 1-3.
+        Interior(w=2)
+    )
+
+    # A doorway is at least 2 pixels tall, and ideally leaves some space above it for Solid.
+    Doorway => split(y,
+        Door(
+            # We define a random range of allowed heights,
+            #   then curve its distribution downward with 'curve(range, 3)'.
+            # The value '3' is an exponent (so 0-1 values would curve upwards);
+            #   most doors will have the minimum height of 2.
+            curve(2 : max(2, size(y)-1),
+                  3)
+        ),
+        Solid
+    )
+
+    # Rooms are usually filled with empty space.
+    # If they are tall enough, they sometimes have stuff hanging from the ceiling.
+    Room => 'b'
+    Room(size(y) > 3) => (@sequence begin
+        # Mark the walkable bottom area of the room with Yellow.
+        @fill 'Y' pixel(min=1, size=(len, 2))
+        # Fill the rest with some hanging details.
+        @sequence ((size(x) / 4) + (0:3)) begin
+            @rewrite 1 b => N
+            @rewrite bN => NN \[ +y ]
+        end
+        # Undo the markings.
+        @rewrite Y => b
+    end) /3
+
+    # Ground consists of grass sitting on top of rock.
+    # This hard-coded 1-wide 2-tall block is stretched across every Ground region.
+    Ground => [ S ; G ]
+
+    # Roof areas are left unchanged.
+    Roof => _
+end
+````
+
+For details, [see the companion doc](dsl_grammar.md).
 
 ## `@upscale`
 

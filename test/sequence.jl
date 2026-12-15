@@ -4,12 +4,6 @@
 
 # Runs the given algorithm to completion on a black 3x3 grid, skipping all tagged events
 function run_skipping_events(mj::MarkovAlgorithm)::Matrix{UInt8}
-    test_parsed_mj = markov_algo_parse(markov_algo_to_string(mj))
-    @bp_check(mj == test_parsed_mj,
-                "Parsing failed!\n\nSource:\n", mj,
-                "\nDest:\n", test_parsed_mj,
-                "\nSource as string: ", markov_algo_to_string(mj))
-
     # Use a normal heap allocator so we can steal the grid after the algo is done.
     state_ch = markov_algo_run(mj, (3, 3),
                                 MarkovTickSettings(skip_tagged_events = MJ.SkipTaggedEvents.all_skippable),
@@ -43,8 +37,6 @@ grid = run_skipping_events(@markovjunior 2 begin
     @sequence repeat begin
         @event A
     end
-    @sequence repeat begin end
-    @sequence begin end
     @rewrite 1 b=>w
 end)
 @bp_check(count(==(MJ.CELL_CODE_BY_CHAR['w']), grid) == 1, "Actual: ", grid)

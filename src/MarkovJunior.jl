@@ -67,6 +67,11 @@ include("compatibility.jl")
 const BUILT_WITH_TOOL = parse(Bool, get(ENV, "JMJ_BUILD_WITH_TOOL", "1"))
 
 
+# Custom dependencies:
+include("DeterministicMath.jl")
+include("CalcInterpreter.jl")
+using .DeterministicMath, .CalcInterpreter
+
 # Core library:
 include("utils.jl")
 include("cells.jl")
@@ -74,6 +79,7 @@ include("allocator.jl")
 include("algo.jl")
 include("dsl.jl")
 include("thresholds.jl")
+include("boxes.jl")
 include("algo_interfaces.jl")
 include("op_rewrite.jl")
 include("op_fill.jl")
@@ -82,12 +88,13 @@ include("op_event.jl")
 include("op_scale.jl")
 include("op_within_box.jl")
 include("op_within_regions.jl")
+include("op_grammar.jl"); using .OpGrammar
 include("bias_temperature.jl")
 include("bias_field.jl")
 export @markovjunior, markov_algo_parse,
        MarkovAlgorithm, MarkovTickSettings,
        markov_algo_run, markov_algo_next, markov_algo_complete, markov_algo_cleanup,
-       markov_algo_to_string
+       CalcMacro, calc_macro_parse
 include("precompile_core.jl")
 
 # Tooling:

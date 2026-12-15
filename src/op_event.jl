@@ -54,8 +54,6 @@ end
 markov_op_reallocates_grid(::MarkovOpEvent) = false
 
 
-dsl_format(e::MarkovOpEvent) = "@event $(e.tag)"
-
 function parse_markovjunior_op(::Val{Symbol("@event")}, inputs::MacroParserInputs,
                                loc, expr_args, expr_line)
     if length(expr_args) != 1

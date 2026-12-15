@@ -8,7 +8,7 @@ It can build into several things:
 * A standalone executable, exposing the algorithm to other environments.
 * ~~A C-like DLL, for other programs to integrate with~~ (**now deprecated over the IPC due to DLL hell**)
 
-[A plugin to integrate with Unreal Engine 5 is ongoing](https://github.com/heyx3/JMarkovJunior_Unreal5Demo).
+[A plugin to integrate with Unreal Engine 5 is already available](https://github.com/heyx3/JMarkovJunior_Unreal5Demo)!
 
 ````julia
 # In the Julia REPL:
@@ -33,7 +33,20 @@ Lots of nice features have already been implemented:
 
 [The DSL specification is available here](docs/dsl.md).
 
+The algorithm runs deterministically across every machine, but *not* every Julia version
+  due to Julia's Random and hashing implementation.
+
 Math, GUI, and rendering are all built on top of my [game framework, **B+**](https://github.com/heyx3/B-plus).
+
+## Scenes
+
+Many algorithms can be found in the *scenes/* folder.
+They are heavily commented to help you learn.
+
+## Development
+
+Most of this readme is about using and integrating the algorithm into projects.
+For info on developing *this* project, see the [development page](docs/development.md).
 
 ## Why higher-dimensional grids?
 
@@ -46,6 +59,7 @@ However there are real, if underexplored, benefits:
   by connecting them through the extra dimensions.
 * You could keep a scratch space for one-off variables, such as counters or a state machine that drives the rest of the grid.
 
+Some people out there are developing 4D+ games as well, and may appreciate this feature.
 If you have any thoughts on higher-dimensional tricks, share them in a Github Issue!
 
 ## Usage
@@ -56,9 +70,7 @@ If you execute this macro in a Julia environment you get a `MarkovAlgorithm` ins
 ### Running from within Julia
 
 If you have the `@markovjunior ...` macro as a string (e.g. from a file),
-  call `markov_algo_parse(str)`.
-You can also convert it back to a string with `markov_algo_to_string(algo)`,
-   but be aware that cosmetic details get lost in the translation.
+  just call `markov_algo_parse(str)`.
 
 To start running an algorithm on a new grid, call
   `channel = markov_algo_run(algo, initial, ticking=[default], allocator=[default] ; seeds=[random])`.
@@ -114,7 +126,7 @@ end
 Run the GUI tool by calling `markovjunior_run_gui()`.
 Run the IPC service by calling `markovjunior_run_ipc(block_calling_thread::Bool)`.
 
-### Through the IPC
+### Running Through the IPC
 
 IPC is preferred to using the package as a DLL, because Julia pulls in many sub-sub-dependencies and causes DLL hell.
 Especially when working in a large codebase like Unreal Engine!
@@ -246,101 +258,26 @@ Note that it only fails if the server does not support this call; redundant call
    3. Read a 4-byte uint representing the grid's number of dimensions.
    4. For each grid axis, read a 4-byte uint representing its size along that axis.
 
-## Scenes
+### Quirks of This Library
 
-Many algorithms can be found in the *scenes/* folder.
-They are heavily commented to help you learn.
+Due to Julia's unique JIT architecture it needs a whole compiler inside its runtime.
+Due to our GUI tool and Julia's package management,
+  there are many sub-sub-dependencies compiled into the package.
+As a result the executable (and dll) are annoyingly large and also don't play well with mobile.
 
-## Optimizing the standalone builds
+On top of this, if you ever wanted to use other Julia packages,
+  you'd be juggling multiple copies of julia across multiple libraries!
 
-Due to Julia's unique JIT architecture, it essentially needs a whole compiler inside its runtime.
-Due to our GUI tool, there are many sub-sub-dependencies compiled into the package.
-As a result the executable and dll are much larger than is ideal and also don't play well with mobile.
-Addtionally if you have any other Julia packages that you'd like to use,
-  you'd need to manage multiple copies of julia across multiple libraries!
+There are solutions to this, but they have never been tried by me
+  and require some DevOps work,
+  [Explained more in the development doc](docs/development.md#optimizing-the-standalone-builds).
 
-The way to get around these problems is to make a new Julia package,
-  taking ours and any others you want as dependencies,
-  then building a new library in the same way we build ours.
+## AI Disclosure
 
-Such a package could also precompile particular use-cases for your project,
-  like pre-parsing all the specific algorithm instances you plan to run.
-This removes the JIT overhead of running each MarkovJunior algorithm for the first time,
-  and *that* opens up the door to a static only-AoT-compiled build
-  which is mobile-friendly!
-Unfortunately AoT Julia builds are still uncommon and a bit of an open problem AFAIK.
+Nearly everything you see is human -- B+ itself was developed before AI was even available!
+However Claude is used in the following places:
 
-If you don't need the GUI tool, cut it and its dependencies out to greatly simplify the dependency tree.
-In particular the `Bplus` dependency could be reduced to just `BplusCore`,
-  with one or two changes to our package source to accomodate.
-We have future plans to automate this.
-
-When building your library, I recommend passing `filter_stdlibs=true` in to PackageCompiler.jl
-  to shrink things even further; just look out for runtime crashes due to missing libs.
-They can be fixed by adding those libs as a direct dependency.
-
-## Development
-
-On the main branch, this package uses the main branch of B+ (and its sub-packages).
-So you should clone BplusCore, BplusApp, BplusTools, and Bplus,
-  then run the following from the Julia REPL:
-
-````julia
-# Add local B+ sub-packages to B+
-] activate ../Bplus.jl
-] dev ../BplusCore.jl ../BplusApp.jl ../BplusTools.jl
-# Add local B+ to MarkovJunior
-] activate .
-] dev ../Bplus.jl
-````
-
-### Skipping precompilation
-
-Normally we use *PrecompileTools.jl* to precompile significant amounts of our code.
-However if you're developing this package then you'll make frequent changes and probably do not want this.
-You can disable compilation by adding the file *LocalPreferences.toml* to this project root:
-
-````toml
-[MarkovJunior]
-precompile_workload = false
-````
-
-### Building standalone binaries
-
-We use the standard Julia project *PackageCompiler.jl* to compile the three main products:
-
-* Executable running the GUI tool
-* C-like DLL to use the core library features, plus a C/C++ header
-* Executable exposing the DLL functionality through an IPC protocol, plus data files to provide important constants
-
-The build pipeline is encapsulated in *scripts/compile_standalone.jl*.
-Simply run that script with either `-exe` or `-dll` (both exe's are produced at once).
-
-### `nvpatch` workaround
-
-In the GUI tool, due to the use of *Bplus.jl*, we need to run on discrete GPU's instead of integrated ones.
-The best way to ensure graphics drivers know this is to export specific constants in the compiled executable.
-Unfortunately there's no way to do that through *PackageCompiler.jl*, so we use an external tool
-  [called `nvpatch`](https://github.com/toptensoftware/nvpatch).
-
-If you build this project into an executable without `nvpatch` installed, you'll get a stern warning.
-Users of the GUI tool will have to force the discrete GPU themselves
-    through Nvidia's Control Panel (or AMD's equivalent) to avoid errors on tool startup.
-
-### Linking with the dll: `GenLibFromDll`
-
-PackageCompiler generates a DLL for us, [but not the .lib file](https://github.com/JuliaLang/PackageCompiler.jl/issues/687) needed to link it to our headers!
-Fortunately it is possible to *generate* a .lib by examining what's exposed in the dll and working backwards.
-So, after compilation we use a tool which does exactly this: [GenLibFromDll](https://github.com/KHeresy/GenLibFromDll).
-A specific version is directly embedded in this repo under the *scripts/* folder, to prevent link rot.
-
-`GenLibFromDll` depends on Visual Studio Build Tools, so you need those installed.
-If you don't have them (or are building for a different OS) you'll get a descriptive error message,
-  warning you that there is no easy way for users to link with the DLL.
-
-### Testing
-
-Unit tests use the usual Julia convention of running *test/runtests.jl*.
-This script invokes multiple other test scripts in the same folder.
-
-Most features are tested through the sample scenes, but some are important to unit-test first.
+* Internally, for extra code review and internal prototyping
+* Generating more unit tests than I have time for
+* Maintaining [particular sub-packages](docs/development.md#sub-packages)
+  which are out-of-scope for *MarkovJunior.jl* but not available in the Julia ecosystem.

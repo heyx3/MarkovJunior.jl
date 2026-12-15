@@ -28,16 +28,17 @@ macro logic_log(args...)
     MJ = @__MODULE__
     return quote
         if $log_logic()
-            foreach(tuple( $(esc.(args)...)) ) do arg
+            text = join(map(tuple( $(esc.(args)...)) ) do arg
                 if arg isa String
-                    arg = replace(arg, "\n"=>"\n$($MJ.LOG_LOGIC_TAB)")
+                    replace(arg, "\n"=>"\n$($MJ.LOG_LOGIC_TAB)")
                 elseif arg == '\n'
-                    arg = "\n$($MJ.LOG_LOGIC_TAB)"
+                    "\n$($MJ.LOG_LOGIC_TAB)"
                 else
-                    arg = replace(string(arg), "\n"=>"\n$($MJ.LOG_LOGIC_TAB)")
+                    replace(string(arg), "\n"=>"\n$($MJ.LOG_LOGIC_TAB)")
                 end
-                print(stderr, arg)
-            end
+            end)
+            # Printing may yield to other tasks (see `with_outside_float_env()`).
+            $MJ.with_outside_float_env(() -> print(stderr, text))
         end
         nothing
     end
@@ -50,6 +51,20 @@ macro logic_logln(args...)
             '\n'
         )
     )
+end
+
+"
+Prints a line to `stderr` about a problem during an algorithm run, without stopping it.
+Use this instead of printing directly, because printing may yield to other tasks
+  (see `with_outside_float_env()`).
+"
+macro logic_err(args...)
+    MJ = @__MODULE__
+    return quote
+        text = string($(esc.(args)...))
+        $MJ.with_outside_float_env(() -> println(stderr, text))
+        nothing
+    end
 end
 
 
@@ -203,6 +218,12 @@ mutable struct AlgoState{MinCompileTimeTickPriority}
     rng::PRNG
     allocator::AbstractMarkovAllocator
 
+    # A global non-negative integer, available to calculator expressions (e.g. for perlin noise),
+    #    chosen at the start of the run by the RNG.
+    run_seed::Int
+    # Custom data for the whole run (see docs/add_ons.md).
+    # It's never reset, even when the grid is reallocated or a scoped Op swaps in a view;
+    #   grid-dependent data should check `grid_generation` and `grid_view_id`.
     data_store::Dict{Symbol, Any}
 
     channel::AlgoCommsChannel
@@ -214,12 +235,148 @@ mutable struct AlgoState{MinCompileTimeTickPriority}
 
     # The state of every active bias, in the same order as the inherited-bias tuples.
     bias_state_stack::Vector{Any}
+
     # Incremented every time the grid is reallocated (which may also replace bias states).
     grid_generation::Int
-    # How many scoped Ops (like `@within_box`) are currently running.
-    # While non-zero, the grid is a view and must not be reallocated.
+    # How many scoped Ops (like `@within_box`) deep we currently are.
+    # As long as it's >0, the grid is a slice of a larger array (which also means it can't be resized).
     scope_depth::Int
+    # Unique identifier for the grid view currently being used within a larger grid.
+    # A value of 0 means the whole original grid is being modified.
+    # You can uniquely identify an algorithm scope with (grid_generation, grid_view_id).
+    grid_view_id::Int
+
+    next_grid_view_id::Int
+
+    # How many cells of the current grid are actually being worked on.
+    # Usually it's the whole grid, but some ops (`@within_regions`) work on a subset of that.
+    grid_area::Int
+    # When working in a sub-region of the current grid, this stores the min pixel of that region.
+    # Usually we're operating on the whole grid and this is set to the origin (all 1's).
+    region_min::Tuple{Vararg{Int}}
 end
+
+
+######################
+##  Calculator setup
+
+"
+The values of the algorithm's common calculation inputs,
+  plus what's needed to evaluate a calculation.
+
+This struct is the 'context' for any calculator functions that need one (see `CalcFunction`),
+  like `cell_at()`.
+"
+struct AlgoCalcInputs{N, TGrid<:CellGrid{N}}
+    rng::PRNG
+
+    grid::TGrid # The current grid
+    size::NTuple{N, Int}
+    area::Int
+    ndims::Int
+
+    seed::Int
+    region_min::NTuple{N, Int}
+end
+"
+Gathers the common calculation inputs for the given grid.
+
+`size` defaults to the grid's resolution, `area` to `AlgoState.grid_area`
+  (or to the product of `size`, if that was overridden), `ndims` to the length of `size`,
+  and `region_min` to `AlgoState.region_min`.
+"
+function AlgoCalcInputs(algo::MarkovAlgorithm, algo_state::AlgoState, grid::TGrid
+                        ;
+                        size::Optional{NTuple{N, <:Integer}} = nothing,
+                        area::Optional{Int} = nothing,
+                        ndims::Optional{Int} = nothing,
+                        region_min::Optional{NTuple{N, <:Integer}} = nothing
+                       ) where {N, TGrid<:CellGrid{N}}
+    final_size::NTuple{N, Int} = isnothing(size) ? Base.size(grid) : convert(NTuple{N, Int}, size)
+    final_area::Int = if exists(area)
+        area
+    elseif isnothing(size)
+        algo_state.grid_area
+    else
+        prod(final_size)
+    end
+    final_ndims::Int = exists(ndims) ? ndims : length(final_size)
+    final_region_min::NTuple{N, Int} = if exists(region_min)
+        convert(NTuple{N, Int}, region_min)
+    else
+        algo_state.region_min::NTuple{N, Int}
+    end
+    return AlgoCalcInputs{N, TGrid}(algo_state.rng, grid,
+                                    final_size, final_area, final_ndims,
+                                    algo_state.run_seed, final_region_min)
+end
+
+"Translates the `AlgoCalcInputs` data structure into the CalcInterpreter's expected inputs format"
+algo_calc_values(c::AlgoCalcInputs) = (
+    size = c.size,    area = c.area,    ndims = c.ndims,
+    seed = c.seed,
+    region_min = c.region_min
+)
+
+"Evaluates a calculation (or a precompiled one) with the common MJ algo inputs, followed by any custom ones you defined"
+@inline algo_calc_evaluate(on_error, p::Union{CalcProgram, CalcPrecompiled}, c::AlgoCalcInputs; inputs...) = calc_evaluate(
+    p, c.rng, merge(algo_calc_values(c), values(inputs))
+    ;
+    on_error, context = c
+)
+
+"
+Implements calculator function `cell_at(x, y, ...)`:
+  the color of the current grid's cell at the given (1-based) coordinates.
+Out-of-bounds returns -1 by default,
+  or else the extra value you put at the end of the function call (`cell_at(x, y, 'b')`).
+"
+algo_calc_cell_at(inputs::AlgoCalcInputs{N}, args::CalcValue...) where {N} =
+    algo_calc_cell_at_offset(inputs, ntuple(i -> 0, Val(N)), args...)
+"Like `algo_calc_cell_at()`, but the given offset is added to the coordinates"
+function algo_calc_cell_at_offset(inputs::AlgoCalcInputs{N}, offset::NTuple{N, Int},
+                                  args::CalcValue...
+                                 )::CalcValue where {N}
+    default::CalcValue = if length(args) == N
+        -1
+    elseif length(args) == N + 1
+        args[N + 1]
+    else
+        throw(ArgumentError(string(
+            "Got ", length(args), " arguments! Expected ",
+            N, " coordinate components plus an optional OOB value",
+        )))
+    end
+
+    if !all(i -> args[i] isa Int, 1:N)
+        throw(ArgumentError("Coordinates must be integers"))
+    end
+    pos = ntuple(i -> (args[i]::Int) + offset[i], Val(N))
+
+    return checkbounds(Bool, inputs.grid, pos...) ? Int(inputs.grid[pos...]) : default
+end
+
+"
+The calculator environment with the algorithm's common definitions.
+Individual Ops can extend/override this environment with `CalcEnvironment(ALGO_CALC_ENV; extras...)`.
+"
+const ALGO_CALC_ENV = CalcEnvironment(
+    constants = (
+        x=1, y=2, z=3, w=4,
+        ncolors=N_CELL_TYPES
+    ),
+    functions = (
+        cell_at = CalcFunction(
+            algo_calc_cell_at,
+            1, CalcInterpreter.VARIADIC
+            ;
+            needs_context = true
+        ),
+    ),
+    inputs = (:area, :ndims, :seed),
+    arrays = (:size, :region_min),
+    chars = CELL_CODE_BY_CHAR
+)
 
 
 #################################
@@ -239,8 +396,11 @@ elseif s.ticking.cancel_algo
 elseif p < s.ticking.min_runtime_priority
     nothing
 else
-    put!(s.channel, p)
-    @bp_check(take!(s.channel) === 0, "You should write 0 in response to every tick")
+    # Other tasks may run on this thread during the handshake (see `with_outside_float_env()`).
+    with_outside_float_env() do
+        put!(s.channel, p)
+        @bp_check(take!(s.channel) === 0, "You should write 0 in response to every tick")
+    end
     nothing
 end
 
@@ -252,11 +412,14 @@ Also does some other bookkeeping like checking for algorithm cancellation.
 "
 function markov_opalgo_tick(s::AlgoState, tag::Symbol)
     if is_tagged_event_emitted(s.ticking, tag)
-        put!(s.channel, tag)
-        if tag == TAG_NEW_GRID
-            put!(s.channel, s.grid)
+        # Other tasks may run on this thread during the handshake (see `with_outside_float_env()`).
+        with_outside_float_env() do
+            put!(s.channel, tag)
+            if tag == TAG_NEW_GRID
+                put!(s.channel, s.grid)
+            end
+            @bp_check(take!(s.channel) === 0, "You should write 0 in response to every tick")
         end
-        @bp_check(take!(s.channel) === 0, "You should write 0 in response to every tick")
     end
     if s.ticking.cancel_algo
         throw(ErrorCancelAlgo())
@@ -300,6 +463,8 @@ function markov_opalgo_new_grid(new_state_setup_fn,
         end
 
         state.grid = new_grid
+        state.grid_area = length(new_grid)
+        state.region_min = ntuple(i -> 1, Val(NGrid))
         state.grid_generation += 1
         try
             # Replace each bias's state as soon as it's ready, so cleanup always sees the live one.
@@ -343,6 +508,10 @@ This is enforced already, but you should implement `markov_op_reallocates_grid()
 
 Note that `restore_view` is called even if the inner Ops throw,
   though the exception is rethrown afterward.
+
+`n_cells` is how many of the view's cells are actually being worked on (see `AlgoState.grid_area`),
+  if it's not all of them (e.g. a `@within_regions` region, whose bounding box also holds dummy cells).
+`region_min` is where that region's bounding box starts, *within the view* (see `AlgoState.region_min`).
 "
 function markov_opalgo_on_subgrid(to_do,
                                   algo::MarkovAlgorithm, algo_state::AlgoState,
@@ -352,6 +521,9 @@ function markov_opalgo_on_subgrid(to_do,
                                   outer_bias_states::Tuple,
                                   prepare_view = () -> nothing,
                                   restore_view = () -> nothing
+                                  ;
+                                  n_cells::Int = length(sub_grid),
+                                  region_min::NTuple{N, Int} = ntuple(i -> 1, Val(N))
                                  ) where {N}
     @markovjunior_assert(vsize(sub_grid) == size(area),
                          "sub_grid size is ", vsize(sub_grid), " but reported box is ", area)
@@ -377,9 +549,16 @@ function markov_opalgo_on_subgrid(to_do,
         a
     end
 
+    outer_view_id = algo_state.grid_view_id
+    outer_grid_area = algo_state.grid_area
+    outer_region_min = algo_state.region_min
     try
         algo_state.grid = sub_grid
         algo_state.scope_depth += 1
+        algo_state.next_grid_view_id += 1
+        algo_state.grid_view_id = algo_state.next_grid_view_id
+        algo_state.grid_area = n_cells
+        algo_state.region_min = region_min
 
         result::OpChangedGrid = try
             prepare_view()
@@ -402,6 +581,9 @@ function markov_opalgo_on_subgrid(to_do,
             restore_view()
 
             algo_state.scope_depth -= 1
+            algo_state.grid_view_id = outer_view_id
+            algo_state.grid_area = outer_grid_area
+            algo_state.region_min = outer_region_min
             algo_state.grid = outer_grid
 
             empty!(algo_state.bias_state_stack)
@@ -472,41 +654,47 @@ function markov_algo_run(algo::MarkovAlgorithm,
     rng::PRNG = (seeds isa Real) ? PRNG(seeds) : PRNG(seeds...)
     data_store = Dict{Symbol, Any}()
     return AlgoCommsChannel(0) do ch
-        initial_grid = markov_allocator_acquire_array(allocator, initial_size, UInt8)
-        if initial isa CellGrid
-            copyto!(initial_grid, initial)
-        else
-            fill!(initial_grid, algo.initial_fill)
-        end
-        algo_state = AlgoState(initial_grid, rng, allocator, data_store, ch, ticking, Any[ ], 0, 0)
-
-        try
-            @logic_logln "Starting algorithm of size " size(algo_state.grid)
-            @bp_check(take!(ch) === 0)
-            markov_opalgo_tick(algo_state, TAG_NEW_GRID)
-            markov_opalgo_tick(algo_state, TAG_ALGO_STARTING)
-
-            @logic_tab_in()
-            for op in algo.sequence
-                @logic_logln "Starting a top-level op..."
-                @logic_tab_in()
-                markov_algo_run(op, algo, algo_state, (), ())
-                @logic_tab_out()
-            end
-            @logic_logln "Finishing algorithm of size " size(algo_state.grid)
-            @logic_tab_out()
-            markov_opalgo_tick(algo_state, TAG_ALGO_COMPLETED)
-        catch e
-            if isa(e, ErrorCancelAlgo) || isa(e, InvalidStateException)
-                @logic_logln "User canceled algorithm!"
-                # If canceled cleanly (without closing the channel),
-                #   issue a 'Canceled' tagged event through the channel.
-                (e isa ErrorCancelAlgo) && isopen(ch) && markov_opalgo_tick(algo_state, TAG_ALGO_CANCELED)
+        # Run in the standard floating-point environment, even if other tasks on this thread change theirs.
+        with_standard_float_env() do
+            initial_grid = markov_allocator_acquire_array(allocator, initial_size, UInt8)
+            if initial isa CellGrid
+                copyto!(initial_grid, initial)
             else
-                rethrow()
+                fill!(initial_grid, algo.initial_fill)
             end
-        finally
-            markov_allocator_release_array(algo_state.allocator, algo_state.grid)
+            algo_state = AlgoState(initial_grid, rng, allocator,
+                                   rand(rng, 0:typemax(Int)), data_store,
+                                   ch, ticking,
+                                   Any[ ], 0, 0, 0, 0, length(initial_grid), ntuple(i -> 1, ndims(initial_grid)))
+
+            try
+                @logic_logln "Starting algorithm of size " size(algo_state.grid)
+                with_outside_float_env(() -> @bp_check(take!(ch) === 0))
+                markov_opalgo_tick(algo_state, TAG_NEW_GRID)
+                markov_opalgo_tick(algo_state, TAG_ALGO_STARTING)
+
+                @logic_tab_in()
+                for op in algo.sequence
+                    @logic_logln "Starting a top-level op..."
+                    @logic_tab_in()
+                    markov_algo_run(op, algo, algo_state, (), ())
+                    @logic_tab_out()
+                end
+                @logic_logln "Finishing algorithm of size " size(algo_state.grid)
+                @logic_tab_out()
+                markov_opalgo_tick(algo_state, TAG_ALGO_COMPLETED)
+            catch e
+                if isa(e, ErrorCancelAlgo) || isa(e, InvalidStateException)
+                    @logic_logln "User canceled algorithm!"
+                    # If canceled cleanly (without closing the channel),
+                    #   issue a 'Canceled' tagged event through the channel.
+                    (e isa ErrorCancelAlgo) && isopen(ch) && markov_opalgo_tick(algo_state, TAG_ALGO_CANCELED)
+                else
+                    rethrow()
+                end
+            finally
+                markov_allocator_release_array(algo_state.allocator, algo_state.grid)
+            end
         end
     end
 end
@@ -595,5 +783,3 @@ function markov_algo_complete(process_final_state,
 
     return nothing
 end
-
-markov_algo_to_string(a::MarkovAlgorithm) = dsl_format(a)

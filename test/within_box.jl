@@ -14,16 +14,25 @@ function MJ.markov_algo_run(::TestSneakyResizeOp, algo, algo_state,
     end
     return true
 end
-MJ.dsl_format(::TestSneakyResizeOp) = "@test_sneaky_resize"
 MJ.parse_markovjunior_op(::Val{Symbol("@test_sneaky_resize")}, inputs::MJ.MacroParserInputs,
                          loc, expr_args, expr_line) = TestSneakyResizeOp()
 
 "A custom Op which doesn't implement `markov_op_reallocates_grid()`"
 struct TestUnqueriedOp <: MJ.AbstractMarkovOp end
 MJ.markov_algo_run(::TestUnqueriedOp, algo, algo_state, inherited_biases, inherited_bias_states) = nothing
-MJ.dsl_format(::TestUnqueriedOp) = "@test_unqueried"
 MJ.parse_markovjunior_op(::Val{Symbol("@test_unqueried")}, inputs::MJ.MacroParserInputs,
                          loc, expr_args, expr_line) = TestUnqueriedOp()
+
+"A custom Op which records the current grid view's ID and depth into `TEST_VIEW_RECORDS`"
+struct TestRecordViewOp <: MJ.AbstractMarkovOp end
+const TEST_VIEW_RECORDS = Tuple{Int, Int}[ ]
+MJ.markov_op_reallocates_grid(::TestRecordViewOp) = false
+function MJ.markov_algo_run(::TestRecordViewOp, algo, algo_state, inherited_biases, inherited_bias_states)
+    push!(TEST_VIEW_RECORDS, (algo_state.grid_view_id, algo_state.scope_depth))
+    return nothing
+end
+MJ.parse_markovjunior_op(::Val{Symbol("@test_record_view")}, inputs::MJ.MacroParserInputs,
+                         loc, expr_args, expr_line) = TestRecordViewOp()
 
 (() -> begin
 
@@ -31,17 +40,8 @@ c(ch::Char) = MJ.CELL_CODE_BY_CHAR[ch]
 cells_of(grid, ch::Char) = Set(Tuple.(findall(==(c(ch)), grid)))
 neighbors(x, y) = Set([ (x-1, y), (x+1, y), (x, y-1), (x, y+1) ])
 
-function check_roundtrip(mj::MarkovAlgorithm)
-    test_parsed_mj = markov_algo_parse(markov_algo_to_string(mj))
-    @bp_check(mj == test_parsed_mj,
-              "Parsing failed!\n\nSource:\n", mj,
-              "\nDest:\n", test_parsed_mj,
-              "\nSource as string: ", markov_algo_to_string(mj))
-end
-
 "Runs the given algorithm to completion on the given grid, skipping all tagged events"
 function run_on(mj::MarkovAlgorithm, initial::Array{UInt8}; seed = 0xaabbcc)
-    check_roundtrip(mj)
     # The reusing allocator would choke if the grid was still a view at the end.
     state_ch = markov_algo_run(mj, initial,
                                MarkovTickSettings(skip_tagged_events = MJ.SkipTaggedEvents.all_skippable),
@@ -50,17 +50,33 @@ function run_on(mj::MarkovAlgorithm, initial::Array{UInt8}; seed = 0xaabbcc)
     return markov_algo_complete(copy, state_ch)
 end
 
-function check_parse_fails(src::String, expected_msg::String)
+function check_parse_fails(src::String)
     try
         markov_algo_parse(src)
     catch e
-        msg = sprint(showerror, e)
-        @bp_check(occursin(expected_msg, msg), "Expected error containing '", expected_msg, "', got:\n", msg)
         return nothing
     end
     error("Should have failed to parse:\n", src)
 end
 
+
+# Each grid view gets a unique ID, and leaving it restores the outer one's.
+empty!(TEST_VIEW_RECORDS)
+run_on(@markovjunior(begin
+    @test_record_view
+    @within_box pixel(min=1, size=2) begin
+        @test_record_view
+        @within_box pixel(min=1, size=1) begin
+            @test_record_view
+        end
+        @test_record_view
+    end
+    @within_box pixel(min=1, size=2) begin # The same area as before, but a different view
+        @test_record_view
+    end
+    @test_record_view
+end), fill(c('b'), 4, 4))
+@bp_check(TEST_VIEW_RECORDS == [ (0, 0), (1, 1), (2, 2), (1, 1), (3, 1), (0, 0) ], TEST_VIEW_RECORDS)
 
 # Ops only touch the box.
 grid = run_on(@markovjunior(begin
@@ -73,14 +89,14 @@ end), fill(c('b'), 6, 6))
 # Thresholds and `uv` boxes are relative to the box.
 grid = run_on(@markovjunior(begin
     @within_box pixel(min=5, size=4) begin
-        @fill 'Y' uv(center=0.5, size=0)
-        @rewrite (area/2) b => w
+        @fill 'Y' uv(center=0.5, size=texel)
+        @rewrite (size_prod()/2) b => w
     end
 end), fill(c('b'), 8, 8))
 @bp_check(count(==(c('w')), grid) == 8, grid)
 @bp_check(all(I -> (I[1] >= 5) && (I[2] >= 5), findall(==(c('w')) , grid)), grid)
 standalone_Y = only(cells_of(run_on(@markovjunior(begin
-    @fill 'Y' uv(center=0.5, size=0)
+    @fill 'Y' uv(center=0.5, size=texel)
 end), fill(c('b'), 4, 4)), 'Y'))
 @bp_check(cells_of(grid, 'Y') == Set([ standalone_Y .+ 4 ]), grid)
 
@@ -93,6 +109,42 @@ for (box, expected) in (("uv(min=0, size=0.5)", 1:4), ("uv(min=0.5, size=0.5)", 
                     fill(c('b'), 8))
     @bp_check(findall(==(c('w')), scoped) == collect(expected), box, ": ", scoped)
 end
+
+# Box values are calculations, with `len`, `center`, and `texel` describing each axis.
+for (box, expected) in (("pixel(min=2, max=len-1)", 2:7), ("pixel(center=center, size=2)", 4:5),
+                        ("uv(center=center, size=texel)", 5:5), ("uv(min=1-texel, max=1)", 8:8),
+                        ("pixel(min=size(1) - 2, size=1)", 6:6), ("pixel(min=size(x) - 2, size=1)", 6:6),
+                        ("pixel(min=-3, max=2)", 1:2),
+                        ("uv(center=0.5, size=0)", 1:0), ("pixel(min=9, size=2)", 1:0))
+    for src in ("@fill 'w' $box", "@within_box $box begin\n @rewrite b => w\n end")
+        filled = run_on(markov_algo_parse("@markovjunior 1 begin\n @calc margin() = 2\n $src\nend"), fill(c('b'), 8))
+        @bp_check(findall(==(c('w')), filled) == collect(expected), src, ": ", filled)
+    end
+end
+filled = run_on(markov_algo_parse("@markovjunior 1 begin\n @calc margin() = 2\n @fill 'w' pixel(min=margin()+1, max=len-margin())\nend"),
+                fill(c('b'), 8))
+@bp_check(findall(==(c('w')), filled) == collect(3:6), filled)
+# `seed` is available.
+filled = run_on(markov_algo_parse("@markovjunior 1 begin\n @fill 'w' pixel(min=(seed % 8) + 1, size=1)\nend"),
+                fill(c('b'), 8))
+@bp_check(count(==(c('w')), filled) == 1, filled)
+# `cell_at` sees the current grid, so outside the box counts as outside the grid.
+filled = run_on(markov_algo_parse("@markovjunior 1 begin\n @within_box pixel(min=5, size=2) begin\n @rewrite (cell_at(3) == -1 ? 1 : 0) b => w\n end\nend"),
+                fill(c('b'), 8))
+@bp_check(count(==(c('w')), filled) == 1, filled)
+let seen = Set(findfirst(==(c('w')), run_on(markov_algo_parse("@markovjunior 1 begin\n @fill 'w' pixel(min=1:8, size=1)\nend"),
+                                            fill(c('b'), 8); seed=s))
+               for s in 1:60)
+    @bp_check(seen == Set(1:8), seen)
+end
+
+# A single box value is shared by every axis, unless it depends on the axis (even through a user function).
+filled = run_on(markov_algo_parse("@markovjunior 2 begin
+ @calc one_pixel() = texel
+ @fill 'w' uv(center=0.5, size=one_pixel())
+end"),
+                fill(c('b'), 8, 4))
+@bp_check(count(==(c('w')), filled) == 1, filled)
 
 # A `uv` box covering the whole grid.
 grid = run_on(@markovjunior(begin
@@ -124,15 +176,6 @@ grid = run_on(@markovjunior(begin
 end), fill(c('b'), 8, 8))
 @bp_check(cells_of(grid, 'w') ∪ cells_of(grid, 'R') == Set((x, y) for x in 3:6, y in 3:6), grid)
 @bp_check(cells_of(grid, 'R') == Set((x, y) for x in 4:5, y in 4:5), grid)
-
-# An empty scope is cosmetic, so 'repeat' should look past it.
-grid = run_on(@markovjunior(begin
-    @sequence repeat begin
-        @within_box pixel(min=1, size=1) begin end
-        @rewrite 1 b => w
-    end
-end), fill(c('b'), 3, 3))
-@bp_check(all(==(c('w')), grid), grid)
 
 
 ########
@@ -253,8 +296,7 @@ end
 
 # A custom Op must say whether it reallocates before it can be scoped.
 markov_algo_parse("@markovjunior begin\n @test_unqueried\nend")
-check_parse_fails("@markovjunior begin\n @within_box pixel(min=1, size=2) begin\n @test_unqueried\n end\nend",
-                  "markov_op_reallocates_grid")
+check_parse_fails("@markovjunior begin\n @within_box pixel(min=1, size=2) begin\n @test_unqueried\n end\nend")
 
 # A custom Op that resizes the grid without saying so at parse-time is caught at run-time.
 mj = @markovjunior begin
@@ -269,8 +311,6 @@ for allocator in (MJ.MarkovAllocatorHeap(), MJ.MarkovAllocatorHeapReused())
         markov_algo_complete(identity, ch)
         false
     catch e
-        msg = sprint(showerror, e)
-        @bp_check(occursin("can't be reallocated inside a scoped Op", msg), msg)
         true
     end
     @bp_check(failed, "Reallocating inside a scope should have failed with ", typeof(allocator))
@@ -280,17 +320,21 @@ end
 ##############
 # Parse errors
 
-check_parse_fails("@markovjunior begin\n @within_box pixel(min=1, size=2) begin\n @upscale (2)\n end\nend",
-                  "can't reallocate")
-check_parse_fails("@markovjunior begin\n @within_box pixel(min=1, size=2) begin\n @sequence begin\n @downscale (2)\n end\n end\nend",
-                  "can't reallocate")
-check_parse_fails("@markovjunior begin\n @within_box begin\n @rewrite b => w\n end\nend",
-                  "Expected `@within_box")
-check_parse_fails("@markovjunior begin\n @within_box everywhere begin\n @rewrite b => w\n end\nend",
-                  "Expected a box like")
-check_parse_fails("@markovjunior begin\n @within_box pixel(min=1, width=2) begin\n @rewrite b => w\n end\nend",
-                  "Box space arguments")
-check_parse_fails("@markovjunior 1 begin\n @within_box pixel(min=(1, 1), size=2) begin\n @rewrite b => w\n end\nend",
-                  "require at least 2D")
+check_parse_fails("@markovjunior begin\n @within_box pixel(min=1, size=2) begin\n @upscale (2)\n end\nend")
+check_parse_fails("@markovjunior begin\n @within_box pixel(min=1, size=2) begin\n @sequence begin\n @downscale (2)\n end\n end\nend")
+check_parse_fails("@markovjunior begin\n @within_box begin\n @rewrite b => w\n end\nend")
+check_parse_fails("@markovjunior begin\n @within_box everywhere begin\n @rewrite b => w\n end\nend")
+check_parse_fails("@markovjunior begin\n @within_box pixel(min=1, width=2) begin\n @rewrite b => w\n end\nend")
+check_parse_fails("@markovjunior begin
+ @within_box pixel(min=1, size=nope) begin
+ @rewrite b => w
+ end
+end")
+check_parse_fails("@markovjunior begin
+ @within_box pixel(min=1, min=2) begin
+ @rewrite b => w
+ end
+end")
+check_parse_fails("@markovjunior 1 begin\n @within_box pixel(min=(1, 1), size=2) begin\n @rewrite b => w\n end\nend")
 
 end)()

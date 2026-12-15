@@ -60,7 +60,7 @@ function test_compare(a::MJ.MarkovOpSequence, b::MJ.MarkovOpSequence, tab::Strin
         println(tab, "A has ", length(a.ops), " inner ops, but B has ", length(b.ops), "!")
     else
         for (oa, ob, i) in zip(a.ops, b.ops, 1:length(a.ops))
-            println(tab, "Op ", i, ", ", MJ.dsl_format(oa), "   (", MJ.dsl_format(ob), ")")
+            println(tab, "Op ", i, ", ", nameof(typeof(oa)), "   (", nameof(typeof(ob)), ")")
             test_compare(oa, ob, "$tab\t")
         end
         if a.ops != b.ops
@@ -96,7 +96,7 @@ function test_compare(a::MJ.MarkovOpRewrite, b::MJ.MarkovOpRewrite, tab::String)
         println(tab, "A has ", length(a.rules), " rules while B has ", length(b.rules), "!")
     else
         for (ra, rb, i) in zip(a.rules, b.rules, 1:length(a.rules))
-            println(tab, "Rule ", i, ", ", MJ.dsl_format(ra), "    (", MJ.dsl_format(rb), ")")
+            println(tab, "Rule ", i, ", ", nameof(typeof(ra)), "    (", nameof(typeof(rb)), ")")
             if typeof(ra).name != typeof(rb).name
                 println(tab, "\tA is ", typeof(ra).name, " while B is ", typeof(rb).name, "!")
                 return nothing
@@ -216,7 +216,6 @@ function test_compare(a::MJ.AbstractMarkovBias, b::MJ.AbstractMarkovBias, tab::S
     if typeof(a) != typeof(b)
         println(tab, "Mismatched/Unsupported types! A is ", typeof(a), " while B is ", typeof(b))
     else
-        println(tab, "A \"", MJ.dsl_format(a), "\"   vs B \"", MJ.dsl_format(b), "\"")
         for p_name in propertynames(a)
             p_a = getproperty(a, p_name)
             p_b = getproperty(b, p_name)
@@ -234,6 +233,17 @@ end
 
 
 DEFAULT_PRIORITY = MJ.MarkovRewritePriority_Everything()
+"An expected threshold, which compares equal to a parsed one with the same source"
+TH(expr) = MJ.Threshold(MJ.CalcInterpreter.calc_compile(expr, MJ.THRESHOLD_CALC_ENV))
+"An expected `@fill` box, written as two `name => value` pairs (values may be tuples, for lists)"
+function BOX(space::Symbol, a::Pair, b::Pair)
+    compile(v) = MJ.CalcInterpreter.calc_compile(v, MJ.CALC_BOX_ENV)
+    values(v) = (v isa Tuple) ? (MJ.CalcProgram[ compile(x) for x in v ], true) : (MJ.CalcProgram[ compile(v) ], false)
+    # The names are always in the canonical order.
+    (a, b) = (findfirst(==(a[1]), MJ.CALC_BOX_ARG_NAMES) < findfirst(==(b[1]), MJ.CALC_BOX_ARG_NAMES)) ? (a, b) : (b, a)
+    (va, vb) = (values(a[2]), values(b[2]))
+    return MJ.CalcBox(MJ.DrawBoxSpace.from(space), (a[1], b[1]), (va[1], vb[1]), (va[2], vb[2]), (false, false))
+end
 
 BIG_TEST = @markovjunior 4 'R' begin
     @pragma Hi 1 3 22
@@ -243,23 +253,23 @@ BIG_TEST = @markovjunior 4 'R' begin
     @rewrite R => G
     @rewrite RGB => bgw
     @rewrite 3 R => G
-    @rewrite (area/2) R => _
-    @rewrite (area*2) _ => R
+    @rewrite (size_prod()/2) R => _
+    @rewrite (size_prod()*2) _ => R
     @rewrite RGB => [2]_[1]
 
     # Next op is 7
-    @rewrite (1.5*area)    R[Gw]B  => b[MR]{wgb}
-    @rewrite (length/2.0)  ___     => [1][3][2]  *2
-    @rewrite (length*3.0)  [Rw][G] => {wgb}[M]   /1.5
+    @rewrite (1.5*size_prod())    R[Gw]B  => b[MR]{wgb}
+    @rewrite (size_average()/2.0)  ___     => [1][3][2]  *2
+    @rewrite (size_average()*3.0)  [Rw][G] => {wgb}[M]   /1.5
 
     # Next op is 10
-    @rewrite (4.0*length)  R=>G  %0.1       \[ +w ] #NOTE: symmetry should be ignored by parser because the rule is a single pixel
+    @rewrite (4.0*size_average())  R=>G  %0.1       \[ +w ] #NOTE: symmetry should be ignored by parser because the rule is a single pixel
     @rewrite (2:10)        R=>G  %0.2  *3.5
     @rewrite               R=>G  %0.3  /4.1
 
     # Next op is 13
-    @rewrite ((area*4.2):(0.5*length)) RM=>GT  \[ x ]
-    @rewrite (8:(area/4.2))            RM=>GT  \[ +(1) ]
+    @rewrite ((size_prod()*4.2):(0.5*size_average())) RM=>GT  \[ x ]
+    @rewrite (8:(size_prod()/4.2))            RM=>GT  \[ +(1) ]
     @rewrite                           RgR=>GMG                   temperature(0.2)
     @rewrite                           RgR=>G[1]G  \[ x, -(2), 4... ] temperature(0.1)
 
@@ -281,7 +291,7 @@ BIG_TEST = @markovjunior 4 'R' begin
 
     # Next op is 23
     @sequence @rewrite(10, R=>b)
-    @sequence (area/2) @rewrite(10, R=>R) begin
+    @sequence (size_prod()/2) @rewrite(10, R=>R) begin
         temperature(11.2)
     end
     @sequence begin
@@ -400,7 +410,7 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
                     MJ.GridDir[ MJ.GridDir(1, 1) ], nothing
                 )
             ),
-            3,
+            TH(3),
             ()
         ),
         MJ.MarkovOpRewrite(
@@ -414,7 +424,7 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
                     MJ.GridDir[ MJ.GridDir(1, 1) ], nothing
                 )
             ),
-            MJ.ThresholdByArea(0.5f0),
+            TH(:(size_prod()/2)),
             ()
         ),
         MJ.MarkovOpRewrite(
@@ -428,7 +438,7 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
                     MJ.GridDir[ MJ.GridDir(1, 1) ], nothing
                 )
             ),
-            MJ.ThresholdByArea(2.0f0),
+            TH(:(size_prod()*2)),
             ()
         ),
         MJ.MarkovOpRewrite(
@@ -471,7 +481,7 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
                     MJ.GridDir[ ], 1
                 )
             ),
-            MJ.ThresholdByArea(1.5f0),
+            TH(:(1.5*size_prod())),
             ()
         ),
         MJ.MarkovOpRewrite(
@@ -487,7 +497,7 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
                     MJ.GridDir[ ], 1
                 )
             ),
-            MJ.ThresholdByLength(0.5f0),
+            TH(:(size_average()/2.0)),
             ()
         ),
         MJ.MarkovOpRewrite(
@@ -510,7 +520,7 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
                     MJ.GridDir[ ], 1
                 )
             ),
-            MJ.ThresholdByLength(3.0f0),
+            TH(:(size_average()*3.0)),
             ()
         ),
 
@@ -526,7 +536,7 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
                     MJ.GridDir[ MJ.GridDir(1, 1) ], nothing
                 )
             ),
-            MJ.ThresholdByLength(4.0f0),
+            TH(:(4.0*size_average())),
             ()
         ),
         MJ.MarkovOpRewrite(
@@ -540,7 +550,7 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
                     MJ.GridDir[ MJ.GridDir(1, 1) ], nothing
                 )
             ),
-            MJ.ThresholdRange(2, 10),
+            TH(:(2:10)),
             ()
         ),
         MJ.MarkovOpRewrite(
@@ -571,10 +581,7 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
                     [ MJ.GridDir(1, -1), MJ.GridDir(1, 1) ], nothing
                 )
             ),
-            MJ.ThresholdRange(
-                MJ.ThresholdByArea(4.2f0),
-                MJ.ThresholdByLength(0.5f0)
-            ),
+            TH(:((size_prod()*4.2):(0.5*size_average()))),
             ()
         ),
         MJ.MarkovOpRewrite(
@@ -589,10 +596,7 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
                     [ MJ.GridDir(1, 1) ], nothing
                 )
             ),
-            MJ.ThresholdRange(
-                8,
-                MJ.ThresholdByArea(convert(Float32, 1/4.2))
-            ),
+            TH(:(8:(size_prod()/4.2))),
             ()
         ),
         MJ.MarkovOpRewrite(
@@ -672,39 +676,29 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
         # Next op is 18
         MJ.MarkovOpDrawBox(
             CELL_CODE['R'],
-            MJ.DrawBoxSpace.uv,
-            true,
-            Box1Df(min=Vec(0), size=Vec(0.2)),
+            BOX(:uv, :min => 0, :size => 0.2),
             nothing, nothing
         ),
         MJ.MarkovOpDrawBox(
             CELL_CODE['b'],
-            MJ.DrawBoxSpace.uv,
-            true,
-            Box1Df(size=Vec(1), center=Vec(0)),
+            BOX(:uv, :size => 1, :center => 0),
             nothing, 0.2f0
         ),
         MJ.MarkovOpDrawBox(
             CELL_CODE['w'],
-            MJ.DrawBoxSpace.uv,
-            false,
-            Box2Df(size=Vec(0.1f0, 0.5f0), max=Vec(1.0f0, 1.0f0)),
+            BOX(:uv, :size => (0.1, 0.5), :max => 1),
             (Val(:whitelist), MJ.CellTypeSet("R")),
             nothing
         ),
         MJ.MarkovOpDrawBox(
             CELL_CODE['M'],
-            MJ.DrawBoxSpace.pixel,
-            true,
-            Box1Di(min=Vec(1), max=Vec(5)),
+            BOX(:pixel, :min => 1, :max => 5),
             (Val(:blacklist), MJ.CellTypeSet("wgb")),
             (0.1f0, 0.9f0)
         ),
         MJ.MarkovOpDrawBox(
             CELL_CODE['w'],
-            MJ.DrawBoxSpace.uv,
-            true,
-            Box1Df(min=Vec(0), max=Vec(1)),
+            BOX(:uv, :min => 0, :max => 1),
             (Val(:whitelist), MJ.CellTypeSet("gbw")),
             nothing
         ),
@@ -723,7 +717,7 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
                             MJ.GridDir[ MJ.GridDir(1, 1) ], nothing
                         )
                     ),
-                    10,
+                    TH(10),
                     ()
                 )
             ],
@@ -743,11 +737,11 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
                             MJ.GridDir[ MJ.GridDir(1, 1) ], nothing
                         )
                     ),
-                    10,
+                    TH(10),
                     ()
                 )
             ],
-            MJ.ThresholdByArea(0.5f0),
+            TH(:(size_prod()/2)),
             tuple(
                 MJ.MarkovBiasTemperature(convert(Float32, 11.2))
             )
@@ -1086,18 +1080,5 @@ BIG_TEST_ANSWER = MJ.MarkovAlgorithm(
           test_compare(BIG_TEST, BIG_TEST_ANSWER),
           "INVALID result from `@markovjunior`! ",
             "Detailed printout is above this line -- A is the actual, B is the expected")
-
-# Test dsl_format() by executing it, parsing the result, and comparing them again.
-BIG_TEST_2 = markov_algo_parse(MJ.dsl_format(BIG_TEST))
-@bp_check(BIG_TEST_2 == BIG_TEST_ANSWER,
-          test_compare(BIG_TEST_2, BIG_TEST_ANSWER),
-          "INCORRECT result from `dsl_format()`! ",
-            "Detailed printout is above this line -- A is parsed from `dsl_format()`, B is the expected")
-
-# A == B and B == C; do a sanity-check by comparing A == C.
-@bp_check(BIG_TEST == BIG_TEST_2,
-          test_compare(BIG_TEST, BIG_TEST_2),
-          "SANITY FAIL! Transitive equality seems to be broken (a==b and b==c, but a!=b). ",
-            "Detailed comparison printout is above this line -- A is from `@markovjunior` and B is parsed from `dsl_format()`")
 
 end)()

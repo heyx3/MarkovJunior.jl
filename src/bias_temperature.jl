@@ -11,8 +11,6 @@ markov_bias_calculate(t::MarkovBiasTemperature, ::Nothing,
                       ::CellArea{N}
                      ) where {N} = rand(algo_state.rng, Float32) * t.amount
 
-dsl_format(b::MarkovBiasTemperature) = "temperature($(b.amount))"
-
 function parse_markovjunior_bias(::Val{:temperature}, inputs::MacroParserInputs,
                                  loc::LineNumberNode, args
                                 )::MarkovBiasTemperature

@@ -21,7 +21,7 @@ function markov_algo_run(sequence::MarkovOpSequence{NSelfBiases},
     elseif sequence.threshold isa SequenceRepeatModeTag
         sequence.threshold
     elseif sequence.threshold isa Threshold
-        get_threshold(sequence.threshold, grid, algo_state.rng)
+        get_threshold(sequence.threshold, AlgoCalcInputs(algo, algo_state, grid))
     else
         error("Unhandled: ", typeof(sequence.threshold))
     end
@@ -90,37 +90,20 @@ end
 
 markov_op_reallocates_grid(s::MarkovOpSequence) = any(markov_op_reallocates_grid, s.ops)
 
-dsl_format(s::MarkovOpSequence) = string(
-    "@sequence ",
-    if isnothing(s.threshold)
-        ""
-    elseif s.threshold isa SequenceRepeatModeTag
-        "repeat"
-    elseif s.threshold isa Threshold
-        dsl_format(s.threshold)
-    else
-        error("Unhandled: ", typeof(s.threshold))
-    end,
-     " ",
-    "begin\n    ",
-    iter_join(
-        Iterators.map(dsl_format, s.ops),
-        "\n    "
-    )...,
-    "\nend begin\n    ",
-    iter_join(
-        Iterators.map(dsl_format, s.biases),
-        "\n    "
-    )...,
-    "\nend"
-)
 
+"
+Parses a block of Ops (or a lone inline Op).
+Used by `@sequence`, and anyone else who wants to define nested Ops.
+
+Introduces its own inner scope for `@calc` statements,
+  and throws a parse error if those are the only thing in the block.
+"
 function parse_markovjunior_sequence_main_block(expr, src,
                                                 inputs::MacroParserInputs,
                                                )::Vector{AbstractMarkovOp}
-    function process_op(o_expr, i::Optional{Int})
+    function process_op(o_expr, inner_src, i::Optional{Int})
         if !Base.isexpr(o_expr, :macrocall)
-            raise_parse_error(src, inputs, "Operation isn't a macro-call: `", o_expr, "`")
+            raise_parse_error(inner_src, inputs, "Operation isn't a macro-call: `", o_expr, "`")
         end
         (o_name, o_src, o_args...) = o_expr.args
 
@@ -129,24 +112,20 @@ function parse_markovjunior_sequence_main_block(expr, src,
         end
     end
 
-    if Base.isexpr(expr, :macrocall)
-        return AbstractMarkovOp[ process_op(expr, nothing) ]
-    elseif Base.isexpr(expr, :block)
-        line_idx = Ref(1)
-        output = AbstractMarkovOp[ ]
-        parse_markovjunior_block(expr.args) do inner_src, line
-            push!(output, process_op(line, line_idx[]))
-            line_idx[] += 1
-        end
-        return output
+    # For simplicity, make the expr always a block.
+    if !Base.isexpr(expr, :block)
+        expr = Expr(:block, src, expr)
+    end
+
+    # Parse the Ops (and @calc statements, etc).
+    output = AbstractMarkovOp[ ]
+    parse_markovjunior_scope(inputs, expr.args) do inner_src, line
+        push!(output, process_op(line, inner_src, length(output)+1))
+    end
+    if isempty(output)
+        raise_parse_error(src, inputs, "This block has no Ops")
     else
-        raise_parse_error(src, inputs,
-                       "Expected a block of operations; got `",
-                       if expr isa Expr
-                           tuple("`", expr.head, "` expression")
-                       else
-                           tuple(typeof(expr))
-                       end...)
+        return output
     end
 end
 
@@ -155,11 +134,12 @@ function parse_markovjunior_op(::Val{Symbol("@sequence")}, inputs::MacroParserIn
     (i_threshold, i_ops, i_bias) = if length(expr_args) == 3
         (1, 2, 3)
     elseif length(expr_args) == 2
-        if check_markovjunior_threshold_appearance(expr_args[1]) || (expr_args[1] == :repeat)
-            ( 1, 2, nothing)
-        else
-            (nothing, 1, 2)
-        end
+        # Thresholds can be any calculation, so check whether the first argument is clearly the Ops instead:
+        #   a single Op or a block of them.
+        # A threshold wrapped in `threshold(...)` skips the guessing.
+        first_is_ops = isnothing(unwrap_markovjunior_threshold(expr_args[1])) &&
+                       Base.isexpr(expr_args[1], (:macrocall, :block))
+        first_is_ops ? (nothing, 1, 2) : (1, 2, nothing)
     elseif length(expr_args) == 1
         (nothing, 1, nothing)
     else
