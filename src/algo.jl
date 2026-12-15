@@ -783,5 +783,3 @@ function markov_algo_complete(process_final_state,
 
     return nothing
 end
-
-markov_algo_to_string(a::MarkovAlgorithm) = dsl_format(a)

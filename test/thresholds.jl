@@ -4,9 +4,6 @@
 
 "Runs the algorithm on a 1D grid of black cells, returning how many became white"
 function count_white(mj::MarkovAlgorithm; len = 20, seed = 0x1234)
-    # Thresholds always print as `threshold(...)`, and must survive the round-trip.
-    @bp_check(markov_algo_parse(markov_algo_to_string(mj)) == mj,
-              "Round-trip failed:\n", markov_algo_to_string(mj))
     state_ch = markov_algo_run(mj, fill(MJ.CELL_CODE_BY_CHAR['b'], len),
                                MarkovTickSettings(skip_tagged_events = MJ.SkipTaggedEvents.all_skippable),
                                seeds=seed)

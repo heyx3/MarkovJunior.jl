@@ -40,15 +40,6 @@ Every Op must implement this; there's deliberately no default.
 "
 markov_op_reallocates_grid(op::AbstractMarkovOp)::Bool = throw(MethodError(markov_op_reallocates_grid, (op, )))
 
-"
-Gathers every calculator expression (`CalcProgram`) that goes into an Op.
-When converting an algorithm back into a string, all used `@calc` expressions are explicitly redefined
-   above each Op, to ensure behavior is unchanged from the original.
-
-By default an empty tuple is returned (no calculations).
-"
-markov_op_calcs(op::AbstractMarkovOp) = ()
-
 
 ##  Biases  ##
 
@@ -107,20 +98,8 @@ function markov_bias_calculate(bias::AbstractMarkovBias, bias_state,
     )))
 end
 
-"
-Gathers every calculator expression (`CalcProgram`) that goes into a Bias.
-When converting an algorithm back into a string, all used `@calc` expressions are explicitly redefined
-   above each Op, to ensure behavior is unchanged from the original.
-
-By default an empty tuple is returned (no calculations).
-"
-markov_bias_calcs(bias::AbstractMarkovBias) = ()
-
 
 ##  Bias helpers for Ops  ##
-
-"Iterator over every calculator expression in the given group of biases"
-markov_biases_calcs(biases) = Iterators.flatten(markov_bias_calcs(bias) for bias in biases)
 
 "
 A scoped helper that initializes some new biases on top of the existing ones,

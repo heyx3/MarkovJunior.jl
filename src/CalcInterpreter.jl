@@ -55,9 +55,9 @@ using ..DeterministicMath
 
 export CalcValue, CalcError,
        CalcFunction, CalcEnvironment, CalcProgram,
-       CalcMacro, CalcDefs, calc_macro_parse, calc_macro_expr,
+       CalcMacro, CalcDefs, calc_macro_parse,
        calc_compile, calc_evaluate, calc_evaluate_each, calc_throw,
-       calc_is_constant, calc_constant_value, calc_mentions, calc_used_defs,
+       calc_is_constant, calc_constant_value, calc_mentions,
        CalcPrecompiled, calc_precompile
 
 
@@ -322,10 +322,6 @@ function calc_macro_parse(def)::Pair{Symbol, CalcMacro}
     return nameExpr => CalcMacro(collect(Symbol, paramExprs), normalize_expr(bodyExpr))
 end
 
-"Gets the source of a user function's definition, which `calc_macro_parse()` turns back into the same macro"
-calc_macro_expr(name::Symbol, macro_def::CalcMacro)::Expr =
-    Expr(:(=), Expr(:call, name, macro_def.params...), macro_def.body)
-
 
 #################
 #  Environment
@@ -520,10 +516,8 @@ struct CalcProgram
     array_names::Vector{Symbol}
     n_param_slots::Int
 
-    # The user functions it calls (directly or not), in the order they were defined,
-    #   along with their indices in the definitions it was compiled with.
+    # The user functions it calls (directly or not), in the order they were defined.
     used_defs::Vector{Pair{Symbol, CalcMacro}}
-    used_def_indices::Vector{Int}
 end
 
 # Programs are compared by their source and the user functions they call;
@@ -531,7 +525,7 @@ end
 Base.:(==)(a::CalcProgram, b::CalcProgram) = (a.expr == b.expr) && (a.used_defs == b.used_defs)
 Base.hash(program::CalcProgram, h::UInt) = hash(program.used_defs, hash(program.expr, hash(CalcProgram, h)))
 # `show_unquoted()` prints source code, even for a bare literal (e.g. a `Char` keeps its quotes).
-# Note that the user functions it calls aren't printed (see `calc_used_defs()`).
+# Note that the user functions it calls aren't printed.
 Base.print(io::IO, program::CalcProgram) = Base.show_unquoted(io, program.expr)
 Base.show(io::IO, program::CalcProgram) = print(io, "CalcProgram(`", program, "`)")
 
@@ -550,23 +544,6 @@ Note that branches which were folded away while compiling don't count.
 "
 calc_mentions(program::CalcProgram, names)::Bool =
     any(in(names), program.input_names) || any(in(names), program.array_names)
-
-"
-Gets the user functions which the given calculations call (directly or not), in the order they were defined,
-  e.g. to print them alongside the calculations.
-The calculations must have been compiled with the same definitions, or with prefixes of the same definitions.
-They may be `CalcProgram`s or `CalcPrecompiled`s.
-"
-function calc_used_defs(calculations)::Vector{Pair{Symbol, CalcMacro}}
-    defs_by_index = Dict{Int, Pair{Symbol, CalcMacro}}()
-    for calculation in calculations
-        program = calc_program(calculation)
-        for (def_index, def) in zip(program.used_def_indices, program.used_defs)
-            defs_by_index[def_index] = def
-        end
-    end
-    return Pair{Symbol, CalcMacro}[ defs_by_index[def_index] for def_index in sort!(collect(keys(defs_by_index))) ]
-end
 
 
 ###############
@@ -619,9 +596,8 @@ function calc_compile(expr, env::CalcEnvironment = CalcEnvironment(), defs::Calc
                             Dict{Int, Tuple{Int, CalcNode}}(), 0)
     root = compile_node(compiler, expr)
 
-    used_def_indices = sort!(collect(keys(compiler.compiled_defs)))
     return CalcProgram(expr, root, compiler.input_names, compiler.array_names, compiler.n_param_slots,
-                       Pair{Symbol, CalcMacro}[ defs[def_index] for def_index in used_def_indices ], used_def_indices)
+                       Pair{Symbol, CalcMacro}[ defs[def_index] for def_index in sort!(collect(keys(compiler.compiled_defs))) ])
 end
 
 "
@@ -1546,8 +1522,6 @@ call_error_handler(on_error, calculation, msg::String)::CalcValue = to_calc_valu
              calc_macro_parse("half(v) = half(v) + half(1:2)") ]
     program = calc_compile(:( half(x) * k() ), defs_env, defs)
     calc_evaluate(program, Random.Xoshiro(1), (x = 3, a = (1, 2, 3)))
-    string(calc_macro_expr(defs[1]...))
-    calc_used_defs((program, ))
     precompiled = calc_precompile(program)
     emit_precompiled(typeof(precompiled).parameters[1], Symbol[ :x, :a ])
     calc_evaluate(calc_precompile(calc_compile(:( x * 2 ), env)), Random.Xoshiro(1), (x = 3.0, ))

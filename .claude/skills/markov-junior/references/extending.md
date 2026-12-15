@@ -9,7 +9,7 @@ this file only covers what no single file tells you.
 
 | Subsystem | Start reading at |
 |---|---|
-| DSL parser, `@calc` definitions, `dsl_format` | `src/dsl.jl` |
+| DSL parser, `@calc` definitions | `src/dsl.jl` |
 | `AlgoState`, `markov_algo_*`, scoping helpers (`markov_opalgo_*`) | `src/algo.jl` |
 | Op / Bias interfaces, `markov_opbias_*` helpers | `src/algo_interfaces.jl` |
 | One Op each | `src/op_<name>.jl` (`@grammar` is the sub-module `OpGrammar`) |
@@ -36,10 +36,7 @@ Contracts shared by `@within_box`, `@within_regions` and `@grammar`'s Op leaves,
 
 **Calculator environments:** build one with `CalcEnvironment(ALGO_CALC_ENV; ...)`, and compile with `parse_markovjunior_calc()` so the
 visible `@calc` definitions get inlined. An Op parsing its own nested block must do so within `with_calc_inner_stack()`
-(the sequence parsers already do), and should implement `markov_op_calcs()` so `dsl_format` can write the `@calc`
-definitions its calculations need; nested blocks of Ops are formatted with `dsl_format_ops_lines()`.
-A bias with calculations implements `markov_bias_calcs()`, and every Op that writes biases includes them in its
-`markov_op_calcs()` via `markov_biases_calcs()`.
+(the sequence parsers already do).
 
 ## Conventions
 
@@ -151,8 +148,7 @@ Gated on `MarkovJunior.log_logic()`, which defaults to `false`. Redefine it to `
 
 ## Parsing
 
-Extensions parse from a Julia AST and stringify back; cosmetic details (comments, whitespace) need not
-survive. The AST must be *parseable* Julia, not necessarily *valid* Julia. Use *MacroTools.jl*'s
+Extensions parse from a Julia AST. The AST must be *parseable* Julia, not necessarily *valid* Julia. Use *MacroTools.jl*'s
 `@capture` for anything non-trivial.
 
 Two helpers give you a DSL-level stack trace, using the `loc` and `inputs` params passed into your
@@ -173,7 +169,7 @@ The raw trace lives in `inputs.op_stack_trace::Stack{Any}`.
    `markov_opalgo_new_grid`; Ops containing Ops return `any(markov_op_reallocates_grid, inner_ops)`.
    Ops that run other Ops inside part of the grid should use `markov_opalgo_on_subgrid` (algo.jl),
    whose lambda `(inner_biases, inner_bias_states) -> OpChangedGrid` runs the inner Ops itself.
-4. Implement `dsl_format` and `parse_markovjunior_op`.
+4. Implement `parse_markovjunior_op`.
 
 ```julia
 const MJ = MarkovJunior
@@ -240,11 +236,6 @@ Parsing side, for an Op whose syntax is `@my_op (a, b) c...`:
 ```julia
 using MacroTools
 
-MJ.dsl_format(op::MyCustomOp) = let a = op.a, b = op.b,
-                                    cs = join(("($c)" for c in op.c), " ")
-    "@my_op ($a, $b) $cs"
-end
-
 function MJ.parse_markovjunior_op(::Val{Symbol("@my_op")}, inputs::MJ.MacroParserInputs,
                                   loc::LineNumberNode, expr_args, full_line::Expr)
     if length(expr_args) < 1
@@ -284,7 +275,7 @@ Implement, in this order:
 3. `markov_bias_calculate` — the bias for a candidate change.
    Must be a **non-negative number**, or `nothing` to forbid the change outright.
 4. `markov_bias_cleanup` — release allocations.
-5. `dsl_format` / `parse_markovjunior_bias`.
+5. `parse_markovjunior_bias`.
 6. `markov_bias_validate` — constrain where/how it may be used (e.g. "only one at a time");
    see its doc-string.
 
@@ -294,7 +285,7 @@ Priorities pick which *rule* a `@rewrite` focuses on; they live inside one Op an
 than per-application. Syntax: `PRIORITIZE(name, args...)`.
 
 1. Define a struct `<: AbstractMarkovRewritePriority`.
-2. `dsl_format` and `parse_markovjunior_rewrite_priority`.
+2. `parse_markovjunior_rewrite_priority`.
 3. `pick_rule_using_rewrite_priority` for the logic.
 
 Returning an invalid rule index, or a rule that matches nowhere, ends the `@rewrite` immediately.

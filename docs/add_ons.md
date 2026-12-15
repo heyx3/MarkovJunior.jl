@@ -269,17 +269,12 @@ If your Op runs other Ops which might reallocate the grid, bias states may be re
   like `@sequence` does.
 Scoped Ops never replace the outer bias states, so Ops running inside one don't need to worry about it.
 
-Lastly, implement parsing and string-ification.
+Lastly, implement parsing.
 
 ````julia
 using MacroTools # Very helpful to parse Julia expressions, using @capture
 
 # Suppose your Op's syntax is `@my_op (a, b) c...`
-MJ.dsl_format(op::MyCustomOp) = let a = op.a,
-                                    b = op.b,
-                                    cs = join(("($c)" for c in op.c), " ")
-    "@my_op ($a, $b) $cs"
-end
 function MJ.parse_markovjunior_op(::Val{Symbol("@my_op")}, inputs::MJ.MacroParserInputs,
                                   loc::LineNumberNode,
                                   expr_args,
@@ -307,12 +302,9 @@ end
 ````
 
 If your Op uses calculator expressions, compile them while parsing with `parse_markovjunior_calc()`.
-For stringification, implement `markov_op_calcs()` to provide all your `CalcProgram` instances;
-  they are used to write any `@calc` definitions you may need.
 
 If your Op contains a block of other Ops, parse it with `parse_markovjunior_sequence_main_block()`
   (which also adds an inner scope for `@calc` statements).
-Stringify such a block with `dsl_format_ops_lines()`.
 
 Now you can use this new Op in your algorithms!
 
@@ -337,11 +329,10 @@ The workflow for new Biases is more complicated than new Ops:
   `for_each_cell(area) do local_idx, cell ... end` visits the cells of any of them.
   There's no default, so your bias only works with the kinds of areas you implement.
 4. "Cleanup" the Bias's allocations: `markov_bias_cleanup`
-5. Convert the Bias to and from a DSL string: `dsl_format`, `parse_markovjunior_bias`
+5. Parse the Bias from the DSL: `parse_markovjunior_bias`
   The DSL syntax for a bias is a function call (`my_bias(a, b/c)`),
   compared to a macro for Ops (`@my_op a b/c`).
-  If it uses calculator expressions, compile them with `parse_markovjunior_calc()`
-    and return them from `markov_bias_calcs()`, so the `@calc` definitions they need get written too.
+  If it uses calculator expressions, compile them with `parse_markovjunior_calc()`.
 1. Add constraints to where and how the bias is used (e.g. only one may exist at a time):
   `markov_bias_validate`.
   See its doc-string for more info on how it works.
@@ -356,7 +347,7 @@ The DSL syntax is `PRIORITIZE(name, args...)`, for example `PRIORITIZE(earliest)
 **NOTE: the interface for priorities will change in the future, so be careful when upgrading MarkovJunior.jl**
 
 1. Define a struct inheriting from `AbstractMarkovRewriteProperty`.
-2. Define its conversion to/from string: `dsl_format` and `parse_markovjunior_rewrite_priority`
+2. Define its parsing: `parse_markovjunior_rewrite_priority`
    * For more info on how to parse things, see the parsing section for custom Ops above.
 3. Add the priority's logic by implementing `pick_rule_using_rewrite_priority`.
 

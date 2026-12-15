@@ -20,15 +20,13 @@ using ..MarkovJunior: @logic_logln, @logic_err, @markovjunior_assert,
                       markov_opalgo_tick, markov_opalgo_on_subgrid, markov_opbias_update_all!,
                       markov_allocator_acquire_array, markov_allocator_release_array, markov_allocator_with_array,
                       AlgoCalcInputs, ALGO_CALC_ENV, algo_calc_evaluate, algo_calc_cell_at, algo_calc_cell_at_offset,
-                      CALC_BOX_AXIS_INPUTS, CalcBox, eval_calc_box, calc_box_calcs,
+                      CALC_BOX_AXIS_INPUTS, CalcBox, eval_calc_box,
                       MacroParserInputs, raise_parse_error, with_parser_stacktrace,
                       parse_markovjunior_block, parse_markovjunior_calc, parse_markovjunior_calc_box,
                       try_parse_markovjunior_calc!, with_calc_inner_stack, parse_markovjunior_rewrite_block,
                       parse_markovjunior_sequence_main_block, check_markovjunior_scoped_ops,
-                      scale_ops_block_dims!, scale_ops_normalize_block,
-                      dsl_format_rewrite_dest, dsl_format_rewrite_md_array,
-                      markov_op_calcs, dsl_format_calc_defs
-import ..MarkovJunior: markov_algo_run, markov_op_reallocates_grid, dsl_format, parse_markovjunior_op
+                      scale_ops_block_dims!, scale_ops_normalize_block
+import ..MarkovJunior: markov_algo_run, markov_op_reallocates_grid, parse_markovjunior_op
 #
 
 export MarkovOpGrammar
@@ -1388,158 +1386,6 @@ function finish_mirror!(run_state::RunState{N}, mirror::RunMirror{N}) where {N}
 
     return nothing
 end
-
-
-##################
-#  DSL
-
-
-##  Helpers  ##
-
-"Checks if a node weighted-size expression is equivalent to the default one"
-is_default_weight(w::CalcProgram) = calc_is_constant(w) && (calc_constant_value(w) == 1)
-
-"Extracts the string of a node name, by its index in the `@grammar` Op"
-dsl_format_symbol(op::MarkovOpGrammar, i::Int) = string(op.symbols[i])
-
-"Stringifies a single child node within some production rule"
-function dsl_format_child(op::MarkovOpGrammar, c::DefChild; per_copy::Bool = false)
-    sym =  dsl_format_symbol(op, c.symbol_index)
-    if c.is_weight && !per_copy && is_default_weight(c.size)
-        return sym
-    else
-        size_expr = tuple(
-            c.is_weight ? "w=" : "",
-            per_copy ? "each" : "",
-            "(", c.size, ")"
-        )
-        return "$sym($(size_expr...))"
-    end
-end
-
-"Builds an iterable to stringify a set of per-face overrides, e.g. for `inset`"
-dsl_format_face_overrides(op::MarkovOpGrammar, faces::Vector{DefFaceOverride}) = iter_join(
-    ("($(f.face)) => $(dsl_format_symbol(op, f.symbol_index))"
-       for f in faces),
-    ", "
-)
-
-"Builds an iterable to stringify a list -- or a single-element which broadcasts as the list"
-dsl_format_list_or_singleton(values, is_list::Bool) = if is_list
-    tuple("[", iter_join(values, ", ")..., "]")
-else
-    tuple(first(values))
-end
-
-"Stringifies various calculator expression bits"
-dsl_format_value(c::CalcProgram) = "($c)"
-dsl_format_value(a::DefInsetAmount) = if isnothing(a.max)
-    "($(a.min))"
-else
-    "[($(a.min)), ($(a.max))]"
-end
-
-
-##  Production rules  ##
-
-dsl_format_production(op::MarkovOpGrammar, p::ProdSplit) = string("split(",
-    "(", p.axis, "), ",
-    iter_join(
-        (dsl_format_child(op, c) for c in p.children),
-        ", "
-    )...,
-")" )
-
-dsl_format_production(op::MarkovOpGrammar, p::ProdRepeat) = string("repeat(",
-    "(", p.axis, "), ",
-    dsl_format_child(op, p.repeated_child; per_copy=p.eval_child_size_per_copy),
-    if isnothing(p.separator)
-        ()
-    else
-        (", ", dsl_format_child(op, p.separator; per_copy=p.eval_separator_size_per_copy))
-    end...,
-
-    if p.leftover.mode == DefRepeatLeftoverMode.stretch
-        ""
-    elseif p.leftover.mode in LEFTOVER_CHILD_MODES
-        "; leftover=$(p.leftover.mode)($(dsl_format_symbol(op, p.leftover.symbol_index)))"
-    else
-        "; leftover=$(p.leftover.mode)"
-    end,
-")" )
-
-dsl_format_production(op::MarkovOpGrammar, p::ProdInset) = string("inset(",
-    dsl_format_list_or_singleton(
-        Iterators.map(dsl_format_value, p.amounts),
-        p.per_axis
-    )...,
-    ", ", dsl_format_symbol(op, p.shell_symbol_index),
-    ", ", dsl_format_symbol(op, p.core_symbol_index),
-    isempty(p.shell_face_overrides) ? "" : ", ",
-      dsl_format_face_overrides(op, p.shell_face_overrides)...,
-")" )
-dsl_format_production(op::MarkovOpGrammar, p::ProdPlace) = string("place(",
-    dsl_format(p.box),
-    ", ", dsl_format_symbol(op, p.inner_symbol_index),
-    ", ", dsl_format_symbol(op, p.outer_symbol_index),
-    isempty(p.shell_face_overrides) ? "" : ", ",
-      dsl_format_face_overrides(op, p.shell_face_overrides)...,
-")" )
-
-dsl_format_production(op::MarkovOpGrammar, p::ProdMirror) = string("mirror(",
-    dsl_format_list_or_singleton(
-        Iterators.map(dsl_format_value, p.axes),
-        true
-    )...,
-    ", ", dsl_format_symbol(op, p.symbol_index),
-    p.only_layout ? ", layout" : "",
-")" )
-
-dsl_format_production(op::MarkovOpGrammar, p::ProdRename) = dsl_format_symbol(op, p.symbol_index)
-dsl_format_production(op::MarkovOpGrammar, p::ProdColor) = "'$(dsl_format(p.color))'"
-dsl_format_production(op::MarkovOpGrammar, p::ProdBlock) = dsl_format_rewrite_md_array(dsl_format_rewrite_dest, p.block)
-# An Op (macro call) would swallow anything written after it such as a weight,
-#   so surround it in parens.
-dsl_format_production(op::MarkovOpGrammar, p::ProdOp) = "($(dsl_format(p.op)))"
-
-
-##  Top-level  ##
-
-dsl_format_rule(op::MarkovOpGrammar, symbol_index::Int, rule::DefRule) = string(
-    op.symbols[symbol_index],
-    isnothing(rule.guard) ? "" : "(($(rule.guard)))",
-    " => ",
-    dsl_format_production(op, rule.production),
-    is_default_weight(rule.weight) ? "" : " *($(rule.weight))"
-)
-
-"Collects every calculation in a part of a rule into `output` and returns it"
-collect_rule_calcs!(output::Vector{CalcProgram}, c::CalcProgram) = push!(output, c)
-collect_rule_calcs!(output::Vector{CalcProgram}, b::CalcBox) = append!(output, calc_box_calcs(b))
-collect_rule_calcs!(output::Vector{CalcProgram}, v::Vector) = foldl(collect_rule_calcs!, v; init = output)
-collect_rule_calcs!(output::Vector{CalcProgram}, p::ProdOp) = append!(output, markov_op_calcs(p.op))
-collect_rule_calcs!(output::Vector{CalcProgram}, d::DefAnyStruct) =
-    foldl((o, f) -> collect_rule_calcs!(o, getfield(d, f)), fieldnames(typeof(d)); init = output)
-collect_rule_calcs!(output::Vector{CalcProgram}, ::Any) = output
-
-# Each rule is preceded by the `@calc` definitions it needs,
-#    since rules are written grouped by symbol rather than in their original order.
-dsl_format(op::MarkovOpGrammar) = string(
-    "@grammar ",
-    op.inherit_biases ? "inherit_biases " : "",
-    "begin\n    ",
-    iter_join(
-        (line
-           for (symbol_index, symbol_rules) in enumerate(op.rules)
-             for rule in symbol_rules
-               for line in (
-                   dsl_format_calc_defs(collect_rule_calcs!(CalcProgram[ ], rule))...,
-                   dsl_format_rule(op, symbol_index, rule)
-               )),
-        "\n    "
-    )...,
-    "\nend"
-)
 
 
 #############

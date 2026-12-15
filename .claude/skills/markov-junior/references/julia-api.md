@@ -6,7 +6,6 @@ To write the algorithms themselves, see SKILL.md.
 ```julia
 algo = @markovjunior [dims] [clear_value] begin ... end   # -> MarkovAlgorithm
 algo = markov_algo_parse(source)                          # same, from a String or Expr
-str  = markov_algo_to_string(algo)                        # == dsl_format(algo); cosmetics are lost
 
 ch::AlgoCommsChannel = markov_algo_run(
     algo,
@@ -20,8 +19,8 @@ ch::AlgoCommsChannel = markov_algo_run(
 
 Exported: `@markovjunior`, `markov_algo_parse`, `MarkovAlgorithm`, `MarkovTickSettings`,
 `markov_algo_run`, `markov_algo_next`, `markov_algo_complete`, `markov_algo_cleanup`,
-`markov_algo_to_string`, plus `markovjunior_run_gui` and `markovjunior_run_ipc`.
-Everything else (`dsl_format`, the `TAG_*` constants, `AlgoState`, `CellGrid`, ...) is
+plus `markovjunior_run_gui` and `markovjunior_run_ipc`.
+Everything else (the `TAG_*` constants, `AlgoState`, `CellGrid`, ...) is
 module-qualified: `MarkovJunior.X`.
 
 An algorithm **runs as a coroutine on its own Task**; you drive it through the `Channel`.

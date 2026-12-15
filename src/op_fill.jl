@@ -101,18 +101,6 @@ markov_op_reallocates_grid(::MarkovOpDrawBox) = false
 #############
 #  DSL
 
-dsl_format_box_rule(r::Nothing) = ""
-dsl_format_box_rule(r::Tuple{Val{:whitelist}, CellTypeSet}) = "+$(dsl_format(r[2]))"
-dsl_format_box_rule(r::Tuple{Val{:blacklist}, CellTypeSet}) = "-$(dsl_format(r[2]))"
-
-markov_op_calcs(b::MarkovOpDrawBox) = calc_box_calcs(b.box)
-dsl_format(b::MarkovOpDrawBox) = string(
-    "@fill '", dsl_format(b.value), "'",
-    " ", dsl_format(b.box),
-    " ", dsl_format_box_rule(b.rule),
-    " ", dsl_format_rewrite_mask(b.mask)
-)
-
 function parse_markovjunior_op(::Val{Symbol("@fill")},
                                inputs::MacroParserInputs,
                                loc, expr_args, full_line)

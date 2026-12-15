@@ -90,31 +90,6 @@ end
 
 markov_op_reallocates_grid(s::MarkovOpSequence) = any(markov_op_reallocates_grid, s.ops)
 
-markov_op_calcs(s::MarkovOpSequence) = Iterators.flatten((
-    threshold_calcs(s.threshold),
-    markov_biases_calcs(s.biases)
-))
-dsl_format(s::MarkovOpSequence) = string(
-    "@sequence ",
-    if isnothing(s.threshold)
-        ""
-    elseif s.threshold isa SequenceRepeatModeTag
-        "repeat"
-    elseif s.threshold isa Threshold
-        dsl_format(s.threshold)
-    else
-        error("Unhandled: ", typeof(s.threshold))
-    end,
-     " ",
-    "begin\n    ",
-    iter_join(dsl_format_ops_lines(s.ops), "\n    ")...,
-    "\nend begin\n    ",
-    iter_join(
-        Iterators.map(dsl_format, s.biases),
-        "\n    "
-    )...,
-    "\nend"
-)
 
 "
 Parses a block of Ops (or a lone inline Op).

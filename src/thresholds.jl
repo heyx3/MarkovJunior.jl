@@ -15,13 +15,6 @@ Base.:(==)(a::Threshold, b::Threshold) = (a.calc == b.calc)
 Base.hash(t::Threshold, h::UInt) = hash(t.calc, hash(Threshold, h))
 Base.show(io::IO, t::Threshold) = print(io, "Threshold(`", t.calc, "`)")
 
-# Thresholds are always written wrapped in `threshold(...)`, so their position never needs guessing.
-dsl_format(th::Threshold) = string("threshold(", th.calc, ")")
-
-"The calculations of the given threshold, if it is one, for `markov_op_calcs()`"
-threshold_calcs(th::Threshold) = (th.calc, )
-threshold_calcs(::Any) = ()
-
 "Logs a problem with a threshold during a run, without stopping the algorithm"
 threshold_log_error(msg...) = @logic_err("Threshold error: ", msg...)
 

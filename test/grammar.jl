@@ -10,17 +10,8 @@ str(grid::Vector{UInt8}) = String([ MJ.CELL_TYPES[v + 1].char for v in grid ])
 "How many lines were logged"
 n_logged(err::String) = count(!isempty, split(err, '\n'))
 
-function check_roundtrip(mj::MarkovAlgorithm)
-    test_parsed_mj = markov_algo_parse(markov_algo_to_string(mj))
-    @bp_check(mj == test_parsed_mj,
-              "Parsing failed!\n\nSource:\n", mj,
-              "\nDest:\n", test_parsed_mj,
-              "\nSource as string: ", markov_algo_to_string(mj))
-end
-
 "Runs the given algorithm to completion on the given grid, skipping all tagged events"
 function run_on(mj::MarkovAlgorithm, initial::Array{UInt8}; seed = 0xaabbcc)
-    check_roundtrip(mj)
     state_ch = markov_algo_run(mj, initial,
                                MarkovTickSettings(skip_tagged_events = MJ.SkipTaggedEvents.all_skippable),
                                seeds=seed,
@@ -525,7 +516,8 @@ err = @capture_err (result[] = run_1D("ROOT => split(x, A(size(3)), B)" * ABC, 4
 @bp_check(markov_algo_parse("@markovjunior begin\n @grammar begin\n ROOT => mirror([x, -z], A)\n A => 'R'\n end\nend").min_dimension == 3)
 @bp_check(markov_algo_parse("@markovjunior begin\n @grammar begin\n ROOT => place(pixel(min=[1, 1, 1], size=1), A, A)\n A => 'R'\n end\nend").min_dimension == 3)
 
-check_roundtrip(markov_algo_parse("""@markovjunior begin
+# Every kind of production parses.
+markov_algo_parse("""@markovjunior begin
     @grammar inherit_biases begin
         ROOT((size_min() > 3) && (depth < 4)) => split(-(1:2), A(curve(1:3, 2.0)), _(w=(1 + depth)), ROOT) *(2 * depth)
         ROOT => inset([1, 2.5], A, _) /3
@@ -539,7 +531,7 @@ check_roundtrip(markov_algo_parse("""@markovjunior begin
         A => mirror(-z, _)
         A => [ R ; {GB} ;; _ ; Y ]
     end
-end"""))
+end""")
 
 # Lists can be written with brackets or parentheses.
 for (brackets, parens) in (("inset([1, [0, 2]], A, A)", "inset((1, (0, 2)), A, A)"),
@@ -602,7 +594,7 @@ CALC_SRC = """@markovjunior 1 begin
 end"""
 calc_mj = markov_algo_parse(CALC_SRC)
 run_calc(mj) = str(run_on(mj, fill(c('b'), 10)))
-@bp_check(run_calc(calc_mj) == "RRRRRGGYYY", run_calc(calc_mj)) # Also checks the round-trip
+@bp_check(run_calc(calc_mj) == "RRRRRGGYYY", run_calc(calc_mj))
 
 # Functions can be overridden when parsing.
 parse_calc(overrides...) = markov_algo_parse(CALC_SRC; calc_overrides = calc_macro_parse.(collect(overrides)))
@@ -670,16 +662,6 @@ check_grammar_parse_fails("ROOT => split(x, A, B(leaf()))\n A => @sequence begin
 # A leaf is exactly one Op, not a block of them.
 check_grammar_parse_fails("ROOT => begin\n @fill 'R'\n end")
 check_grammar_parse_fails("ROOT => begin\n @fill 'R'\n @rewrite R => G\n end")
-# An Op leaf's `@calc` definitions are written above its rule, along with the rule's own.
-check_roundtrip(markov_algo_parse("""@markovjunior begin
-    @grammar begin
-        @calc n() = 2
-        ROOT => split(x, A, B)
-        A => (@rewrite (n()) b => R) * n()
-        B => 'G'
-    end
-end"""))
-
 # Definitions only check their shape when parsing.
 markov_algo_parse("@markovjunior begin\n @calc f() = anything(at_all)\n @fill 'R'\nend")
 check_parse_fails("@markovjunior begin\n @calc f = 1\nend")

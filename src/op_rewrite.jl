@@ -983,7 +983,6 @@ Must implement the following interface:
 * `pick_rule_using_rewrite_priority(...)` to return the rule index.
 * `parse_markovjunior_rewrite_priority(::Val{:x}, ...)`
   to parse itself from the statement `PRIORITIZE(x, args...)`
-* `dsl_format(self)` to turn the struct back into a DSL statement.
 "
 abstract type AbstractMarkovRewritePriority end
 Base.:(==)(a::AbstractMarkovRewritePriority, b::AbstractMarkovRewritePriority) = (
@@ -1018,8 +1017,6 @@ pick_rule_using_rewrite_priority(priority::AbstractMarkovRewritePriority,
 )
 parse_markovjunior_rewrite_priority(::Val{Name}, expr_args, inputs::MacroParserInputs) where {Name} =
     raise_parse_error(nothing, inputs, "Unknown rewrite priority '", Name, "'")
-
-dsl_format(p::AbstractMarkovRewritePriority) = error("Unimplemented: ", typeof(p))
 
 
 ##################
@@ -1367,316 +1364,6 @@ markov_op_reallocates_grid(::MarkovOpRewrite) = false
 
 #####################
 #  DSL integration
-
-dsl_format_rewrite_source(rule::UInt8) = dsl_format(rule)
-dsl_format_rewrite_source(rule::RewriteRuleCell_Set) = "[$(dsl_format(rule))]"
-dsl_format_rewrite_source(rule::RewriteRuleCell_Wildcard) = "_"
-
-dsl_format_rewrite_dest(rule::UInt8) = dsl_format(rule)
-dsl_format_rewrite_dest(rule::RewriteRuleCell_Set) = "{$(dsl_format(rule))}"
-dsl_format_rewrite_dest(rule::RewriteRuleCell_List) = "[$(string(dsl_format.(rule)...))]"
-dsl_format_rewrite_dest(rule::RewriteRuleCell_Wildcard) = "_"
-dsl_format_rewrite_dest(rule::RewriteRuleCell_Lookup{Int}) = "[$(rule.source_idx)]"
-dsl_format_rewrite_dest(rule::RewriteRuleCell_Lookup{<:NTuple}) = "[$(iter_join(rule.source_idx, ", ")...)]"
-
-dsl_format_rewrite_mask(mask::Nothing) = ""
-dsl_format_rewrite_mask(mask::Float32) = "%$mask"
-dsl_format_rewrite_mask(mask::NTuple{2, Float32}) = "%($(mask[1]):$(mask[2]))"
-
-"Formats a multi-dimensional block of cells, using your lambda to format each one"
-function dsl_format_rewrite_md_array(format_cell, array::Array{<:Any, NDims}) where {NDims}
-    output = preallocated_vector(Char, 1024)
-    append!(output, "[\n  ")
-
-    # Define the incrementing index counter to iterate through the array in order
-    #    and track which axis boundary we just crossed.
-    idx = MVector(ntuple(one, Val(NDims)))
-    function advance_idx_and_get_changed_axis()::Int
-        for i in 1:NDims
-            idx[i] += 1
-            if idx[i] <= size(array, i)
-                return i
-            else
-                idx[i] = 1
-            end
-        end
-
-        return NDims+1
-    end
-
-    # Iterate and generate.
-    changed_axis = 1
-    while changed_axis <= NDims
-        # Write the separator.
-        # Note that the first axis from the user's POV is the column, not the row.
-        if changed_axis == 1
-            append!(output, " ")
-        elseif changed_axis == 2
-            append!(output, "\n  ")
-        else
-            push!(output, ' ')
-            for _ in 1:changed_axis
-                push!(output, ';')
-            end
-            append!(output, "\n  ")
-        end
-
-        # Write the current element.
-        append!(output, format_cell(array[idx...]))
-
-        changed_axis = advance_idx_and_get_changed_axis()
-    end
-
-    # A lone cell like `[ a ]` would be read back as a List/Lookup, so mark it as a block.
-    if all(isone, size(array))
-        append!(output, " ;;")
-    end
-
-    append!(output, "\n ]")
-    return String(output)
-end
-
-dsl_format_rewrite_axis(a::Integer) = if a in 1:4
-    ('x', 'y', 'z', 'w')[a]
-else
-    a
-end
-function dsl_format_rewrite_signed_axis(a::Integer)
-    letter = if abs(a) in 1:4
-        ('x', 'y', 'z', 'w')[abs(a)]
-    else
-        nothing
-    end
-    return string(
-        if a > 0
-            '+'
-        else
-            '-'
-        end,
-        if isnothing(letter)
-            "("
-        else
-            ""
-        end,
-        if exists(letter)
-            letter
-        else
-            abs(a)
-        end,
-        if isnothing(letter)
-            ")"
-        else
-            ""
-        end
-    )
-end
-dsl_format(@nospecialize strip::RewriteRule_Strip) = string(
-    dsl_format_rewrite_source.(t[1] for t in strip.cells)...,
-    " => ",
-    dsl_format_rewrite_dest.(t[2] for t in strip.cells)...,
-    " $(dsl_format_rewrite_mask(strip.mask))",
-    (isone(strip.weight) ? () : (" *", strip.weight))...,
-    if isempty(strip.explicit_symmetries) && isnothing(strip.tail_symmetry)
-        ()
-    else
-        (
-            " \\[ ",
-            # Explicit symmetries:
-            iter_join_flatten(
-                (dsl_format_rewrite_signed_axis(dir.axis * dir.sign)
-                  for dir in strip.explicit_symmetries),
-                ", "
-            )...,
-            # Unlimited symmetries:
-            if exists(strip.tail_symmetry) && !isempty(strip.explicit_symmetries)
-                ", "
-            else
-                ""
-            end,
-            if isnothing(strip.tail_symmetry)
-                tuple()
-            elseif strip.tail_symmetry isa Int
-                tuple(
-                    strip.tail_symmetry, "..."
-                )
-            elseif strip.tail_symmetry isa NTuple{2, Optional{Int}}
-                tuple(
-                    if exists(strip.tail_symmetry[1])
-                        ("-(", strip.tail_symmetry[1], ")...",
-                         exists(strip.tail_symmetry[2]) ? ", " : "")
-                    else
-                        ()
-                    end...,
-                    if exists(strip.tail_symmetry[2])
-                        ("+(", strip.tail_symmetry[2], ")...")
-                    else
-                        ()
-                    end...
-                )
-            else
-                error("Unhandled: ", typeof(strip.tail_symmetry))
-            end...,
-            " ]"
-        )
-    end...
-)
-dsl_format(@nospecialize md::RewriteRule_MD) = string(
-    dsl_format_rewrite_md_array(c -> dsl_format_rewrite_source(c[1]), md.cells),
-    " => ",
-    dsl_format_rewrite_md_array(c -> dsl_format_rewrite_dest(c[2]), md.cells),
-    " $(dsl_format_rewrite_mask(md.mask))",
-    (isone(md.weight) ? () : (" *", md.weight))...,
-    if isempty(md.symmetry.grid_axis_choices) && isempty(md.symmetry.chiral_groups)
-        ()
-    else
-        (
-            " \\[\n",
-
-            # Chiral groups:
-            iter_join_flatten(
-                Iterators.map(md.symmetry.chiral_groups) do cg
-                    return tuple(
-                        '{',
-                        iter_join(
-                            Iterators.map(dsl_format_rewrite_axis, cg),
-                            ", "
-                        )...,
-                        '}'
-                    )
-                end,
-                ",\n    "
-            )...,
-
-            # Delimeter between chiral groups and axis choices:
-            if !isempty(md.symmetry.grid_axis_choices) && !isempty(md.symmetry.chiral_groups)
-                ",\n    "
-            else
-                ""
-            end,
-
-            # Axis choices:
-            iter_join_flatten(
-                Iterators.map(md.symmetry.grid_axis_choices) do (perm_data, tail_symmetry)
-                    rule_axes = @view(perm_data[:, 1])
-                    permutations = @view(perm_data[:, 2:end])
-                    is_multi = (length(rule_axes) > 1)
-                    return tuple(
-                        # Header:
-                        if is_multi
-                            tuple(
-                                '(',
-                                iter_join(
-                                    Iterators.map(dsl_format_rewrite_axis, rule_axes),
-                                    ", "
-                                )...,
-                                ')'
-                            )
-                        else
-                            tuple(
-                                dsl_format_rewrite_axis(rule_axes[1])
-                            )
-                        end...,
-                        "[ ",
-
-                        # Elements:
-                        if is_multi
-                            iter_join_flatten(
-                                Iterators.map(1:size(permutations, 2)) do perm_i
-                                    permutation = @view permutations[:, perm_i]
-                                    return tuple(
-                                        '(',
-                                        iter_join(
-                                            Iterators.map(permutation) do grid_dir_int
-                                                return dsl_format_rewrite_signed_axis(grid_dir_int)
-                                            end,
-                                            ", "
-                                        )...,
-                                        ')'
-                                    )
-                                end,
-                                ", "
-                            )
-                        else
-                            iter_join(
-                                Iterators.map(dsl_format_rewrite_signed_axis, permutations),
-                                ", "
-                            )
-                        end...,
-
-                        # Separator between elements and tail symmetry:
-                        if !isempty(permutations) && !isa(tail_symmetry, Union{Nothing, NTuple{2, Nothing}})
-                            ", "
-                        else
-                            ""
-                        end,
-
-                        # Tail symmetries:
-                        if isnothing(tail_symmetry)
-                            tuple()
-                        elseif tail_symmetry isa Int
-                            tuple(
-                                tail_symmetry, "..."
-                            )
-                        elseif tail_symmetry isa NTuple{2, Optional{Int}}
-                            tuple(
-                                if exists(tail_symmetry[1])
-                                    ("-(", tail_symmetry[1], ")...",
-                                     exists(tail_symmetry[2]) ? ", " : "")
-                                else
-                                    ()
-                                end...,
-                                if exists(tail_symmetry[2])
-                                    ("+(", tail_symmetry[2], ")...")
-                                else
-                                    ()
-                                end...
-                            )
-                        else
-                            error("Unhandled: ", typeof(tail_symmetry))
-                        end...,
-
-                        " ]"
-                    )
-                end,
-                ",\n    "
-            )...,
-
-            "\n]"
-        )
-    end...
-)
-
-markov_op_calcs(op::MarkovOpRewrite) = Iterators.flatten((
-    threshold_calcs(op.threshold),
-    markov_biases_calcs(op.biases)
-))
-dsl_format(@nospecialize op::MarkovOpRewrite) = string(
-    "@rewrite ",
-    exists(op.threshold) ? dsl_format(op.threshold) : "",
-      " ",
-    if (length(op.rules) == 1) && isa(op.priority, MarkovRewritePriority_Everything)
-        dsl_format(op.rules[1])
-    else
-        string(
-            "begin\n    ",
-            "PRIORITIZE(", dsl_format(op.priority), ")\n    ",
-            iter_join(dsl_format.(op.rules), "\n    ")...,
-            "\nend"
-        )
-    end,
-      " ",
-    if length(op.biases) == 1
-        dsl_format(op.biases[1])
-    elseif length(op.biases) > 1
-        string(
-            "begin\n    ",
-            iter_join(dsl_format.(op.biases), "\n    ")...,
-            "\nend"
-        )
-    else
-        ""
-    end
-)
 
 "Turns an axis name/index into its index"
 function parse_markovjunior_axis_name(loc, inputs::MacroParserInputs, expr)::Int
@@ -2637,7 +2324,6 @@ function parse_markovjunior_rewrite_priority(::Val{:everything}, expr_args, inpu
     end
     return MarkovRewritePriority_Everything()
 end
-dsl_format(::MarkovRewritePriority_Everything) = "everything"
 
 struct MarkovRewritePriority_Fair <: AbstractMarkovRewritePriority end
 function pick_rule_using_rewrite_priority(::MarkovRewritePriority_Fair,
@@ -2658,7 +2344,6 @@ function parse_markovjunior_rewrite_priority(::Val{:fair}, expr_args, inputs::Ma
     end
     return MarkovRewritePriority_Fair()
 end
-dsl_format(::MarkovRewritePriority_Fair) = "fair"
 
 struct MarkovRewritePriority_Earliest <: AbstractMarkovRewritePriority end
 function pick_rule_using_rewrite_priority(::MarkovRewritePriority_Earliest,
@@ -2680,7 +2365,6 @@ function parse_markovjunior_rewrite_priority(::Val{:earliest}, expr_args, inputs
     end
     return MarkovRewritePriority_Earliest()
 end
-dsl_format(::MarkovRewritePriority_Earliest) = "earliest"
 
 struct MarkovRewritePriority_Latest <: AbstractMarkovRewritePriority end
 function pick_rule_using_rewrite_priority(::MarkovRewritePriority_Latest,
@@ -2702,7 +2386,6 @@ function parse_markovjunior_rewrite_priority(::Val{:latest}, expr_args, inputs::
     end
     return MarkovRewritePriority_Latest()
 end
-dsl_format(::MarkovRewritePriority_Latest) = "latest"
 
 struct MarkovRewritePriority_Common <: AbstractMarkovRewritePriority end
 function pick_rule_using_rewrite_priority(::MarkovRewritePriority_Common,
@@ -2728,7 +2411,6 @@ function parse_markovjunior_rewrite_priority(::Val{:common}, expr_args, inputs::
     end
     return MarkovRewritePriority_Common()
 end
-dsl_format(::MarkovRewritePriority_Common) = "common"
 
 struct MarkovRewritePriority_Rare <: AbstractMarkovRewritePriority end
 function pick_rule_using_rewrite_priority(::MarkovRewritePriority_Rare,
@@ -2754,4 +2436,3 @@ function parse_markovjunior_rewrite_priority(::Val{:rare}, expr_args, inputs::Ma
     end
     return MarkovRewritePriority_Rare()
 end
-dsl_format(::MarkovRewritePriority_Rare) = "rare"

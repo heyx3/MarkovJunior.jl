@@ -94,7 +94,6 @@ include("bias_field.jl")
 export @markovjunior, markov_algo_parse,
        MarkovAlgorithm, MarkovTickSettings,
        markov_algo_run, markov_algo_next, markov_algo_complete, markov_algo_cleanup,
-       markov_algo_to_string,
        CalcMacro, calc_macro_parse
 include("precompile_core.jl")
 

@@ -41,7 +41,6 @@
             @rewrite (2) RR=>GG field(-R, combo=max)
         end
     """)
-    markov_algo_to_string(algo)
 
     for resolution in ((16, 16), (8, 8, 8))
         for tick_min_priority in (2, 4)
@@ -125,7 +124,6 @@
             end
         end
     """)
-    markov_algo_to_string(floorplan)
     channel = markov_algo_run(floorplan, (48, 28), MarkovTickSettings(), seeds=UInt32(1))
     markov_algo_complete(_ -> nothing, channel)
 end

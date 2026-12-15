@@ -182,7 +182,7 @@ Runtime errors / `Bool` / non-finite results log `Threshold error:` and use 1.
 | `(size_prod()/10)`, `(0.5*size_average())`, `(size(1)/4)` | relative to pixel count / mean axis length / one axis |
 | `(size_prod()/100):20` | random range (`Int:Int` picks an Int; any other number pair is a Float range) |
 | `(clamp(size_prod() ÷ 50, 2, 8))`, `n_paths()` | any calculation, including `@calc` functions |
-| `threshold(expr)` | explicit marker; `dsl_format` always prints this |
+| `threshold(expr)` | explicit marker, which skips the guessing below |
 
 Parenthesize anything containing spaces. When there are two arguments, the first is the threshold unless it
 looks like the other kind: `@rewrite`'s first arg is rules if it's `a => b` or a `begin` block; `@sequence`'s

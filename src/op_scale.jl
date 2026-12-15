@@ -41,12 +41,6 @@ Size-1 block axes are extruded.
     end
 end
 
-dsl_format(f::ScaleOpsFactors) = string(
-    "(", iter_join(f.factors, ", ")..., f.extend_last ? "..." : "", ")"
-)
-"Formats a set of colors, as a single color if it only has one"
-dsl_format_scale_ops_set(s::RewriteRuleCell_Set) = dsl_format_rewrite_dest((length(s) == 1) ? first(s) : s)
-
 function parse_markovjunior_scale_ops_factors(inputs::MacroParserInputs, loc, expr)::ScaleOpsFactors
     # `(2, 3)` is a tuple, while `(2...)` and `(2)` are just their single element.
     elements = Base.isexpr(expr, :tuple) ? collect(Any, expr.args) : Any[ expr ]
@@ -89,7 +83,7 @@ function check_scale_ops_block_size(inputs::MacroParserInputs, loc,
         if !in(size(block, axis), (1, factor))
             raise_parse_error(loc, inputs,
                               "Block is ", iter_join(size(block), "x")...,
-                                ", but along the ", dsl_format_rewrite_axis(axis), " axis",
+                                ", but along the ", (axis <= 4) ? ('x', 'y', 'z', 'w')[axis] : axis, " axis",
                                 " it should be either 1 (to extrude) or ", factor, " (the scale factor)")
         end
     end
@@ -188,20 +182,6 @@ end
 
 markov_op_reallocates_grid(::MarkovOpUpscale) = true
 
-
-dsl_format(r::UpscaleRule) = string(
-    dsl_format_scale_ops_set(r.source),
-    " => ",
-    dsl_format_rewrite_md_array(dsl_format_rewrite_dest, r.block)
-)
-dsl_format(op::MarkovOpUpscale) = string(
-    "@upscale ", dsl_format(op.factors),
-    if isempty(op.rules)
-        ""
-    else
-        string(" begin\n    ", iter_join(dsl_format.(op.rules), "\n    ")..., "\nend")
-    end
-)
 
 "Parses an `@upscale` rule into its source and (not yet normalized) block"
 function parse_markovjunior_upscale_rule(inputs::MacroParserInputs, loc, expr,
@@ -443,41 +423,6 @@ end
 
 markov_op_reallocates_grid(::MarkovOpDownscale) = true
 
-
-dsl_format_downscale_source(cell::RewriteRuleCell_Set) = if cell == DOWNSCALE_WILDCARD_SET
-    "_"
-else
-    dsl_format_scale_ops_set(cell)
-end
-dsl_format(r::DownscaleRule_Block) = string(
-    dsl_format_scale_ops_set(r.dest),
-    " <= ",
-    dsl_format_rewrite_md_array(dsl_format_downscale_source, r.block)
-)
-dsl_format(r::DownscaleRule_Has) = string(
-    dsl_format_scale_ops_set(r.dest),
-    " <= has(", dsl_format(r.colors), ")"
-)
-dsl_format_downscale_fallback(f::E_DownscaleFallback) = string(f)
-dsl_format_downscale_fallback(f::RewriteRuleCell_Set) = "always($(dsl_format(f)))"
-function dsl_format(op::MarkovOpDownscale)
-    has_default_fallback = (op.fallback isa E_DownscaleFallback) && (op.fallback == DownscaleFallback.random)
-    lines = String[ dsl_format.(op.rules)... ]
-    if !has_default_fallback
-        push!(lines, dsl_format_downscale_fallback(op.fallback))
-    end
-
-    return string(
-        "@downscale ", dsl_format(op.factors),
-        if isempty(lines)
-            ""
-        elseif isempty(op.rules)
-            " $(lines[1])"
-        else
-            string(" begin\n    ", iter_join(lines, "\n    ")..., "\nend")
-        end
-    )
-end
 
 "Parses the colors inside a call like `has(wb)`, which are written without braces"
 function parse_markovjunior_downscale_colors(inputs::MacroParserInputs, loc, expr,

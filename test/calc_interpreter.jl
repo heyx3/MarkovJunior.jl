@@ -38,13 +38,11 @@ function check_precompiled(program, interpreted_result, rng_before, rng_after; i
 end
 
 "
-Compiles and evaluates the given expression, checking that its source survives a round-trip
-  and that its precompiled version behaves identically
+Compiles and evaluates the given expression,
+  checking that its precompiled version behaves identically
 "
 function calc(expr, env = CI.CalcEnvironment(); rng = PRNG(0x1234), inputs...)
     program = CI.calc_compile(expr, env)
-    @bp_check(CI.calc_compile(Meta.parse(string(program)), env) == program,
-              "Round-trip failed: ", program, " vs ", Meta.parse(string(program)))
     rng_before = copy(rng)
     result = calc_result(() -> CI.calc_evaluate(program, rng, values(inputs)))
     check_precompiled(program, result, rng_before, rng; inputs...)
@@ -443,13 +441,12 @@ end
 check_defs_fail(expr, defs; inputs...) =
     @bp_check(eval_defs(expr, defs; inputs...) === :error, "Should have failed: `", expr, "`")
 
-# Parsing a definition, from an expression or a string, and printing it back.
+# Parsing a definition, from an expression or a string.
 let (name, m) = CI.calc_macro_parse(:( half(a) = a / 2 ))
     @bp_check(name == :half)
     @bp_check(m.params == [ :a ])
     @bp_check(m.body == :(a / 2), m.body) # Line numbers are stripped
     @bp_check(CI.calc_macro_parse("half(a) = a / 2") == (name => m))
-    @bp_check(CI.calc_macro_parse(CI.calc_macro_expr(name, m)) == (name => m))
 end
 @bp_check(CI.calc_macro_parse("function two() 2 end") == (:two => CI.CalcMacro(Symbol[ ], 2)))
 
@@ -524,12 +521,9 @@ let defs = defs_of(:( uses_area() = area + 1 ), :( shadows_area(area) = area ), 
     @bp_check(mentions_area(:( grid_size(1) > 0 ? scale : area )))
 end
 
-# Calculations remember the user functions they call, in order, and compare by them.
+# Calculations compare by the user functions they call.
 let defs = defs_of("f() = scale", "g() = f() + 10", "unused() = 3", "f() = f() * area"),
-    program_f = CI.calc_compile(:( f() ), ENV_DEFS, defs),
-    program_g = CI.calc_compile(:( g() + 1 ), ENV_DEFS, defs)
-    @bp_check(first.(CI.calc_used_defs((program_g, program_f))) == [ :f, :g, :f ])
-    @bp_check(first.(CI.calc_used_defs((program_g, ))) == [ :f, :g ])
+    program_f = CI.calc_compile(:( f() ), ENV_DEFS, defs)
     @bp_check(program_f == CI.calc_compile(:( f() ), ENV_DEFS, defs[[ 1, 4 ]]))
     @bp_check(program_f != CI.calc_compile(:( f() ), ENV_DEFS, defs[1:2]))
 end

@@ -71,8 +71,6 @@ If you execute this macro in a Julia environment you get a `MarkovAlgorithm` ins
 
 If you have the `@markovjunior ...` macro as a string (e.g. from a file),
   just call `markov_algo_parse(str)`.
-You can convert algorithms back to a string with `markov_algo_to_string(algo)`,
-   but be aware that cosmetic details get lost in the translation.
 
 To start running an algorithm on a new grid, call
   `channel = markov_algo_run(algo, initial, ticking=[default], allocator=[default] ; seeds=[random])`.

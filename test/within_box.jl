@@ -14,14 +14,12 @@ function MJ.markov_algo_run(::TestSneakyResizeOp, algo, algo_state,
     end
     return true
 end
-MJ.dsl_format(::TestSneakyResizeOp) = "@test_sneaky_resize"
 MJ.parse_markovjunior_op(::Val{Symbol("@test_sneaky_resize")}, inputs::MJ.MacroParserInputs,
                          loc, expr_args, expr_line) = TestSneakyResizeOp()
 
 "A custom Op which doesn't implement `markov_op_reallocates_grid()`"
 struct TestUnqueriedOp <: MJ.AbstractMarkovOp end
 MJ.markov_algo_run(::TestUnqueriedOp, algo, algo_state, inherited_biases, inherited_bias_states) = nothing
-MJ.dsl_format(::TestUnqueriedOp) = "@test_unqueried"
 MJ.parse_markovjunior_op(::Val{Symbol("@test_unqueried")}, inputs::MJ.MacroParserInputs,
                          loc, expr_args, expr_line) = TestUnqueriedOp()
 
@@ -33,7 +31,6 @@ function MJ.markov_algo_run(::TestRecordViewOp, algo, algo_state, inherited_bias
     push!(TEST_VIEW_RECORDS, (algo_state.grid_view_id, algo_state.scope_depth))
     return nothing
 end
-MJ.dsl_format(::TestRecordViewOp) = "@test_record_view"
 MJ.parse_markovjunior_op(::Val{Symbol("@test_record_view")}, inputs::MJ.MacroParserInputs,
                          loc, expr_args, expr_line) = TestRecordViewOp()
 
@@ -43,17 +40,8 @@ c(ch::Char) = MJ.CELL_CODE_BY_CHAR[ch]
 cells_of(grid, ch::Char) = Set(Tuple.(findall(==(c(ch)), grid)))
 neighbors(x, y) = Set([ (x-1, y), (x+1, y), (x, y-1), (x, y+1) ])
 
-function check_roundtrip(mj::MarkovAlgorithm)
-    test_parsed_mj = markov_algo_parse(markov_algo_to_string(mj))
-    @bp_check(mj == test_parsed_mj,
-              "Parsing failed!\n\nSource:\n", mj,
-              "\nDest:\n", test_parsed_mj,
-              "\nSource as string: ", markov_algo_to_string(mj))
-end
-
 "Runs the given algorithm to completion on the given grid, skipping all tagged events"
 function run_on(mj::MarkovAlgorithm, initial::Array{UInt8}; seed = 0xaabbcc)
-    check_roundtrip(mj)
     # The reusing allocator would choke if the grid was still a view at the end.
     state_ch = markov_algo_run(mj, initial,
                                MarkovTickSettings(skip_tagged_events = MJ.SkipTaggedEvents.all_skippable),

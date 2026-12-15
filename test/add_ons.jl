@@ -39,7 +39,6 @@ MJ.markov_bias_calculate(::CustomBias, is_flipped::Bool,
                          algo::MJ.MarkovAlgorithm, algo_state::MJ.AlgoState,
                          area::MJ.CellRegion{N}
                         ) where {N} = impl_custom_bias(min_inclusive(area.b), vsize(algo_state.grid), is_flipped)
-MJ.dsl_format(::CustomBias) = "custom()"
 MJ.parse_markovjunior_bias(::Val{:custom}, inputs::MJ.MacroParserInputs,
                            loc::LineNumberNode, args
                           ) = CustomBias()
@@ -50,10 +49,6 @@ MJ.parse_markovjunior_bias(::Val{:custom}, inputs::MJ.MacroParserInputs,
     test_mj = MJ.@markovjunior 'b' begin
         @rewrite b => w custom()
     end
-    test_parsed_mj = markov_algo_parse(MJ.dsl_format(test_mj))
-    @bp_check(test_mj == test_parsed_mj,
-              "Custom Bias parsing failed!\n\nSource:\n", test_mj,
-              "\nDest:\n", test_parsed_mj)
     test_tick_settings = MJ.MarkovTickSettings(
         # The tick for length-1 rewrite ops is normally compiled out.
         MJ.STANDARD_MIN_COMPILE_TIME_TICK_PRIORITY - 1
@@ -218,7 +213,6 @@ function MJ.markov_algo_run(co::CustomOp, algo::MJ.MarkovAlgorithm, algo_state::
     MJ.markov_opalgo_tick(algo_state, MJ.STANDARD_END_OF_OP_TICK_PRIORITY)
     return !isempty(grid)
 end
-MJ.dsl_format(co::CustomOp) = "@cust $(MJ.dsl_format(co.a)) $(MJ.dsl_format(co.b))"
 function MJ.parse_markovjunior_op(::Val{Symbol("@cust")},
                                   inputs::MJ.MacroParserInputs,
                                   loc, expr_args, full_line)
@@ -234,11 +228,6 @@ end
     test_mj1 = @markovjunior 'b' begin
         @cust R G
     end
-    test_parsed_mj = markov_algo_parse(markov_algo_to_string(test_mj1))
-    @bp_check(test_mj1 == test_parsed_mj,
-              "Custom Op parsing failed!\n\nSource:\n", test_mj1,
-                "\nDest:\n", test_parsed_mj,
-                "\nSource as string: ", markov_algo_to_string(test_mj1))
     # Use a normal heap allocator so we can steal the grid after the algo is done.
     state_ch_1 = markov_algo_run(test_mj1, (3, 4, 2), seeds=0xaabbcc,
                                     allocator=MJ.MarkovAllocatorHeap())
@@ -258,11 +247,6 @@ end
         @cust R G
         @fill 'g' uv(min=0, max=1) -B
     end
-    test_parsed_mj = markov_algo_parse(markov_algo_to_string(test_mj2))
-    @bp_check(test_mj2 == test_parsed_mj,
-              "Custom Op parsing #2 failed!\n\nSource:\n", test_mj2,
-                "\nDest:\n", test_parsed_mj,
-                "\nSource as string: ", markov_algo_to_string(test_mj2))
     # Use a normal heap allocator so we can steal the grid after the algo is done.
     state_ch_2 = markov_algo_run(test_mj2, (10, ),
                                     allocator=MJ.MarkovAllocatorHeap())
@@ -310,7 +294,6 @@ function MJ.markov_algo_run(op::CustomOp2{N}, algo::MJ.MarkovAlgorithm, algo_sta
 
     return true
 end
-MJ.dsl_format(co2::CustomOp2) = "@cust2 $(iter_join(co2.location, " ")...)"
 function MJ.parse_markovjunior_op(::Val{Symbol("@cust2")},
                                   inputs::MJ.MacroParserInputs,
                                   loc, expr_args, full_line)
@@ -326,14 +309,6 @@ end
         @cust2 2 2 # Writes 1
         @cust2 1 1 # Writes 2
     end
-
-    test_mj_str = markov_algo_to_string(test_mj)
-    test_mj_parsed = markov_algo_parse(test_mj_str)
-    @bp_check(test_mj == test_mj_parsed,
-              "Failed to stringify/parse CustomOp2!",
-                "\nSource:\n", test_mj,
-                "\nSource to string: ", test_mj_str,
-                "\nDest:\n", test_mj_parsed)
 
     # Test data_store multiple times, to be sure nothing is persistent.
     for i in 1:10

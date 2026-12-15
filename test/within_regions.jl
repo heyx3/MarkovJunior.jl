@@ -15,17 +15,8 @@ rows_of(grid::Matrix{UInt8}) = [ String([ MJ.CELL_TYPES[grid[x, y] + 1].char for
                                    for y in 1:size(grid, 2) ]
 string_of(grid::Vector{UInt8}) = String([ MJ.CELL_TYPES[u + 1].char for u in grid ])
 
-function check_roundtrip(mj::MarkovAlgorithm)
-    test_parsed_mj = markov_algo_parse(markov_algo_to_string(mj))
-    @bp_check(mj == test_parsed_mj,
-              "Parsing failed!\n\nSource:\n", mj,
-              "\nDest:\n", test_parsed_mj,
-              "\nSource as string: ", markov_algo_to_string(mj))
-end
-
 "Runs the given algorithm to completion on the given grid, skipping all tagged events"
 function run_on(mj::MarkovAlgorithm, initial::Array{UInt8}; seed = 0xaabbcc)
-    check_roundtrip(mj)
     state_ch = markov_algo_run(mj, initial,
                                MarkovTickSettings(skip_tagged_events = MJ.SkipTaggedEvents.all_skippable),
                                seeds=seed,

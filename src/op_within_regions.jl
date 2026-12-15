@@ -314,39 +314,6 @@ end
 markov_op_reallocates_grid(::MarkovOpWithinRegions) = false
 
 
-dsl_format(r::WithinRegionsRule) = string(
-    dsl_format(r.colors),
-    (r.mask_color == WITHIN_REGIONS_DEFAULT_MASK) ? "" : "($(dsl_format(r.mask_color)))",
-    " => ", dsl_format(r.op)
-)
-# Each rule's Op is written inline, so its calculations' definitions come before this Op.
-markov_op_calcs(op::MarkovOpWithinRegions) = Iterators.flatten((
-    threshold_calcs(op.threshold),
-    markov_biases_calcs(op.biases),
-    Iterators.flatten(markov_op_calcs(rule.op) for rule in op.rules)
-))
-dsl_format(op::MarkovOpWithinRegions) = string(
-    "@within_regions ",
-
-    # Args:
-    isnothing(op.threshold) ? "" : "$(dsl_format(op.threshold)) ",
-    op.inherit_biases ? "inherit_biases " : "",
-    (op.border == WITHIN_REGIONS_DEFAULT_BORDER) ? "" : "border($(op.border)) ",
-    isnothing(op.spread_axes) ? "" : string("along(", iter_join(op.spread_axes, ", ")..., ") "),
-
-    # Rules:
-    "begin\n    ",
-    iter_join(Iterators.map(dsl_format, op.rules), "\n    ")...,
-    "\nend",
-
-    # Biases:
-    if isempty(op.biases)
-        ""
-    else
-        string(" begin\n    ", iter_join(Iterators.map(dsl_format, op.biases), "\n    ")..., "\nend")
-    end
-)
-
 function parse_markovjunior_op(::Val{Symbol("@within_regions")}, inputs::MacroParserInputs,
                                loc, expr_args, expr_line)
     args = collect(Any, expr_args)
@@ -492,7 +459,7 @@ function parse_markovjunior_op(::Val{Symbol("@within_regions")}, inputs::MacroPa
                                  init = CellTypeSet())
             if isempty(setdiff(rule.colors, other_colors))
                 raise_parse_error(loc, inputs,
-                                  "Rule ", rule_i, " (`", dsl_format(rule.colors), "`) ",
+                                  "Rule ", rule_i, " (`", String([ CELL_TYPES[c+1].char for c in rule.colors ]), "`) ",
                                     "only has colors which other rules also have; ",
                                     "each rule needs at least one color of its own")
             end

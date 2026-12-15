@@ -67,9 +67,6 @@ calc_box_param_is_per_axis(b::CalcBox, i::Int)::Bool =
     b.param_is_list[i] || b.param_each[i] ||
     calc_mentions(b.param_values[i][1], CALC_BOX_AXIS_INPUTS)
 
-"The box's calculations, for `markov_op_calcs()`"
-calc_box_calcs(b::CalcBox) = Iterators.flatten(b.param_values)
-
 
 "
 Calculates the pixel area covered by the given box within an area of the given size.
@@ -188,24 +185,6 @@ function eval_calc_box(b::CalcBox, calc_inputs::AlgoCalcInputs{N})::Optional{Box
     end
 end
 
-
-function dsl_format_calc_box_value(b::CalcBox, i::Int)::String
-    values = b.param_values[i]
-    if b.param_is_list[i]
-        return string("[", iter_join(Iterators.map(v -> "($v)", values), ", ")..., "]")
-    elseif b.param_each[i]
-        return "each(($(values[1])))"
-    else
-        return "($(values[1]))"
-    end
-end
-"Formats a box like `uv(min=0.25, size=[0.5, 1])`, always writing per-axis lists in brackets"
-dsl_format(b::CalcBox) = string(
-    b.space, "(",
-    b.sorted_param_names[1], "=", dsl_format_calc_box_value(b, 1), ", ",
-    b.sorted_param_names[2], "=", dsl_format_calc_box_value(b, 2),
-    ")"
-)
 
 "
 Parses a box expression such as `uv(center=0.5, size=[0.3, 1])`.
