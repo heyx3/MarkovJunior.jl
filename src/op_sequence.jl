@@ -21,7 +21,7 @@ function markov_algo_run(sequence::MarkovOpSequence{NSelfBiases},
     elseif sequence.threshold isa SequenceRepeatModeTag
         sequence.threshold
     elseif sequence.threshold isa Threshold
-        get_threshold(sequence.threshold, AlgoCalcInputs(algo, algo_state, grid))
+        get_threshold(sequence.threshold, AlgoCalcContext(algo, algo_state, grid))
     else
         error("Unhandled: ", typeof(sequence.threshold))
     end

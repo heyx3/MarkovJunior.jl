@@ -24,6 +24,7 @@ You could also think of it as defining an *animation*,
   - [`@event`](#event)
   - [`@rewrite`](#rewrite)
   - [`@fill`](#fill)
+  - [`@math`](#math)
   - [`@sequence`](#sequence)
   - [`@within_box`](#within_box)
   - [`@within_regions`](#within_regions)
@@ -68,14 +69,12 @@ Each color also has a single-char name which is used in this DSL, for example `R
 By default the grid starts with all pixels black, but you can change this initial color.
 For example `@markovjunior 'M' begin ... end` starts with a Magenta fill.
 
-> *If you want to customize the starting state, such as placing one red pixel in the center of the grid,*
-> *use the [`@fill` operation](#fill).*
+> *You can also hard-code the initial state by passing an array when starting the algorithm.*
 
-By default the grid can have any number of dimensions, but you can fix this with
-  e.g. `@markovjunior 2 begin ... end`.
-There are also some expressions inside the macro which imply a minimum number of dimensions,
-  e.g. `@fill` with a 2D box will require at least a 2D grid.
-If there are any dimensional mismatches between the `@markovjunior` and the grid, an error is thrown.
+By default the grid can have any number of dimensions, but you can fix this with a number:
+  `@markovjunior 2 begin ... end`.
+It is also capped from below by the dimensions you explicitly mention in your logic --
+  if a `@rewrite` Op mentions the Z axis, then you may not run on a 2D grid.
 
 ## Main Sequence
 
@@ -141,8 +140,13 @@ For example:
     # Clean up the various marker colors to be a plain floor.
     @rewrite [GY] => w
 
-    # Double the grid size and start filling in smaller details.
-    @upscale
+    # Wipe out everything we did previously and stick a noisy horizontal gradient in its place.
+    @math snap_gradient(
+        (pos(x)/size(x)) + lerp(-0.1, 0.1, cell_perlin(0.2)),
+        'R', # Value at the min end of the input
+        0.2 => 'G', # Switch to Green after input passes 0.2
+        0.6 => 'B', # Switch to Blue after input passes 0.6
+    )
 end
 ````
 
@@ -410,6 +414,66 @@ This also happens automatically if you use one of the per-axis constants,
 
 The box's edges are rounded to the nearest pixel edge, then clamped to the grid.
 If that leaves the box empty (for example `size=0`), nothing happens.
+
+## `@math`
+
+To fill or modify the grid based on a [calculator expression](#calculations), use `@math output_expr`.
+
+````julia
+# Replace the grid with white.
+@math 'w'
+
+# Replace black cells with white.
+@math (value == 'b') ? 'w' : value
+
+# Fill the grid with a noisy horizontal gradient.
+@calc horz_grad() = pos(x)/size(x)
+@math round(Int, 2 * ((-0.1:0.1) + horz_grad()))
+#   Remember 0 is black, 1 is grey, 2 is white
+
+# Generate a more complex rippling gradient, using perlin noise.
+@math snap_gradient(
+    horz_grad() + lerp(-0.1, 0.1, cell_perlin(0.1)),
+    'R', # Value at the min end of the input
+    0.2 => 'G', # Switch to Green after input passes 0.2
+    0.6 => 'B', # Switch to Blue after input passes 0.6
+)
+
+# Do different things based on the current pixel value.
+@math switch(value,
+    # Black pixels become that RGB gradient from above:
+    'b' => snap_gradient(
+        horz_grad() + lerp(-0.1, 0.1, cell_perlin(0.1)),
+        'R',
+        0.2 => 'G',
+        0.6 => 'B',
+    ),
+
+    # White pixels become black:
+    2 => 0,
+
+    # switch() requires a fallback for the above cases.
+    # We will have all other pixels take on a random color:
+    (1:ncolors) - 1
+)
+
+# Copy the value at (1, 2) to the rest of the grid,
+#    and then invert the original pixel.
+@math (pos(x) == 1 && pos(y) == 2) ?
+    (ncolors-1 - cell_at(1, 2)) :
+    cell_at(1, 2)
+````
+
+The math expression is applied to every pixel.
+All pixels are updated at the same time; in other words
+  the [built-in function](dsl_calculations.md) `cell_at()` always reads the pixel's original value.
+
+Along with those built-in variables and functions, you have access to the following:
+
+* Integer `value` representing the current pixel's incoming value
+* Array `pos` containing the pixel's index along each axis (e.g. `@math pos(x) / size(x)`).
+* The function `cell_perlin(scale)` is shorthand for `perlin(seed, scale * (pos(x)+0.5), scale * (pos(y)+0.5), ...)`
+* The overload `cell_perlin(scale, new_seed)` uses a custom noise seed.
 
 ## `@sequence`
 

@@ -28,7 +28,7 @@ function markov_algo_run(op::MarkovOpDrawBox{TRule},
                          inherited_bias_state_tuple::Tuple,
                          grid::CellGrid{NGrid} = algo_state.grid
                         )::Bool where {TRule, NGrid}
-    box = eval_calc_box(op.box, AlgoCalcInputs(algo, algo_state, grid))
+    box = eval_calc_box(op.box, AlgoCalcContext(algo, algo_state, grid))
     if isnothing(box)
         markov_opalgo_tick(algo_state, STANDARD_END_OF_OP_TICK_PRIORITY - 1)
         return false

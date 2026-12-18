@@ -19,8 +19,8 @@ Base.show(io::IO, t::Threshold) = print(io, "Threshold(`", t.calc, "`)")
 threshold_log_error(msg...) = @logic_err("Threshold error: ", msg...)
 
 "Evaluates the threshold. Errors are logged, and the threshold falls back to 1."
-function get_threshold(th::Threshold, calc_inputs::AlgoCalcInputs)::Int
-    raw = algo_calc_evaluate(th.calc, calc_inputs) do e
+function get_threshold(th::Threshold, calc_context::AlgoCalcContext)::Int
+    raw = algo_calc_evaluate(th.calc, calc_context) do e
         threshold_log_error(e.msg, "; using 1")
         1
     end

@@ -172,13 +172,13 @@ function eval_calc_box(evaluate, log_error, b::CalcBox, area_size::Vec{N, <:Inte
     end
 end
 
-"Calculates a box within the grid space cached in `calc_inputs`,
+"Calculates a box within the grid space cached in `calc_context`,
   returning the pixels it covers or `nothing` if it's empty.
 "
-function eval_calc_box(b::CalcBox, calc_inputs::AlgoCalcInputs{N})::Optional{BoxI{N}} where {N}
-    area_size = Vec{N, Int}(calc_inputs.size...)
+function eval_calc_box(b::CalcBox, calc_context::AlgoCalcContext{N})::Optional{BoxI{N}} where {N}
+    area_size = Vec{N, Int}(calc_context.size...)
     return eval_calc_box(box_log_error, b, area_size) do calc, axis_inputs
-        algo_calc_evaluate(calc, calc_inputs; axis_inputs...) do e
+        algo_calc_evaluate(calc, calc_context; axis_inputs...) do e
             box_log_error(e.msg, "; using 0")
             0
         end

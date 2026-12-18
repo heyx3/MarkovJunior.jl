@@ -19,7 +19,8 @@ using ..MarkovJunior: @logic_logln, @logic_err, @markovjunior_assert,
                       STANDARD_END_OF_OP_TICK_PRIORITY, STANDARD_MIN_COMPILE_TIME_TICK_PRIORITY, combine_op_results,
                       markov_opalgo_tick, markov_opalgo_on_subgrid, markov_opbias_update_all!,
                       markov_allocator_acquire_array, markov_allocator_release_array, markov_allocator_with_array,
-                      AlgoCalcInputs, ALGO_CALC_ENV, algo_calc_evaluate, algo_calc_cell_at, algo_calc_cell_at_offset,
+                      AlgoCalcContext, ALGO_CALC_ENV, algo_calc_evaluate, algo_calc_context,
+                      algo_calc_cell_at, algo_calc_cell_at_offset,
                       CALC_BOX_AXIS_INPUTS, CalcBox, eval_calc_box,
                       MacroParserInputs, raise_parse_error, with_parser_stacktrace,
                       parse_markovjunior_block, parse_markovjunior_calc, parse_markovjunior_calc_box,
@@ -47,7 +48,11 @@ Lastly they get `region_min` (where the current region starts in the grid),
 "
 const CALC_FUNCTIONS = (
     cell_at = CalcFunction(
-        (inputs, args...) -> algo_calc_cell_at_offset(inputs, inputs.region_min .- 1, args...),
+        (context, args...) -> algo_calc_cell_at_offset(
+            context,
+            algo_calc_context(context).region_min .- 1,
+            args...
+        ),
         1, CalcInterpreter.VARIADIC
         ;
         needs_context = true
@@ -464,12 +469,12 @@ function do_with_run_state(to_do, alloc, ::Val{N}) where {N}
 end
 
 "The algorithm state while expanding a specific `RunRegion`"
-struct RunRegionExpansion{N, TCalcInputs<:AlgoCalcInputs{N}}
+struct RunRegionExpansion{N, TCalcContext<:AlgoCalcContext{N}}
     op::MarkovOpGrammar
     region::RunRegion{N}
     grid_size::CellIdx{N}
     run_state::RunState{N}
-    calc_inputs::TCalcInputs # `size` and `region_min` are the region's
+    calc_context::TCalcContext # `size` and `region_min` are the region's
 end
 
 "Evaluates a calculation for the current region; errors are logged and replaced with `fallback`"
@@ -478,7 +483,7 @@ eval_calc(p::CalcProgram, ctx::RunRegionExpansion, fallback::CalcValue; extra_in
         log_error(e.msg, "; using ", fallback)
         fallback
     end,
-    p, ctx.calc_inputs
+    p, ctx.calc_context
     ;
     grid_size = ctx.grid_size.data,
     depth = ctx.region.depth,
@@ -552,9 +557,9 @@ function markov_algo_run(op::MarkovOpGrammar,
                 else
                     ctx = RunRegionExpansion(
                         op, next, grid_size, run_state,
-                        AlgoCalcInputs(algo, algo_state, grid;
-                                       size = run_region_size(next).data,
-                                       region_min = next.min.data)
+                        AlgoCalcContext(algo, algo_state, grid;
+                                        size = run_region_size(next).data,
+                                        region_min = next.min.data)
                     )
 
                     # There are 0+ possible rule productions for a given node/symbol,
@@ -906,7 +911,7 @@ function try_expand!(p::ProdSplit, rule_i::Int, ctx::RunRegionExpansion)::Bool
     end
 
     # Put the children on top of the stack to be processed next.
-    round_sizes!(ctx.run_state.child_lengths, child_sizes, region_length, ctx.calc_inputs.rng)
+    round_sizes!(ctx.run_state.child_lengths, child_sizes, region_length, ctx.calc_context.rng)
     push_children!(ctx, axis, reversed, i -> p.children[i].symbol_index)
     return true
 end
@@ -1013,7 +1018,7 @@ function try_expand!(p::ProdRepeat, rule_i::Int, ctx::RunRegionExpansion)::Bool
     end
 
     # Push the children.
-    round_sizes!(ctx.run_state.child_lengths, sizes, len, ctx.calc_inputs.rng)
+    round_sizes!(ctx.run_state.child_lengths, sizes, len, ctx.calc_context.rng)
     push_children!(ctx, axis, reversed, i -> symbol_indices[i])
     return true
 end

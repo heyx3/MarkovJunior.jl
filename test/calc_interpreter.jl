@@ -591,6 +591,19 @@ let program = CI.calc_compile(:( div(area * 10, scale) + (1:6) ), ENV_GRID)
         @bp_check(rand(rng_batch, UInt64) == rand(rng_each, UInt64), calculation)
     end
 end
+# Each element can have its own context.
+let env = CI.CalcEnvironment(inputs = (:i, ),
+                             functions = (at = CI.CalcFunction((c, j) -> c[j], 1; needs_context = true), ))
+    program = CI.calc_compile(:( at(i) + i ), env)
+    for calculation in (program, CI.calc_precompile(program))
+        results = Any[ ]
+        CI.calc_evaluate_each(calculation, PRNG(1), [ (i = i, ) for i in 1:3 ];
+                              context_each = inputs -> ntuple(j -> (10 * inputs.i) + j, 3)) do inputs, result
+            push!(results, result)
+        end
+        @bp_check(results == [ 12, 24, 36 ], calculation, ": ", results)
+    end
+end
 # Errors from `on_result` are never blamed on the calculation,
 #   whether or not they're the kind which a precompiled calculation's function calls could throw,
 #   and whether or not they follow a failed evaluation.

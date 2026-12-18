@@ -65,7 +65,7 @@ export CalcValue, CalcError,
 #  Values and errors
 
 "The types of value that a calculation works with"
-const CalcValue = Union{Bool, Int, Float64}
+const CalcValue = Union{Bool, Int64, Float64}
 
 "An error in a calculation, either while compiling it or while evaluating it"
 struct CalcError <: Exception
@@ -1441,10 +1441,14 @@ Everything else behaves exactly like calling `calc_evaluate()` on each element, 
 Note that the elements may contain extra fields which the calculation ignores,
   e.g. to tell `on_result` where the result goes.
 Errors thrown by `on_result` are never caught.
+
+Each element's context is `context_each(inputs)`, by default always `context`
+  (e.g. to give functions which need the context something per-element, like a position).
 "
 function calc_evaluate_each(on_result, calculation::Union{CalcProgram, CalcPrecompiled}, rng::AbstractRNG,
                             inputs_each
-                            ; on_error = calc_throw, context = nothing)::Nothing
+                            ; on_error = calc_throw, context = nothing,
+                              context_each = Returns(context))::Nothing
     next = iterate(inputs_each)
     while !isnothing(next)
         (inputs, iteration_state) = next
@@ -1457,7 +1461,7 @@ function calc_evaluate_each(on_result, calculation::Union{CalcProgram, CalcPreco
         try
             while true
                 is_evaluating = true
-                result = evaluate_unchecked(calculation, rng, inputs, context)
+                result = evaluate_unchecked(calculation, rng, inputs, context_each(inputs))
                 is_evaluating = false
                 on_result(inputs, result)
 

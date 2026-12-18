@@ -261,13 +261,14 @@ end
 ##  Calculator setup
 
 "
-The values of the algorithm's common calculation inputs,
-  plus what's needed to evaluate a calculation.
+The context for evaluating the algorithm's calculations:
+  the values of its common calculation inputs, plus what's needed to evaluate a calculation.
 
-This struct is the 'context' for any calculator functions that need one (see `CalcFunction`),
+This is the context for any calculator functions that need one (see `CalcFunction`),
   like `cell_at()`.
+You can wrap your own context object around this by overloading `algo_calc_context()` to retrieve it.
 "
-struct AlgoCalcInputs{N, TGrid<:CellGrid{N}}
+struct AlgoCalcContext{N, TGrid<:CellGrid{N}}
     rng::PRNG
 
     grid::TGrid # The current grid
@@ -285,7 +286,7 @@ Gathers the common calculation inputs for the given grid.
   (or to the product of `size`, if that was overridden), `ndims` to the length of `size`,
   and `region_min` to `AlgoState.region_min`.
 "
-function AlgoCalcInputs(algo::MarkovAlgorithm, algo_state::AlgoState, grid::TGrid
+function AlgoCalcContext(algo::MarkovAlgorithm, algo_state::AlgoState, grid::TGrid
                         ;
                         size::Optional{NTuple{N, <:Integer}} = nothing,
                         area::Optional{Int} = nothing,
@@ -306,24 +307,63 @@ function AlgoCalcInputs(algo::MarkovAlgorithm, algo_state::AlgoState, grid::TGri
     else
         algo_state.region_min::NTuple{N, Int}
     end
-    return AlgoCalcInputs{N, TGrid}(algo_state.rng, grid,
+    return AlgoCalcContext{N, TGrid}(algo_state.rng, grid,
                                     final_size, final_area, final_ndims,
                                     algo_state.run_seed, final_region_min)
 end
 
-"Translates the `AlgoCalcInputs` data structure into the CalcInterpreter's expected inputs format"
-algo_calc_values(c::AlgoCalcInputs) = (
+"The calculator inputs (a `NamedTuple`) which an `AlgoCalcContext` provides"
+algo_calc_values(c::AlgoCalcContext) = (
     size = c.size,    area = c.area,    ndims = c.ndims,
     seed = c.seed,
     region_min = c.region_min
 )
 
-"Evaluates a calculation (or a precompiled one) with the common MJ algo inputs, followed by any custom ones you defined"
-@inline algo_calc_evaluate(on_error, p::Union{CalcProgram, CalcPrecompiled}, c::AlgoCalcInputs; inputs...) = calc_evaluate(
-    p, c.rng, merge(algo_calc_values(c), values(inputs))
-    ;
-    on_error, context = c
-)
+"
+Evaluates a calculation (or a precompiled one) with the common MJ algo inputs,
+  followed by any custom ones you defined.
+"
+@inline function algo_calc_evaluate(on_error, p::Union{CalcProgram, CalcPrecompiled},
+                                    context
+                                    ; inputs...)
+    inner_context = algo_calc_context(context)
+    return calc_evaluate(
+        p, inner_context.rng,
+        merge(algo_calc_values(inner_context), values(inputs))
+        ;
+        on_error = on_error,
+        context = context
+    )
+end
+"
+Batch-evaluates a calculation (or a precompiled one) with the common MJ algo inputs,
+    followed by any custom ones you defined.
+
+The `inputs_each` parameter enumerates input data to evaluate --
+  each element must be a named tuple of calculator inputs,
+  plus any extra data you want for your `on_result`.
+
+The first lambda processes each new value: `(input::NamedTuple, result::CalcValue) -> nothing`.
+
+Each element's context is `context_each(inputs)`, by default always `context`
+  (`inputs` already includes the common MJ inputs).
+The common MJ inputs and the RNG always come from `context`,
+  so each element's context should wrap the same `AlgoCalcContext`.
+"
+function algo_calc_evaluate_each(on_result, on_error, inputs_each,
+                                 p::Union{CalcProgram, CalcPrecompiled},
+                                 context
+                                 ; context_each = Returns(context))
+    inner_context = algo_calc_context(context)
+    return calc_evaluate_each(
+        on_result, p, inner_context.rng,
+        Iterators.map(inputs_each) do inputs
+            return merge(algo_calc_values(inner_context), values(inputs))
+        end
+        ;
+        on_error, context_each
+    )
+end
 
 "
 Implements calculator function `cell_at(x, y, ...)`:
@@ -331,12 +371,17 @@ Implements calculator function `cell_at(x, y, ...)`:
 Out-of-bounds returns -1 by default,
   or else the extra value you put at the end of the function call (`cell_at(x, y, 'b')`).
 "
-algo_calc_cell_at(inputs::AlgoCalcInputs{N}, args::CalcValue...) where {N} =
-    algo_calc_cell_at_offset(inputs, ntuple(i -> 0, Val(N)), args...)
+algo_calc_cell_at(context, args::CalcValue...) = algo_calc_cell_at(algo_calc_context(context), args...)
+algo_calc_cell_at(context::AlgoCalcContext{N}, args::CalcValue...) where {N} = algo_calc_cell_at_offset(
+    context,
+    ntuple(i -> 0, Val(N)),
+    args...
+)
 "Like `algo_calc_cell_at()`, but the given offset is added to the coordinates"
-function algo_calc_cell_at_offset(inputs::AlgoCalcInputs{N}, offset::NTuple{N, Int},
+function algo_calc_cell_at_offset(_context, offset::NTuple{N, Int},
                                   args::CalcValue...
                                  )::CalcValue where {N}
+    context::AlgoCalcContext{N} = algo_calc_context(_context)
     default::CalcValue = if length(args) == N
         -1
     elseif length(args) == N + 1
@@ -353,12 +398,15 @@ function algo_calc_cell_at_offset(inputs::AlgoCalcInputs{N}, offset::NTuple{N, I
     end
     pos = ntuple(i -> (args[i]::Int) + offset[i], Val(N))
 
-    return checkbounds(Bool, inputs.grid, pos...) ? Int(inputs.grid[pos...]) : default
+    return checkbounds(Bool, context.grid, pos...) ? Int(context.grid[pos...]) : default
 end
 
 "
 The calculator environment with the algorithm's common definitions.
 Individual Ops can extend/override this environment with `CalcEnvironment(ALGO_CALC_ENV; extras...)`.
+
+Normally this environment requires an `AlgoCalcContext` as its context,
+  but you can wrap your own context around that by simply defining `algo_calc_context(c::MyContext) = ...`
 "
 const ALGO_CALC_ENV = CalcEnvironment(
     constants = (
@@ -377,6 +425,9 @@ const ALGO_CALC_ENV = CalcEnvironment(
     arrays = (:size, :region_min),
     chars = CELL_CODE_BY_CHAR
 )
+
+"Override for custom calculator context objects, to provide an `AlgoCalcContext` to the built-in calculator functions"
+algo_calc_context(c::AlgoCalcContext) = c
 
 
 #################################
