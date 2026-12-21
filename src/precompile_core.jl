@@ -49,7 +49,7 @@
         end
     end
 
-    # `@grammar`, `@calc` functions, and calculation thresholds, using a condensed copy of scenes/Floorplan.jl.
+    # `@split`, `@calc` functions, and calculation thresholds, using a condensed copy of scenes/Floorplan.jl.
     floorplan = markov_algo_parse("""
         @markovjunior 2 'L' begin
             @calc long() = grid_size_max_axis()
@@ -60,20 +60,20 @@
             @calc max_bath_width() = min(10, 0.75 * across())
             @calc n_windows() = size_average() / 4
 
-            @grammar begin
-                ROOT => inset(2, Lawn, House)
-                House => inset(1, Wall, Plan)
-                Plan => split(short(), WingA(w=1), Hall(3), WingB(w=1))
-                WingA(along() >= across()) => repeat(long(), RoomA(each(room_width())), Wall(1))
+            @split begin
+                ROOT => inset(2, House, Lawn)
+                House => inset(1, Plan, Wall)
+                Plan => slice(short(), WingA{w=1}, Hall{3}, WingB{w=1})
+                WingA(along() >= across()) => repeat(long(), RoomA{each(room_width())}, Wall{1})
                 WingA(along() < across()) => RoomA
-                WingB(along() >= across()) => repeat(long(), RoomB(each(room_width())), Wall(1))
+                WingB(along() >= across()) => repeat(long(), RoomB{each(room_width())}, Wall{1})
                 WingB(along() < across()) => RoomB
-                RoomA(along() < max_bath_width()) => split(short(), Bath, BathWall(1))
-                RoomA => split(short(), Dry, DryWall(1))
-                RoomB(along() < max_bath_width()) => split(short(), BathWall(1), Bath)
-                RoomB => split(short(), DryWall(1), Dry)
-                DryWall => split(long(), Wall(w=(1:3)), DryDoor(2), Wall(w=(1:3)))
-                BathWall => split(long(), Wall(w=(1:3)), BathDoor(1), Wall(w=(1:3)))
+                RoomA(along() < max_bath_width()) => slice(short(), Bath, BathWall{1})
+                RoomA => slice(short(), Dry, DryWall{1})
+                RoomB(along() < max_bath_width()) => slice(short(), BathWall{1}, Bath)
+                RoomB => slice(short(), DryWall{1}, Dry)
+                DryWall => slice(long(), Wall{w=(1:3)}, DryDoor{2}, Wall{w=(1:3)})
+                BathWall => slice(long(), Wall{w=(1:3)}, BathDoor{1}, Wall{w=(1:3)})
                 Lawn => _
                 Wall => 'b'
                 Hall => 'w'

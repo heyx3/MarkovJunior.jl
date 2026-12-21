@@ -11,7 +11,10 @@ end
 algo_calc_context(c::MathCalcContext) = c.base
 
 "The `@math` Op's simplified perlin noise function"
-function math_perlin_impl(ctx::MathCalcContext{N}, scale::CalcValue, seed::Optional{CalcValue} = nothing)::Float64
+function math_perlin_impl(ctx::MathCalcContext{N},
+                          scale::CalcValue,
+                          seed::Optional{CalcValue} = nothing
+                         )::Float64 where {N}
     actual_seed::Int = if isnothing(seed)
         ctx.base.seed
     elseif seed isa Int64

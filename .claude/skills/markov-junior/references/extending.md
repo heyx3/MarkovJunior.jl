@@ -12,15 +12,15 @@ this file only covers what no single file tells you.
 | DSL parser, `@calc` definitions | `src/dsl.jl` |
 | `AlgoState`, `markov_algo_*`, scoping helpers (`markov_opalgo_*`) | `src/algo.jl` |
 | Op / Bias interfaces, `markov_opbias_*` helpers | `src/algo_interfaces.jl` |
-| One Op each | `src/op_<name>.jl` (`@grammar` is the sub-module `OpGrammar`) |
+| One Op each | `src/op_<name>.jl` (`@split` is the sub-module `OpSplit`) |
 | Biases | `src/bias_field.jl`, `src/bias_temperature.jl` |
-| Calculator language (thresholds, boxes, grammar sizes, `@calc`) | `src/CalcInterpreter.jl`; its users are `thresholds.jl`, `boxes.jl`, `op_grammar.jl` |
+| Calculator language (thresholds, boxes, grammar sizes, `@calc`) | `src/CalcInterpreter.jl`; its users are `thresholds.jl`, `boxes.jl`, `op_split.jl` |
 | Cell types, areas | `src/cells.jl` |
 | GUI tool, IPC server, C++ client | `src/tool_*.jl`, `src/ipc_interface.jl`, `src_cpp/` |
 
 ## Scoped Ops and run state
 
-Contracts shared by `@within_box`, `@within_regions` and `@grammar`'s Op leaves, plus anything you write that runs Ops on part of the grid:
+Contracts shared by `@within_box`, `@within_regions` and `@split`'s Op leaves, plus anything you write that runs Ops on part of the grid:
 
 * They call `markov_opalgo_on_subgrid` (algo.jl), which swaps `algo_state.grid` for a view and runs the inner Ops on it.
   Everything size-relative inside (thresholds, `uv` boxes) is therefore relative to the view.

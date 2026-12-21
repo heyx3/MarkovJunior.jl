@@ -2,10 +2,10 @@
 #   and should be included after them.
 
 "
-The `@grammar` Op (`MarkovOpGrammar`): a split grammar which recursively divides the grid into labeled boxes,
+The `@split` Op (`MarkovOpSplit`): a split grammar which recursively divides the grid into labeled boxes,
   then paints the leaf boxes and runs Ops within them.
 "
-module OpGrammar
+module OpSplit
 
 using OrderedCollections, DataStructures
 using MacroTools: @capture
@@ -30,14 +30,14 @@ using ..MarkovJunior: @logic_logln, @logic_err, @markovjunior_assert,
 import ..MarkovJunior: markov_algo_run, markov_op_reallocates_grid, parse_markovjunior_op
 #
 
-export MarkovOpGrammar
+export MarkovOpSplit
 
 
 ##################
 #  Calculations
 
 "
-`@grammar` calculations get the algorithm's common inputs, but relative to the current region:
+`@split` calculations get the algorithm's common inputs, but relative to the current region:
   `size` (and so `area`) is the region's, and `cell_at()` starts at the region's first cell
   (though it can still read cells outside the region).
 
@@ -65,7 +65,7 @@ const CALC_ENV = CalcEnvironment(ALGO_CALC_ENV; functions = CALC_FUNCTIONS, inpu
 const CALC_SIZE_ENV = CalcEnvironment(ALGO_CALC_ENV; functions = CALC_FUNCTIONS, inputs = (:depth, :len),
                                      arrays = (:grid_size, ))
 
-"`place()` boxes get the same inputs as other `@grammar` calculations, plus the box inputs for each axis"
+"`place()` boxes get the same inputs as other `@split` calculations, plus the box inputs for each axis"
 const CALC_BOX_ENV = CalcEnvironment(ALGO_CALC_ENV; functions = CALC_FUNCTIONS,
                                     inputs = (:depth, CALC_BOX_AXIS_INPUTS...), arrays = (:grid_size, ))
 
@@ -78,13 +78,13 @@ const MAX_DEPTH = 1000
 const ERROR_COLOR = CELL_CODE_BY_CHAR['M']
 
 "
-Several places in `@grammar` implementation use a uint bit-field of axes.
+Several places in `@split` implementation use a uint bit-field of axes.
 This limits the max number of grid dimensions to that many bits.
 "
 const MAX_DIMENSIONS = 8 * sizeof(UInt32)
 
-"Logs a problem with a `@grammar` during a run, without stopping the algorithm"
-log_error(msg...) = @logic_err("@grammar error: ", msg...)
+"Logs a problem with a `@split` during a run, without stopping the algorithm"
+log_error(msg...) = @logic_err("@split error: ", msg...)
 
 
 ##################
@@ -92,18 +92,22 @@ log_error(msg...) = @logic_err("@grammar error: ", msg...)
 
 "
 The built-in `_` node, which has no rules and leaves its region untouched.
-It's always in `MarkovOpGrammar.symbols`, right after `ROOT_SYMBOL`.
+It's always in `MarkovOpSplit.symbols`, right after `ROOT_SYMBOL`.
 "
 const NOOP_SYMBOL = :_
-"The index of `NOOP_SYMBOL` in `MarkovOpGrammar.symbols`"
+"The index of `NOOP_SYMBOL` in `MarkovOpSplit.symbols`"
 const NOOP_SYMBOL_INDEX = 2
 
-"A branch to a child node from certain production rules -- `split()`, `repeat()`, `inset()`"
+"A branch to a child node from certain production rules -- `slice()`, `repeat()`, `inset()`"
 struct DefChild
     symbol_index::Int # The type of node being expanded into
     size::CalcProgram # The size of this child (usually pixel size, but depends on context and below fields)
     is_weight::Bool # If true, the 'size' is actually a relative weight for how much parent space we occupy
                     # If false, the 'size' is a literal size in pixels (usually, depending on context)
+
+    # Optional hard limits on a weighted child's final size in pixels.
+    weighting_min::Optional{CalcProgram}
+    weighting_max::Optional{CalcProgram}
 end
 
 
@@ -152,8 +156,8 @@ end
 #############################################
 #  Productions (composite and leaf nodes)
 
-"Splits the region along an axis into a sequence of children"
-struct ProdSplit
+"Slices the region along an axis into a sequence of children"
+struct ProdSlice
     axis::CalcProgram # Negative to lay the children out in reverse
     children::Vector{DefChild}
 end
@@ -190,8 +194,8 @@ struct ProdInset
     amounts::Vector{DefInsetAmount}
     per_axis::Bool
 
-    shell_symbol_index::Int
     core_symbol_index::Int
+    shell_symbol_index::Int
 
     # Changes the nodes used for specific faces on the shell, from the default 'shell_symbol_index'.
     shell_face_overrides::Vector{DefFaceOverride}
@@ -250,7 +254,7 @@ end
 A method to fill in a particular region, either by generating child nodes
   or writing pixels into it (a.k.a. a leaf node).
 "
-const Production = Union{ProdSplit, ProdRepeat, ProdInset, ProdPlace, ProdMirror, ProdRename, ProdColor, ProdBlock, ProdOp}
+const Production = Union{ProdSlice, ProdRepeat, ProdInset, ProdPlace, ProdMirror, ProdRename, ProdColor, ProdBlock, ProdOp}
 
 "
 Production rules are often referenced by their index in a master list.
@@ -289,7 +293,7 @@ A split grammar: starting from the whole grid,
 
 You can think of this as a tree, with Composite Nodes throughout and Leaf Nodes at the bottom.
 "
-struct MarkovOpGrammar <: AbstractMarkovOp
+struct MarkovOpSplit <: AbstractMarkovOp
     # If true, then biases inherited by this grammar are passed through to Ops within each sub-region.
     # Note that the biases always see the whole grid this grammar operates on!
     inherit_biases::Bool
@@ -302,7 +306,7 @@ struct MarkovOpGrammar <: AbstractMarkovOp
 end
 "The symbol whose box covers the whole grid"
 const ROOT_SYMBOL = :ROOT
-"The index of `ROOT_SYMBOL` in `MarkovOpGrammar.symbols`"
+"The index of `ROOT_SYMBOL` in `MarkovOpSplit.symbols`"
 const ROOT_SYMBOL_INDEX = 1
 
 
@@ -410,7 +414,7 @@ struct RunMirror{N}
 end
 
 "
-Everything that changes while a `@grammar` runs.
+Everything that changes while a `@split` runs.
 
 The first group of fields are global data.
 The last group of fields are short-term buffers.
@@ -434,8 +438,11 @@ struct RunState{N}
 
     # Short-term reusable buffers:
     rule_weights::Vector{Float64} # Per alternative rule of the region's symbol; 0 if ruled out
-    child_sizes::Vector{Float64} # Per child of a `split()` or `repeat()`, in pixels but not yet rounded
+    child_sizes::Vector{Float64} # Per child of a `slice()` or `repeat()`, in pixels but not yet rounded
     child_lengths::Vector{Int} # `child_sizes` rounded to whole pixels
+    child_mins::Vector{Float64} # Per child of a `slice()`, its min size in pixels (0 if unlimited)
+    child_maxes::Vector{Float64} # Per child of a `slice()`, its max size in pixels (Inf if unlimited)
+    child_is_settled::Vector{Bool} # Per child of a `slice()`, whether its size is final
     child_symbol_indices::Vector{Int} # Per child of a `repeat()`, its symbol
     shell_face_symbol_indices::Vector{Int} # Per face of an `inset()` or `place()`: -x, +x, -y, +y, etc
 end
@@ -451,6 +458,9 @@ function do_with_run_state(to_do, alloc, ::Val{N}) where {N}
         markov_allocator_acquire_array(alloc, (), Float64),
         markov_allocator_acquire_array(alloc, (), Float64),
         markov_allocator_acquire_array(alloc, (), Int),
+        markov_allocator_acquire_array(alloc, (), Float64),
+        markov_allocator_acquire_array(alloc, (), Float64),
+        markov_allocator_acquire_array(alloc, (), Bool),
         markov_allocator_acquire_array(alloc, (), Int),
         markov_allocator_acquire_array(alloc, (), Int)
     )
@@ -463,6 +473,9 @@ function do_with_run_state(to_do, alloc, ::Val{N}) where {N}
         markov_allocator_release_array(alloc, r.rule_weights)
         markov_allocator_release_array(alloc, r.child_sizes)
         markov_allocator_release_array(alloc, r.child_lengths)
+        markov_allocator_release_array(alloc, r.child_mins)
+        markov_allocator_release_array(alloc, r.child_maxes)
+        markov_allocator_release_array(alloc, r.child_is_settled)
         markov_allocator_release_array(alloc, r.child_symbol_indices)
         markov_allocator_release_array(alloc, r.shell_face_symbol_indices)
     end
@@ -470,7 +483,7 @@ end
 
 "The algorithm state while expanding a specific `RunRegion`"
 struct RunRegionExpansion{N, TCalcContext<:AlgoCalcContext{N}}
-    op::MarkovOpGrammar
+    op::MarkovOpSplit
     region::RunRegion{N}
     grid_size::CellIdx{N}
     run_state::RunState{N}
@@ -516,7 +529,7 @@ has_axis(mask::UInt32, axis::Integer)::Bool = !iszero(mask & (one(UInt32) << (ax
 ##################
 #  Runtime logic
 
-function markov_algo_run(op::MarkovOpGrammar,
+function markov_algo_run(op::MarkovOpSplit,
                          algo::MarkovAlgorithm, algo_state::AlgoState,
                          inherited_biases::Tuple{Vararg{AbstractMarkovBias}},
                          inherited_bias_states::Tuple,
@@ -524,7 +537,7 @@ function markov_algo_run(op::MarkovOpGrammar,
                          alloc = algo_state.allocator
                         )::OpChangedGrid where {N}
     if N > MAX_DIMENSIONS
-        error("@grammar supports at most ", MAX_DIMENSIONS, " dimensions; the grid has ", N)
+        error("@split supports at most ", MAX_DIMENSIONS, " dimensions; the grid has ", N)
     end
 
     return do_with_run_state(alloc, Val(N)) do run_state::RunState{N}
@@ -814,7 +827,7 @@ function markov_algo_run(op::MarkovOpGrammar,
 end
 
 # Inner Ops are forbidden from reallocating, which is checked at parse-time.
-markov_op_reallocates_grid(::MarkovOpGrammar) = false
+markov_op_reallocates_grid(::MarkovOpSplit) = false
 
 
 
@@ -850,8 +863,125 @@ function try_expand!(p::ProdRename, rule_i::Int, ctx::RunRegionExpansion{N})::Bo
     return true
 end
 
-function try_expand!(p::ProdSplit, rule_i::Int, ctx::RunRegionExpansion)::Bool
-    # Get the axis to split along.
+"
+Takes the space left over by a `slice()`'s explicitly-sized children,
+  and properly distributes it to its weighted children.
+
+At function start, `ctx.run_state.child_sizes` should hold each weighted child's weight.
+On a successful completion, that array will hold their pixel sizes and this returns `true`.
+On a failure (the `min`+`max` constraints can't all be met), returns `false`.
+"
+function distribute_weighted_space!(children::Vector{DefChild},
+                                    space::Float64, region_length::Int,
+                                    ctx::RunRegionExpansion)::Bool
+    # This technique comes from CSS flexbox:
+    #   children whose share goes out of bounds are settled at that bound,
+    #   then the rest of the space is shared again among the unsettled children,
+    #   repeat until nothing is out of bounds or bounds cannot be fixed.
+    TOLERANCE = 1e-6
+    sizes = ctx.run_state.child_sizes
+    mins = resize!(ctx.run_state.child_mins, length(children))
+    maxes = resize!(ctx.run_state.child_maxes, length(children))
+    is_settled = resize!(ctx.run_state.child_is_settled, length(children))
+
+    # Evaluate the limits, rounding them inwards to whole pixels so that rounding the sizes can't break them.
+    # Explicitly-sized children are already settled.
+    total_min::Float64 = 0.0
+    total_max::Float64 = 0.0
+    for (i, child) in enumerate(children)
+        is_settled[i] = !child.is_weight
+        if child.is_weight
+            mins[i] = isnothing(child.weighting_min) ? 0.0 :
+                          ceil(eval_amount(child.weighting_min, ctx; len=region_length) - TOLERANCE)
+            maxes[i] = isnothing(child.weighting_max) ? Inf :
+                           floor(eval_amount(child.weighting_max, ctx; len=region_length) + TOLERANCE)
+            if mins[i] > maxes[i]
+                return false
+            end
+            total_min += mins[i]
+            total_max += maxes[i]
+        end
+    end
+    if (space + TOLERANCE < total_min) || (space - TOLERANCE > total_max)
+        return false
+    end
+
+    # Decide which group of children shares the space, and settle the other group.
+    positive_weights_capacity::Float64 = 0.0
+    for (i, child) in enumerate(children)
+        if child.is_weight
+            positive_weights_capacity += (sizes[i] > 0) ? maxes[i] : mins[i]
+        end
+    end
+    zero_weights_share::Bool = (positive_weights_capacity < space - TOLERANCE)
+    remaining_space = space
+    for (i, child) in enumerate(children)
+        if !child.is_weight
+            continue
+        elseif (sizes[i] > 0) && zero_weights_share
+            sizes[i] = maxes[i]
+            is_settled[i] = true
+            remaining_space -= maxes[i]
+        elseif (sizes[i] <= 0) && zero_weights_share
+            sizes[i] = 1.0
+        elseif sizes[i] <= 0
+            sizes[i] = mins[i]
+            is_settled[i] = true
+            remaining_space -= mins[i]
+        end
+    end
+
+    # Every unsettled child now has a positive weight.
+    while true
+        total_weight::Float64 = 0.0
+        for i in 1:length(children)
+            if !is_settled[i]
+                total_weight += sizes[i]
+            end
+        end
+        if total_weight <= 0
+            # Every child has hit its limits!
+            # We succeed iff there is no space left to distribute.
+            return abs(remaining_space) <= TOLERANCE
+        end
+        share_per_weight = remaining_space / total_weight
+
+        # Total up how far the shares are pushed by their limits.
+        total_violation::Float64 = 0.0
+        for i in 1:length(children)
+            if !is_settled[i]
+                share = share_per_weight * sizes[i]
+                total_violation += clamp(share, mins[i], maxes[i]) - share
+            end
+        end
+
+        # If the violations cancel out, every child can be clamped to its limits and we're done.
+        if abs(total_violation) <= TOLERANCE
+            for i in 1:length(children)
+                if !is_settled[i]
+                    sizes[i] = clamp(share_per_weight * sizes[i], mins[i], maxes[i])
+                end
+            end
+            return true
+        end
+
+        # Otherwise settle the children which violate in the dominant direction, and try again.
+        for i in 1:length(children)
+            if !is_settled[i]
+                share = share_per_weight * sizes[i]
+                bound = (total_violation > 0) ? mins[i] : maxes[i]
+                if (total_violation > 0) ? (share < bound) : (share > bound)
+                    sizes[i] = bound
+                    is_settled[i] = true
+                    remaining_space -= bound
+                end
+            end
+        end
+    end
+end
+
+function try_expand!(p::ProdSlice, rule_i::Int, ctx::RunRegionExpansion)::Bool
+    # Get the axis to slice along.
     axis_calc_result = eval_axis(p.axis, ctx)
     if isnothing(axis_calc_result)
         return false
@@ -869,13 +999,11 @@ function try_expand!(p::ProdSplit, rule_i::Int, ctx::RunRegionExpansion)::Bool
     # Finalize the size of each child.
     can_fit::Bool = (() -> begin
         # Count the total space occupied by explicitly-sized children,
-        #   and the total weight allotted to relatively-sized children.
+        #   and the number of relatively-sized children.
         used_pixel_space::Float64 = 0.0
-        total_child_weight::Float64 = 0.0
         n_weighted_children::Int = 0
         for (size, child) in zip(child_sizes, p.children)
             if child.is_weight
-                total_child_weight += size
                 n_weighted_children += 1
             else
                 used_pixel_space += size
@@ -891,12 +1019,7 @@ function try_expand!(p::ProdSplit, rule_i::Int, ctx::RunRegionExpansion)::Bool
 
         # Give the extra space to the relatively-sized children, if any exist.
         if n_weighted_children > 0
-            for (i, child) in enumerate(p.children)
-                if child.is_weight
-                    child_sizes[i] = leftover * ((total_child_weight > 0) ? (child_sizes[i] / total_child_weight) : (1 / n_weighted_children))
-                end
-            end
-            return true
+            return distribute_weighted_space!(p.children, leftover, region_length, ctx)
         # Otherwise spread it out across the explicitly-sized children.
         elseif used_pixel_space > 0
             child_sizes .*= region_length / used_pixel_space
@@ -1024,9 +1147,6 @@ function try_expand!(p::ProdRepeat, rule_i::Int, ctx::RunRegionExpansion)::Bool
 end
 
 function try_expand!(p::ProdInset, rule_i::Int, ctx::RunRegionExpansion{N})::Bool where {N}
-    region = ctx.region
-    region_size = run_region_size(region)
-
     # Get the inset along each axis, on each side.
     eval_inset(c::CalcProgram) = convert(Int32, round(Int, eval_amount(c, ctx)))
     single_amount = p.per_axis ? zero(Int32) : eval_inset(p.amounts[1].min)
@@ -1053,21 +1173,23 @@ function try_expand!(p::ProdInset, rule_i::Int, ctx::RunRegionExpansion{N})::Boo
     end
 
     # The core can't be empty.
+    region_size = run_region_size(ctx.region)
     if any(axis -> (min_amounts[axis] + max_amounts[axis]) >= region_size[axis], 1:N)
         return false
     end
 
-    push_shell!(ctx, region.min + min_amounts, region.max - max_amounts,
-                p.shell_symbol_index, p.shell_face_overrides, p.core_symbol_index)
+    push_shell!(
+        ctx,
+        ctx.region.min + min_amounts,
+        ctx.region.max - max_amounts,
+        p.shell_symbol_index, p.shell_face_overrides, p.core_symbol_index
+    )
     return true
 end
 
 function try_expand!(p::ProdPlace, rule_i::Int, ctx::RunRegionExpansion{N})::Bool where {N}
-    region = ctx.region
-    region_size = run_region_size(region)
-
     # Calculate the box, relative to this region.
-    local_box = eval_calc_box(log_error, p.box, region_size) do calc, axis_inputs
+    local_box = eval_calc_box(log_error, p.box, run_region_size(ctx.region)) do calc, axis_inputs
         eval_calc(calc, ctx, 0; axis_inputs...)
     end
     if isnothing(local_box)
@@ -1075,10 +1197,13 @@ function try_expand!(p::ProdPlace, rule_i::Int, ctx::RunRegionExpansion{N})::Boo
     end
 
     # Push the inner box and the faces around it.
-    inner_offset = region.min - one(Int32)
-    push_shell!(ctx,
-                inner_offset + min_inclusive(local_box), inner_offset + max_inclusive(local_box),
-                p.outer_symbol_index, p.shell_face_overrides, p.inner_symbol_index)
+    inner_offset = ctx.region.min - one(Int32)
+    push_shell!(
+        ctx,
+        inner_offset + min_inclusive(local_box),
+        inner_offset + max_inclusive(local_box),
+        p.outer_symbol_index, p.shell_face_overrides, p.inner_symbol_index
+    )
     return true
 end
 
@@ -1416,50 +1541,77 @@ function parse_symbol(inputs::MacroParserInputs, loc, expr,
     end
 end
 
-"Parses a child node expression, like `Room` or `Wall(3)` or `Gap(w=2)`"
+"Parses a child node expression, like `Room` or `Wall{3}` or `Gap{w=2, min=4}`"
 function parse_child(inputs::MacroParserInputs, loc, expr,
                      symbol_idx_lookup::Dict{Symbol, Int}
                      ;
                      allow_weight::Bool)::DefChild
-    # Split the name from the size.
+    # Split the name from the size arguments.
     nameExpr = nothing
-    sizeExpr = nothing
+    argExprs = nothing
     if expr isa Symbol
         nameExpr = expr
-    elseif !@capture(expr, nameExpr_()) &&
-           !@capture(expr, nameExpr_(sizeExpr_))
-    #begin
-        raise_parse_error(loc, inputs, "Expected a child like `Room`, `Wall(3)`, or `Gap(w=2)`; got `", expr, "`")
+        argExprs = [ ]
+    elseif !@capture(expr, nameExpr_{argExprs__})
+        raise_parse_error(loc, inputs,
+            "Expected a child like `Room`, `Wall{3}`, or `Gap{w=2, min=4}`; got `", expr, "`"
+        )
     end
     symbol_index = parse_symbol(inputs, loc, nameExpr, symbol_idx_lookup)
 
-    # Interpret the size.
-    (size, is_weighted) = if @capture(sizeExpr, each(__))
-        raise_parse_error(loc, inputs, "Only the children of `repeat()` can use `each(...)`; got `", expr, "`")
-    elseif isnothing(sizeExpr)
-        if !allow_weight
-            raise_parse_error(loc, inputs, "Child `", expr, "` needs a size in pixels, like `", nameExpr, "(3)`")
+    # Separate the pixel size from the weighted settings (`w=`, `min=`, `max=`).
+    pixel_size_exprs = [ ]
+    weighted_settings = Dict{Symbol, Any}()
+    for a in argExprs
+        if Base.isexpr(a, :(=)) # Inside braces, Julia parses `w=...` as an assignment
+            if !in(a.args[1], (:w, :min, :max))
+                raise_parse_error(loc, inputs,
+                    "A child's settings are `w=...`, `min=...`, and `max=...`; got `", expr, "`"
+                )
+            elseif haskey(weighted_settings, a.args[1])
+                raise_parse_error(loc, inputs, "`", a.args[1], "` is given more than once in `", expr, "`")
+            end
+            weighted_settings[a.args[1]] = a.args[2]
+        else
+            push!(pixel_size_exprs, a)
         end
-        (calc_compile(1, CALC_SIZE_ENV), true)
-    elseif Base.isexpr(sizeExpr, :kw)
-        if sizeExpr.args[1] != :w
-            raise_parse_error(loc, inputs, "A child's weight is written `w=...`; got `", expr, "`")
-        elseif !allow_weight
-            raise_parse_error(loc, inputs, "Child `", expr, "` needs a size in pixels, not a weight")
-        end
-        weight = parse_markovjunior_calc(inputs, loc, sizeExpr.args[2], CALC_SIZE_ENV, "Weight")
-        (weight, true)
-    else
-        pixel_size = parse_markovjunior_calc(inputs, loc, sizeExpr, CALC_SIZE_ENV, "Size")
-        (pixel_size, false)
     end
 
-    return DefChild(symbol_index, size, is_weighted)
+    # Interpret the size.
+    if length(pixel_size_exprs) > 1
+        raise_parse_error(loc, inputs, "Child `", expr, "` has more than one size")
+    elseif !isempty(pixel_size_exprs)
+        size_expr = only(pixel_size_exprs)
+        if @capture(size_expr, each(__))
+            raise_parse_error(loc, inputs, "Only the children of `repeat()` can use `each(...)`; got `", expr, "`")
+        elseif !isempty(weighted_settings)
+            raise_parse_error(loc, inputs,
+                "Child `", expr, "` has a size in pixels, so it can't also have `w=`, `min=`, or `max=`"
+            )
+        end
+        pixel_size = parse_markovjunior_calc(inputs, loc, size_expr, CALC_SIZE_ENV, "Size")
+        return DefChild(symbol_index, pixel_size, false, nothing, nothing)
+    elseif !allow_weight
+        raise_parse_error(loc, inputs, "Child `", expr, "` needs a size in pixels, like `", nameExpr, "{3}`")
+    else
+        parse_setting(name, description) = if haskey(weighted_settings, name)
+            parse_markovjunior_calc(inputs, loc, weighted_settings[name], CALC_SIZE_ENV, description)
+        else
+            nothing
+        end
+        return DefChild(
+            symbol_index,
+            something(parse_setting(:w, "Weight"), calc_compile(1, CALC_SIZE_ENV)),
+            true,
+            parse_setting(:min, "Min size"),
+            parse_setting(:max, "Max size")
+        )
+    end
 end
 
 "
 Parses a child node expression, just like `parse_child()`,
-  but with support for `each(...)` syntax in the size (like `Room(each(3:5))`).
+  but with support for `each(...)` syntax in the size (like `Room{each(3:5)}`).
 
 Includes a second return value for whether the `each(...)` syntax was used.
 "
@@ -1468,7 +1620,7 @@ function parse_child_eachable(inputs::MacroParserInputs, loc, expr,
                              )::Tuple{DefChild, Bool}
     nameExpr = nothing
     eachArgs = nothing
-    per_copy = @capture(expr, nameExpr_(each(eachArgs__)))
+    per_copy = @capture(expr, nameExpr_{each(eachArgs__)})
 
     if per_copy
         if length(eachArgs) != 1
@@ -1478,7 +1630,7 @@ function parse_child_eachable(inputs::MacroParserInputs, loc, expr,
                 "\n]"
             )
         else
-            expr = Expr(:call, nameExpr, eachArgs[1])
+            expr = Expr(:curly, nameExpr, eachArgs[1])
         end
     end
 
@@ -1607,14 +1759,14 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
         end
     elseif expr isa Symbol
         return ProdRename(parse_symbol(inputs, loc, expr, symbol_idx_lookup))
-    elseif @capture(expr, split(axisExpr_, childExprs__))
+    elseif @capture(expr, slice(axisExpr_, childExprs__))
         if isempty(childExprs)
             raise_parse_error(loc, inputs,
-                "Expected `split(axis, children...)` with at least one child; got `",
+                "Expected `slice(axis, children...)` with at least one child; got `",
                 expr, "`"
             )
         end
-        return ProdSplit(
+        return ProdSlice(
             parse_axis(inputs, loc, axisExpr),
             DefChild[
                 parse_child(inputs, loc, c, symbol_idx_lookup; allow_weight=true)
@@ -1625,7 +1777,7 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
         (args, keywords) = parse_call_args(inputs, loc, expr, (:leftover, ))
         if !in(length(args), 2:3)
             raise_parse_error(loc, inputs,
-                "Expected `repeat(axis, Child(size)[, Separator(size)][; leftover=...])`",
+                "Expected `repeat(axis, Child{size}[, Separator{size}][; leftover=...])`",
                 "; got `", expr, "`"
             )
         end
@@ -1681,7 +1833,7 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
         (args, _) = parse_call_args(inputs, loc, expr, ())
         if length(args) < 3
             raise_parse_error(loc, inputs,
-                "Expected `inset(amount, Shell, Core, faces...)`; got only ",
+                "Expected `inset(amount, Core, Shell, faces...)`; got only ",
                 length(args), " parameters"
             )
         end
@@ -1752,24 +1904,28 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
         return ProdBlock(scale_ops_normalize_block(UpscaleCellDest, block, n_block_dims))
     elseif Base.isexpr(expr, :macrocall)
         ops = parse_markovjunior_sequence_main_block(expr, loc, inputs)
-        check_markovjunior_scoped_ops(inputs, loc, "`@grammar`", ops)
+        check_markovjunior_scoped_ops(inputs, loc, "`@split`", ops)
         return ProdOp(only(ops))
+    elseif @capture(expr, *(__)) || @capture(expr, _ / _)
+        raise_parse_error(loc, inputs,
+            "A rule's weight goes on the left side, like `Room *2 => production`; got `", expr, "`"
+        )
     else
         raise_parse_error(loc, inputs,
-            "Expected `split()`, `repeat()`, `inset()`, `place()`, `mirror()`, ",
+            "Expected `slice()`, `repeat()`, `inset()`, `place()`, `mirror()`, ",
             "another symbol, a 'C' color, `_`, a `[ ... ]` block, or an Op; got `",
             expr, "`"
         )
     end
 end
 
-function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInputs,
+function parse_markovjunior_op(::Val{Symbol("@split")}, inputs::MacroParserInputs,
                                loc, expr_args, expr_line)
     # Extract the different kinds of arguments and validate.
     expr_args = collect(Any, expr_args)
     inherit_biases::Bool = !isempty(expr_args) && (expr_args[1] == :inherit_biases)
     if !in(length(expr_args), (1 + inherit_biases):2)
-        raise_parse_error(loc, inputs, "Expected `@grammar [inherit_biases] begin ... end`")
+        raise_parse_error(loc, inputs, "Expected `@split [inherit_biases] begin ... end`")
     end
     rule_defs::Vector = begin
         block = expr_args[1 + inherit_biases]
@@ -1790,7 +1946,8 @@ function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInp
         symbols = [ Symbol(), Symbol() ]
         symbols[ROOT_SYMBOL_INDEX] = ROOT_SYMBOL
         symbols[NOOP_SYMBOL_INDEX] = NOOP_SYMBOL
-        rule_sources = Vector{@NamedTuple{loc::Any, symbol_idx::Int, guard::Any, rhs::Any, n_calc_defs::Int}}()
+        rule_sources = Vector{@NamedTuple{loc::Any, symbol_idx::Int, guard::Any, weight::Any, rhs::Any,
+                                          n_calc_defs::Int}}()
         parse_markovjunior_block(rule_defs) do rule_loc, line
             rule_loc = something(rule_loc, loc)
 
@@ -1799,7 +1956,7 @@ function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInp
                 return nothing
             end
 
-            # Otherwise it's a real rule, like `Node => split(...)`.
+            # Otherwise it's a real rule, like `Node => slice(...)`.
             with_parser_stacktrace(inputs, "Rule $(length(rule_sources) + 1)") do
                 lhsExpr = nothing
                 rhsExpr = nothing
@@ -1808,17 +1965,36 @@ function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInp
                                       "Expected a rule like `Name => production`; got `", line, "`")
                 end
 
-                # The left side should be `Node` or `Node(guard)`.
+                # The left side may end with a weight, `*N` or `/N`.
+                # Note that a node and its guard are never arithmetic,
+                #   so any top-level multiplication or division is a weight.
+                unweightedExpr = nothing
+                weightExprs = nothing
+                divisorExpr = nothing
+                weight_expr = if @capture(lhsExpr, *(unweightedExpr_, weightExprs__)) && !isempty(weightExprs)
+                    if length(weightExprs) == 1
+                        weightExprs[1]
+                    else
+                        Expr(:call, :*, weightExprs...)
+                    end
+                elseif @capture(lhsExpr, unweightedExpr_ / divisorExpr_)
+                    :( 1 / $divisorExpr )
+                else
+                    unweightedExpr = lhsExpr
+                    1
+                end
+
+                # The rest should be `Node` or `Node(guard)`.
                 nameExpr = nothing
                 guardExpr = nothing
-                if @capture(lhsExpr, nameExpr_Symbol(guardExpr_))
+                if @capture(unweightedExpr, nameExpr_Symbol(guardExpr_))
                     # (local vars already captured)
-                elseif lhsExpr isa Symbol
-                    nameExpr = lhsExpr
+                elseif unweightedExpr isa Symbol
+                    nameExpr = unweightedExpr
                 else
                     raise_parse_error(rule_loc, inputs,
-                        "Expected a symbol, optionally with a guard like `Room(size_min() > 3)`; got ",
-                        "`", lhsExpr, "`"
+                        "Expected a symbol, optionally with a guard and/or weight ",
+                        "like `Room(size_min() > 3) *2`; got `", lhsExpr, "`"
                     )
                 end
                 if nameExpr == NOOP_SYMBOL
@@ -1831,13 +2007,13 @@ function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInp
                     push!(symbols, nameExpr)
                     length(symbols)
                 end
-                push!(rule_sources, (loc=rule_loc, symbol_idx=symbol_index, guard=guardExpr, rhs=rhsExpr,
-                                     n_calc_defs=length(inputs.calc_stack)))
+                push!(rule_sources, (loc=rule_loc, symbol_idx=symbol_index, guard=guardExpr, weight=weight_expr,
+                                     rhs=rhsExpr, n_calc_defs=length(inputs.calc_stack)))
             end
         end
         if !any(r -> (r.symbol_idx == ROOT_SYMBOL_INDEX), rule_sources)
             raise_parse_error(loc, inputs,
-                              "`@grammar` needs a `", ROOT_SYMBOL, "` rule, for the whole grid")
+                              "`@split` needs a `", ROOT_SYMBOL, "` rule, for the whole grid")
         end
 
         # Now that we have all the metadata, parse each rule.
@@ -1859,28 +2035,8 @@ function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInp
                         parse_markovjunior_calc(inputs, rule.loc, rule.guard, CALC_ENV, "Guard")
                     end
 
-                    # Separate the weight (a trailing `*N` or `/N`) from the production.
-                    # Note that productions are never arithmetic,
-                    #   so any top-level multiplication or division is a weight.
-                    productionExpr = nothing
-                    weightExprs = nothing
-                    divisorExpr = nothing
-                    weight_expr = if @capture(rule.rhs, *(productionExpr_, weightExprs__)) && !isempty(weightExprs)
-                        if length(weightExprs) == 1
-                            weightExprs[1]
-                        else
-                            Expr(:call, :*, weightExprs...)
-                        end
-                    elseif @capture(rule.rhs, productionExpr_ / divisorExpr_)
-                        :( 1 / $divisorExpr )
-                    else
-                        productionExpr = rule.rhs
-                        1
-                    end
-
-                    # Parse and store.
-                    weight = parse_markovjunior_calc(inputs, rule.loc, weight_expr, CALC_ENV, "Weight")
-                    production = parse_production_rule(inputs, rule.loc, productionExpr, symbol_idx_lookup)
+                    weight = parse_markovjunior_calc(inputs, rule.loc, rule.weight, CALC_ENV, "Weight")
+                    production = parse_production_rule(inputs, rule.loc, rule.rhs, symbol_idx_lookup)
                     push!(rules_per_symbol[rule.symbol_idx], DefRule(guard, weight, production))
                 end
             end
@@ -1889,7 +2045,7 @@ function parse_markovjunior_op(::Val{Symbol("@grammar")}, inputs::MacroParserInp
             inputs.calc_stack = all_calc_defs
         end
 
-        return MarkovOpGrammar(inherit_biases, symbols, rules_per_symbol)
+        return MarkovOpSplit(inherit_biases, symbols, rules_per_symbol)
     end
 end
  

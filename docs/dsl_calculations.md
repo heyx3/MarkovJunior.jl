@@ -74,7 +74,7 @@ Other trigonometry, like `asin` or `atan`, isn't available yet as it's not easy 
 Virtually every expression across every algorithm can reference the below:
 
 * `size`: the resolution of the current grid, as an array (see below).
-  A few places give a different size instead, such as `@grammar` giving the current region's size.
+  A few places give a different size instead, such as `@split` giving the current region's size.
 * `area`: how many pixels/voxels are being worked on.
   Usually that's `size_prod()`, but inside [`@within_regions`](dsl.md#within_regions)
     it only counts the region's own cells, not the dummy cells filling out its bounding box.

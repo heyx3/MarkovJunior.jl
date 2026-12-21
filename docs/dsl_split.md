@@ -1,12 +1,12 @@
-# `@grammar`
+# `@split`
 
 
-The syntax is `@grammar [inherit_biases] begin ... end`.
+The syntax is `@split [inherit_biases] begin ... end`.
 Inside the block are a set of rules.
 Each rule describes how a specific node may paint its area or break down into smaller nodes:
   `Node => production`.
 
-Like other Ops, `@grammar` supports [calculator expressions](dsl.md#calculations) --
+Like other Ops, `@split` supports [calculator expressions](dsl.md#calculations) --
   random ranges, region size queries (`size(x)`, `size_max_axis()`, `size_average()`), etc.
 In some places (mentioned below) you can surround a whole expression with `each(...)`,
   to force it to be recomputed each time it's needed.
@@ -31,11 +31,13 @@ Special calculator values are as follows:
 The root node of the grid has the special name `ROOT`, and there must be at least one rule for it.
 
 Each kind of node can have *several* rule options, which are chosen randomly.
-The random choice can be weighted by adding `*n` or `/n` at the end of a production rule
-  to make it `n` times more or less likely respectively.
+The random choice can be weighted by adding `*n` or `/n` to the left side of a rule,
+  for example `Node *3 => production` makes that production rule 3x as likely as its competitors.
 
 Rules can be conditional on a "guard", for example `Node(size(x) > 5) => production`
   only applies to areas that are more than 5 pixels wide on the X axis.
+A guard comes before a weight, e.g. `Node(size(x) > 5) *3 => production`.
+
 If no options fit a particular region, it's left alone (a.k.a. the `_` production rule).
 
 ## Production rules
@@ -60,7 +62,7 @@ GroundLevel => [
 ]
 ````
 * An Op can do arbitrary complex operations in the region. If you want outside biases to pass through to these ops,
-  add `inherit_biases` to the grammar like `@grammar inherit_biases begin ... end`.
+  add `inherit_biases` to the grammar like `@split inherit_biases begin ... end`.
 ````julia
 Maze => @sequence begin
     @rewrite 1 b => w
@@ -78,37 +80,53 @@ The remaining rules divide their region into smaller nodes in various ways, list
 > *However a paren-list of one element needs an extra comma at the end, `(2, )`,*
 > *because `(2)` parses as just the number 2.*
 
-### `split()`
+### `slice()`
 
-`split(axis, children...)` splits a region along one axis into a specific sequence of children.
+`slice(axis, children...)` slices a region along one axis into a specific sequence of children.
 
-Each child may set a specific size along that axis `ChildA(3)`, or a size expression `ChildB(2:5)`.
-If a child would have size <= 0, it is skipped,
+Each child may set a specific size along that axis `ChildA{3}`, or a size expression `ChildB{2:5}`.
+Extra space left over is distributed among all children
+  (unless there are weighted-size children; see next section).
+
+If a child would have size <= 0 it is skipped,
   however if *all* children have size <= 0 then the production rule is not used.
-Similarly if the children are too large to fit the region, then the production rule is not used.
+Similarly if the children would be too large to fit the region, then the production rule is not used.
 
-Children may also use "weighted size", to spread themselves across the region dynamically
-  after the other children are accounted for.
-For example `ChildA(3), ChildB(w=0:4), ChildC(len/6), ChildD(w=1)` will use 3 pixels for A,
-  1/6 the region length for child C,
-  then the remaining length is distributed between B and D based on their weights.
+#### Weighted Size
 
-A child may have weighted size <=0, causing it to be skipped.
-But for convenience, if *all* weighted children have weight <=0, they are treated as having weight 1 instead.
-If there are no weighted children, then extra space is spread among the explicitly-sized children.
+Children may have a weight instead of an explicit size.
+These children are sized dynamically after the others are accounted for.
+When these children exist, no extra space is ever given to the other explicitly-sized children --
+  instead if there is too much space to even fit the weighted children, the production rule is not used.
 
-If no size expression is used for a child, it implicitly has `w=1`.
+For example `slice(x, ChildA{3}, ChildB{w=0:4, max=10}, ChildC{len/6}, ChildD{w=1, min=3})`
+  will use 3 pixels for A, 1/6 the region width for child C,
+  then distribute the remaining width between B and D based on their relative weights.
+Child D will be given at least 3 pixels; Child B will take no more than 10.
+If there is not enough horizontal space to give Child D at least 3 pixels, this production rule is not used.
+If all weighted children have a `max` and there is leftover space after maxing them all out,
+  this production rule is not used.
+
+If a child has no size at all, it implicitly has a weighted size of 1.
+
+Note that if explicit children alread take the whole space,
+  then weighted children get size 0 and are skipped.
+This can also happen if the child has weight <=0.
+
+If a child has weight<=0 but also a `min`, then it will get exactly the `min` in most cases.
+If leftover space is available after everything else,
+  those weight<=0 children all take it in equal portions.
 
 ### `repeat()`
 
-`repeat(axis, Child(size), ...)` splits along an axis and fits as many copies of `Child` as possible.
-If the region isn't big enough to fit even a single child, this production rule is not available to this region.
+`repeat(axis, Child{size})` splits along an axis and fits as many copies of `Child` as possible.
+If the region isn't big enough to fit even a single child, this production rule is not used.
 
-If you want each child to have a different size, use `each`: `repeat(z, Story(each(3:6)))`.
-If you just do `repeat(z, Story(3:6))` then a single randomized size is reused for *all* children!
+If you want each child to have a different size, use `each`: `repeat(z, Story{each(3:6)})`.
+If you just do `repeat(z, Story{3:6})` then a single randomized size is reused for *all* children!
 
-You can provide a second "separator" node that sits in-between each pair of `Child`:
-  `repeat(x, Room(6), Wall(each(1:3)))`.
+You can provide a second "separator" node that sits in-between each pair of children:
+  `repeat(x, Room{6}, Wall{each(1:3)})`.
 
 Often a bit of extra space is left over, not enough for another child,
   and you can control where it goes by adding `leftover=mode`.
@@ -121,7 +139,7 @@ The following modes are available:
 
 ### `inset()`
 
-`inset(amount, Shell, Core)` splits the region into a Shell of pixel thickness `amount`,
+`inset(amount, Core, Shell)` splits the region into a Shell of pixel thickness `amount`,
   and a Core inside it.
 If the shell is too large (the core would be empty), this rule is not available to this region.
 
@@ -132,11 +150,11 @@ Missing axes implicitly use 0, meaning a 2D inset on a 3D grid does not have she
 The shell is divided into one node per face, for example a 2D `inset` has up to four shell nodes.
 Shell priority goes to the lowest axes, meaning the X faces are largest and in 3D the Z faces are smallest.
 You can change the shell node for specific faces by appending them to the end of the rule:
-  `inset(1, Walls, Inside,   -z => Ground, z => Roof)`.
+  `inset(1, Inside, Walls,   -z => Ground, z => Roof)`.
 
 If using different inset amounts per-axis, you can go further and provide different values
   for each side of an axis: `[low, high]`.
-For example `inset([1, [0, 2]], Shell, Core)` has 1-pixel shell on the sides, no shell on bottom,
+For example `inset([1, [0, 2]], Core, Shell)` has 1-pixel shell on the sides, no shell on bottom,
   and 2-pixel shell on top.
 
 ### `place()`
@@ -180,4 +198,4 @@ If you only want to mirror the node layout rather than individual pixels, add `l
 This produces a symmetric overall structure, but with unique details wherever you sample blocks or execute Ops.
 Blocks themselves are not mirrored, so they introduce a fundamental asymmetry.
 You can manually introduce boundaries where the layout stops being mirrored any deeper,
-  by using a nested `@grammar` Op for that region.
+  by using a nested `@split` Op for that region.

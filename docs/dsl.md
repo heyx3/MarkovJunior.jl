@@ -31,7 +31,7 @@ You could also think of it as defining an *animation*,
     - [Args](#args)
     - [Color sets](#color-sets)
     - [Non-square regions](#non-square-regions)
-  - [`@grammar`](#grammar)
+  - [`@split`](#split)
   - [`@upscale`](#upscale)
   - [`@downscale`](#downscale)
   - [`@convolve`](#convolve)
@@ -88,8 +88,8 @@ For example:
     @calc BorderSize() = 5 # Custom function definition, used below
 
     # Divide the region up at a high level.
-    @grammar begin
-        ROOT => inset(BorderSize(), Border, Main)
+    @split begin
+        ROOT => inset(BorderSize(), Main, Border)
         Border => 'N' # Border area is brown
 
         Main => @sequence begin
@@ -633,7 +633,7 @@ It's supposed to represent the total number of pixels being operated on,
   and usually that equals the product of the grid size along each axis (`size_prod()`),
   but inside regions it is different (and potentially much smaller!)
 
-## `@grammar`
+## `@split`
 
 A "split grammar" which recursively divides the grid into named regions, forming a tree.
 The leaf nodes of this tree fill their space with a single color, a block (using Nearest sampling),
@@ -641,18 +641,18 @@ The leaf nodes of this tree fill their space with a single color, a block (using
 
 ````julia
 # Sample grammar for a 2D sidescrolling space.
-@grammar begin
+@split begin
     # Split the world vertically into ground, then floors, then roof.
     # Ground is always 3 pixels tall; roof is 15% of the total area height;
     #   floors take everything else.
-    ROOT => split(y, Ground(3), Floors, Roof(0.15 * len))
+    ROOT => slice(y, Ground{3}, Floors, Roof{0.15 * len})
 
     # The Floors area splits into floors of randomized height, at least 4 pixels each.
-    Floors => repeat(y, Floor(each(4:6)))
+    Floors => repeat(y, Floor{each(4:6)})
     # Without the 'each(...)', a random height would be chosen once and re-used for every floor!
 
     # Each floor is an Interior surrounded on all sides by a 1-pixel wall.
-    Floor => inset(1, Solid, Interior)
+    Floor => inset(1, Interior, Solid)
 
     # Define the colors used for different parts of the scene.
     Solid => 'N'
@@ -661,38 +661,38 @@ The leaf nodes of this tree fill their space with a single color, a block (using
 
     # Each interior is usually one room; large-enough interiors might be split into several.
     Interior                  => Room
-    Interior(size(x) > 12) => split(x,
+    Interior(size(x) > 12) => slice(x,
         # This child node has a relative size of 1-3.
         # The below Interior has a relative size of 2,
         #   so this Room ranges from 1/3 to 3/5 of the interior space.
-        Room(w=1:3),
+        Room{w=1:3},
 
         # Doorway takes up exactly one pixel of the interior space.
         # The other relatively-sized nodes do not include this 1 pixel.
-        Doorway(1),
+        Doorway{1},
 
         # Interior takes up a relative size of 2,
         #   against the Room node's randomized 1-3.
-        Interior(w=2)
+        Interior{w=2}
     )
 
     # A doorway is at least 2 pixels tall, and ideally leaves some space above it for Solid.
-    Doorway => split(y,
-        Door(
+    Doorway => slice(y,
+        Door{
             # We define a random range of allowed heights,
             #   then curve its distribution downward with 'curve(range, 3)'.
             # The value '3' is an exponent (so 0-1 values would curve upwards);
             #   most doors will have the minimum height of 2.
             curve(2 : max(2, size(y)-1),
                   3)
-        ),
+        },
         Solid
     )
 
     # Rooms are usually filled with empty space.
     # If they are tall enough, they sometimes have stuff hanging from the ceiling.
     Room => 'b'
-    Room(size(y) > 3) => (@sequence begin
+    Room(size(y) > 3) /3 => @sequence begin
         # Mark the walkable bottom area of the room with Yellow.
         @fill 'Y' pixel(min=1, size=(len, 2))
         # Fill the rest with some hanging details.
@@ -702,7 +702,7 @@ The leaf nodes of this tree fill their space with a single color, a block (using
         end
         # Undo the markings.
         @rewrite Y => b
-    end) /3
+    end
 
     # Ground consists of grass sitting on top of rock.
     # This hard-coded 1-wide 2-tall block is stretched across every Ground region.
@@ -713,7 +713,7 @@ The leaf nodes of this tree fill their space with a single color, a block (using
 end
 ````
 
-For details, [see the companion doc](dsl_grammar.md).
+For details, [see the companion doc](dsl_split.md).
 
 ## `@upscale`
 

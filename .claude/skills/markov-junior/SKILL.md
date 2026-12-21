@@ -16,7 +16,7 @@ This file is for **writing algorithms**. Other files, read only when needed:
 
 *Writing algorithms, in depth:*
 * [references/field-bias.md](references/field-bias.md): every `field(...)` option, `temperature`, `solve`.
-* [references/grammar.md](references/grammar.md): `@grammar` constructs, alternatives, calculations.
+* [references/split.md](references/split.md): `@split` constructs, alternatives, calculations.
 * [references/within-regions.md](references/within-regions.md): `@within_regions` rules, regions, masking, selection.
 * [references/symmetry.md](references/symmetry.md): symmetry for multidimensional block rules.
 
@@ -108,8 +108,8 @@ For data that must change *during* a run, use a custom Op writing to the data st
 @calc half(a) = a / 2
 ```
 
-* Usable in any threshold, box, or `@grammar` calculation. Can be written anywhere an Op or grammar rule can,
-  and is visible to everything after it until the end of its block (a block of Ops, or a `@grammar`'s rules).
+* Usable in any threshold, box, or `@split` calculation. Can be written anywhere an Op or grammar rule can,
+  and is visible to everything after it until the end of its block (a block of Ops, or a `@split`'s rules).
 * Redefining a name replaces it from then on; the new body can call the old one (`@calc f() = f() + 1`).
   A body only sees definitions before it, so recursion is impossible.
 * Arguments are evaluated once, by value. A body sees the caller's environment (`size`, `area`, ...) plus its own
@@ -334,16 +334,16 @@ end field(-O)                         # biases pick which regions run (up to the
   other regions' cells in that box are masked (default black, or `BY(w) => ...`), and writes outside the region are reverted.
 * The biases choose which regions run, unless `inherit_biases`. No `@upscale`/`@downscale` inside.
 
-## `@grammar`: split grammar over the whole current grid
+## `@split`: split grammar over the whole current grid
 
-`@grammar [inherit_biases] begin ... end`. Details: [references/grammar.md](references/grammar.md).
+`@split [inherit_biases] begin ... end`. Details: [references/split.md](references/split.md).
 
 ```julia
-@grammar begin
-    ROOT => split(y, Ground(3), Floors, Roof(0.15len))   # `ROOT` = the whole current grid; sizes are pixels
-    Floors => repeat(y, Floor(6))                        # as many copies as fit
-    Floor => inset(1, Wall, Interior)                    # a 1-pixel shell and a core
-    Wall => split(size_max_axis(), Solid, Door(1), Solid) /2   # `/2` = weight, among alternatives for `Wall`
+@split begin
+    ROOT => slice(y, Ground{3}, Floors, Roof{0.15len})   # `ROOT` = the whole current grid; sizes are pixels
+    Floors => repeat(y, Floor{6})                        # as many copies as fit
+    Floor => inset(1, Interior, Wall)                    # a 1-pixel shell and a core
+    Wall /2 => slice(size_max_axis(), Solid, Door{1}, Solid)   # `/2` = weight, among alternatives for `Wall`
     Wall => Solid
     Interior(size_max() > 12) => Room                    # `(...)` = guard: only if true
     Solid => 'N'                                         # a color char paints the region
@@ -374,7 +374,7 @@ end
 * Block cells may be a color, a `{...}` set (random pick per pixel), or `_` (the source pixel's color).
 * Each block axis must be 1 (extruded) or equal its factor. Remember block literals swap Julia's first two axes,
   so `[ a b c ]` is 3x1 and `[ a ; b ]` is 1x2.
-* Reallocates the grid, so it can't go inside `@within_box`/`@within_regions`/`@grammar`.
+* Reallocates the grid, so it can't go inside `@within_box`/`@within_regions`/`@split`.
 
 ## `@downscale`: shrink the grid
 
@@ -413,7 +413,7 @@ end
 * **Source and dest of a rule must have the same pixel count**, and a dest set the same length as its source set.
 * **Scalar vs. vector boxes:** `5` applies to every axis; `(5,)` only to axis 1.
 * **Empty `begin ... end` Op blocks are a parse error**, as is a block of Ops as a `@within_regions` rule body.
-* **`@upscale`/`@downscale` can't be nested** in `@within_box`, `@within_regions` or `@grammar`.
+* **`@upscale`/`@downscale` can't be nested** in `@within_box`, `@within_regions` or `@split`.
 * **Not implemented:** `@convolve`, `@not_animated`, `solve(...)` (partial), and the block-symmetry macros
   `@rotations` / `@inversions`. They appear in `docs/dsl.md` (see *Symmetry macros*) but don't exist in `src/`;
   don't emit them. Writing a symmetry macro gives a confusing `Expected a tuple of grid axes` parse error.
