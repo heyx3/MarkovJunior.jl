@@ -23,16 +23,30 @@ MJ.markov_algo_run(::TestUnqueriedOp, algo, algo_state, inherited_biases, inheri
 MJ.parse_markovjunior_op(::Val{Symbol("@test_unqueried")}, inputs::MJ.MacroParserInputs,
                          loc, expr_args, expr_line) = TestUnqueriedOp()
 
-"A custom Op which records the current grid view's ID and depth into `TEST_VIEW_RECORDS`"
+"A custom Op which records the current grid's ID, and the grid stack's size, into `TEST_VIEW_RECORDS`"
 struct TestRecordViewOp <: MJ.AbstractMarkovOp end
 const TEST_VIEW_RECORDS = Tuple{Int, Int}[ ]
 MJ.markov_op_reallocates_grid(::TestRecordViewOp) = false
 function MJ.markov_algo_run(::TestRecordViewOp, algo, algo_state, inherited_biases, inherited_bias_states)
-    push!(TEST_VIEW_RECORDS, (algo_state.grid_view_id, algo_state.scope_depth))
+    push!(TEST_VIEW_RECORDS, (MJ.markov_opalgo_grid_frame(algo_state).id, length(algo_state.grid_stack)))
     return nothing
 end
 MJ.parse_markovjunior_op(::Val{Symbol("@test_record_view")}, inputs::MJ.MacroParserInputs,
                          loc, expr_args, expr_line) = TestRecordViewOp()
+
+"A custom Op (only for parsing) whose inner Ops are for a separate grid with its own dimensionality"
+struct TestOtherDimsOp <: MJ.AbstractMarkovOp
+    ops::Vector{MJ.AbstractMarkovOp}
+    n_visible_biases::Int
+end
+function MJ.parse_markovjunior_op(::Val{Symbol("@test_other_dims")}, inputs::MJ.MacroParserInputs,
+                                  loc, expr_args, expr_line)
+    (n_dims, ops_expr) = expr_args
+    return MJ.with_parser_inner_grid(inputs, loc, false, n_dims) do
+        TestOtherDimsOp(MJ.parse_markovjunior_sequence_main_block(ops_expr, loc, inputs),
+                        length(MJ.current_parser_grid(inputs).bias_stack))
+    end
+end
 
 (() -> begin
 
@@ -60,7 +74,7 @@ function check_parse_fails(src::String)
 end
 
 
-# Each grid view gets a unique ID, and leaving it restores the outer one's.
+# Each grid gets a unique ID, and leaving a view restores the outer one's.
 empty!(TEST_VIEW_RECORDS)
 run_on(@markovjunior(begin
     @test_record_view
@@ -76,7 +90,55 @@ run_on(@markovjunior(begin
     end
     @test_record_view
 end), fill(c('b'), 4, 4))
-@bp_check(TEST_VIEW_RECORDS == [ (0, 0), (1, 1), (2, 2), (1, 1), (3, 1), (0, 0) ], TEST_VIEW_RECORDS)
+@bp_check(TEST_VIEW_RECORDS == [ (1, 1), (2, 2), (3, 3), (2, 2), (4, 2), (1, 1) ], TEST_VIEW_RECORDS)
+
+# Reallocating the grid also gives it a new ID.
+empty!(TEST_VIEW_RECORDS)
+run_on(@markovjunior(begin
+    @within_box pixel(min=1, size=2) begin
+        @test_record_view
+    end
+    @test_record_view
+    @upscale (2...)
+    @test_record_view
+    @within_box pixel(min=1, size=2) begin
+        @test_record_view
+    end
+    @test_record_view
+end), fill(c('b'), 4, 4))
+@bp_check(TEST_VIEW_RECORDS == [ (2, 2), (1, 1), (3, 1), (4, 2), (3, 1) ], TEST_VIEW_RECORDS)
+
+# Ops in a view have the same dimensionality as the outer grid, so their requirements apply to both.
+@bp_check(markov_algo_parse("@markovjunior begin
+    @within_box pixel(min=1, size=2) begin
+        @fill 'R' pixel(min=[1, 1, 1], size=1)
+    end
+end").min_dimension == 3)
+check_parse_fails("@markovjunior 2 begin
+    @within_box pixel(min=1, size=2) begin
+        @fill 'R' pixel(min=[1, 1, 1], size=1)
+    end
+end")
+
+# Ops in a separate grid can have a different dimensionality, and don't affect the outer grid.
+for header in ("", "2")
+    algo = markov_algo_parse("@markovjunior $header begin
+        @sequence begin
+            @test_other_dims 3 begin
+                @fill 'R' pixel(min=[1, 1, 1], size=1)
+                @within_box pixel(min=[1, 1, 1], size=2) @rewrite R => G
+            end
+            @fill 'G' pixel(min=[1, 1], size=1)
+        end temperature(1)
+    end")
+    @bp_check(algo.min_dimension == 2, algo.min_dimension)
+    @bp_check(algo.sequence[1].ops[1].n_visible_biases == 0)
+end
+check_parse_fails("@markovjunior begin
+    @test_other_dims 2 begin
+        @fill 'R' pixel(min=[1, 1, 1], size=1)
+    end
+end")
 
 # Ops only touch the box.
 grid = run_on(@markovjunior(begin

@@ -18,7 +18,7 @@ Executes the given op within an algorithm, returning whether it changed the grid
 
 Inherited bias states are mutated in place as the grid changes.
 If this Op (or a nested one) reallocates the grid, the states may be replaced with new objects.
-So Ops that run other Ops should watch `algo_state.grid_generation`,
+So Ops that run other Ops should watch the ID of their grid (see `markov_opalgo_grid_frame()`),
   and call `markov_opbias_current_states()` when it changes.
 "
 function markov_algo_run(op::AbstractMarkovOp, algo, algo_state,
@@ -115,21 +115,22 @@ function markov_opbias_with_new_biases(to_do, new_biases::Tuple{Vararg{AbstractM
                                        inherited_biases::Tuple{Vararg{AbstractMarkovBias}},
                                        inherited_states::Tuple)
     n_inherited = length(inherited_states)
-    @markovjunior_assert(length(algo_state.bias_state_stack) == n_inherited,
-                         "Bias stack has ", length(algo_state.bias_state_stack),
-                           " states, but there are ", n_inherited, " inherited biases")
+    all_states = markov_opalgo_grid_frame(algo_state).bias_states
+    @markovjunior_assert(length(all_states) == n_inherited,
+                         "Current grid has ", length(all_states), " bias states, ",
+                           "but there are ", n_inherited, " inherited biases")
 
     new_states = map(b -> markov_bias_initialize(b, algo, algo_state), new_biases)
-    append!(algo_state.bias_state_stack, new_states)
+    append!(all_states, new_states)
     try
         return to_do(tuple(inherited_biases..., new_biases...),
                      tuple(inherited_states..., new_states...))
     finally
         for (i, new_bias) in enumerate(new_biases)
-            markov_bias_cleanup(new_bias, algo_state.bias_state_stack[n_inherited + i],
+            markov_bias_cleanup(new_bias, all_states[n_inherited + i],
                                 algo, algo_state)
         end
-        resize!(algo_state.bias_state_stack, n_inherited)
+        resize!(all_states, n_inherited)
     end
 end
 
@@ -146,6 +147,6 @@ end
 "
 Extracts a tuple of the current state for every active bias,
   turning it from 100% type-unstable to 100% type-stable.
-Your tuple should be invalidated whenever the grid is resized (see `algo_state.grid_generation`).
+Your tuple should be invalidated whenever the grid is reallocated (see `GridFrame.id`).
 "
-markov_opbias_current_states(algo_state)::Tuple = Tuple(algo_state.bias_state_stack)
+markov_opbias_current_states(algo_state)::Tuple = Tuple(markov_opalgo_grid_frame(algo_state).bias_states)

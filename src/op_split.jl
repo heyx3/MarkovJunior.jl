@@ -23,6 +23,7 @@ using ..MarkovJunior: @logic_logln, @logic_err, @markovjunior_assert,
                       algo_calc_cell_at, algo_calc_cell_at_offset,
                       CALC_BOX_AXIS_INPUTS, CalcBox, eval_calc_box,
                       MacroParserInputs, raise_parse_error, with_parser_stacktrace,
+                      require_parser_min_dims!, with_parser_inner_grid,
                       parse_markovjunior_block, parse_markovjunior_calc, parse_markovjunior_calc_box,
                       try_parse_markovjunior_calc!, with_calc_inner_stack, parse_markovjunior_rewrite_block,
                       parse_markovjunior_sequence_main_block, check_markovjunior_scoped_ops,
@@ -1783,7 +1784,7 @@ function parse_axis(inputs::MacroParserInputs, loc, expr)::CalcProgram
     if calc_is_constant(axis)
         v = calc_constant_value(axis)
         if (v isa Int) && !iszero(v)
-            inputs.min_dims = max(inputs.min_dims, abs(v))
+            require_parser_min_dims!(inputs, abs(v))
         else
             raise_parse_error(loc, inputs,
                 "Expected an axis value like `x`, `-y`, or `3`; got `",
@@ -2083,47 +2084,42 @@ function parse_markovjunior_op(::Val{Symbol("@split")}, inputs::MacroParserInput
         end
 
         # Now that we have all the metadata, parse each rule.
-        # Hide the existing bias stack for the duration of this grammar,
-        #    unless 'inherit_biases' is true.
         rules_per_symbol = [ DefRule[ ] for _ in symbols ]
-        outer_bias_stack = inputs.bias_stack
-        if !inherit_biases
-            inputs.bias_stack = Stack{Vector{AbstractMarkovBias}}(16)
-        end
         all_calc_defs = inputs.calc_stack
         try
-            for (rule_i, rule) in enumerate(rule_sources)
-                inputs.calc_stack = all_calc_defs[1:rule.n_calc_defs]
-                with_parser_stacktrace(inputs, "Rule $rule_i, for `$(symbols[rule.symbol_idx])`") do
-                    guard = if isnothing(rule.guard)
-                        nothing
-                    else
-                        parse_markovjunior_calc(inputs, rule.loc, rule.guard, CALC_ENV, "Guard")
-                    end
-
-                    weight = parse_markovjunior_calc(inputs, rule.loc, rule.weight, CALC_ENV, "Weight")
-                    if calc_is_constant(weight)
-                        # Catch huge finite weights, that would break our handling of 0/inf weights.
-                        v = calc_constant_value(weight)
-                        is_valid = isa(v, Real) && !isa(v, Bool) && (
-                            iszero(v) ||
-                            (isinf(v) && (v > 0)) ||
-                            (RULE_WEIGHT_FINITE_RANGE[1] <= v <= RULE_WEIGHT_FINITE_RANGE[2])
-                        )
-                        if !is_valid
-                            raise_parse_error(rule.loc, inputs,
-                                "A rule's weight should be 0, `Inf`, or between ",
-                                RULE_WEIGHT_FINITE_RANGE[1], " and ", RULE_WEIGHT_FINITE_RANGE[2],
-                                "; got `", v, "` from `", rule.weight, "`"
-                            )
+            with_parser_inner_grid(inputs, loc, inherit_biases) do
+                for (rule_i, rule) in enumerate(rule_sources)
+                    inputs.calc_stack = all_calc_defs[1:rule.n_calc_defs]
+                    with_parser_stacktrace(inputs, "Rule $rule_i, for `$(symbols[rule.symbol_idx])`") do
+                        guard = if isnothing(rule.guard)
+                            nothing
+                        else
+                            parse_markovjunior_calc(inputs, rule.loc, rule.guard, CALC_ENV, "Guard")
                         end
+
+                        weight = parse_markovjunior_calc(inputs, rule.loc, rule.weight, CALC_ENV, "Weight")
+                        if calc_is_constant(weight)
+                            # Catch huge finite weights, that would break our handling of 0/inf weights.
+                            v = calc_constant_value(weight)
+                            is_valid = isa(v, Real) && !isa(v, Bool) && (
+                                iszero(v) ||
+                                (isinf(v) && (v > 0)) ||
+                                (RULE_WEIGHT_FINITE_RANGE[1] <= v <= RULE_WEIGHT_FINITE_RANGE[2])
+                            )
+                            if !is_valid
+                                raise_parse_error(rule.loc, inputs,
+                                    "A rule's weight should be 0, `Inf`, or between ",
+                                    RULE_WEIGHT_FINITE_RANGE[1], " and ", RULE_WEIGHT_FINITE_RANGE[2],
+                                    "; got `", v, "` from `", rule.weight, "`"
+                                )
+                            end
+                        end
+                        production = parse_production_rule(inputs, rule.loc, rule.rhs, symbol_idx_lookup)
+                        push!(rules_per_symbol[rule.symbol_idx], DefRule(guard, weight, production))
                     end
-                    production = parse_production_rule(inputs, rule.loc, rule.rhs, symbol_idx_lookup)
-                    push!(rules_per_symbol[rule.symbol_idx], DefRule(guard, weight, production))
                 end
             end
         finally
-            inputs.bias_stack = outer_bias_stack
             inputs.calc_stack = all_calc_defs
         end
 

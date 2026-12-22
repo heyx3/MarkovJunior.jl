@@ -273,7 +273,7 @@ function parse_markovjunior_calc_box(inputs::MacroParserInputs, loc, expr, env::
         ]
 
         if is_list
-            inputs.min_dims = max(inputs.min_dims, length(param_calcs))
+            require_parser_min_dims!(inputs, length(param_calcs))
         end
         return (param_calcs, is_list, is_each)
     end

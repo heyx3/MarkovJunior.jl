@@ -76,17 +76,10 @@ function parse_markovjunior_op(::Val{Symbol("@within_box")}, inputs::MacroParser
     end
 
     # Parse the inner Ops.
-    # Without inherited biases, they shouldn't be validated against the outer biases either.
-    outer_bias_stack = inputs.bias_stack
-    if !inherit_biases
-        inputs.bias_stack = Stack{Vector{AbstractMarkovBias}}(16)
-    end
-    ops = try
+    ops = with_parser_inner_grid(inputs, loc, inherit_biases) do
         with_parser_stacktrace(inputs, "Inner Ops") do
             parse_markovjunior_sequence_main_block(ops_expr, loc, inputs)
         end
-    finally
-        inputs.bias_stack = outer_bias_stack
     end
 
     # Put it all together.

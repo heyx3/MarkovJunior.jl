@@ -1621,7 +1621,7 @@ function parse_markovjunior_rewrite_rule_strip_symmetry(inputs::MacroParserInput
 
         # Explicit mention of a symmetry axis implies the grid must be at least that dimensionality.
         for g in s_explicit
-            inputs.min_dims = max(inputs.min_dims, g.axis)
+            require_parser_min_dims!(inputs, g.axis)
         end
 
         return s_explicit, s_tail
@@ -2052,12 +2052,12 @@ function parse_markovjunior_rewrite_rule_md_symmetry(inputs::MacroParserInputs,
         # Explicit mention of a symmetry axis implies the grid must be at least that dimensionality.
         for cg in s_chiralities
             for a in cg
-                inputs.min_dims = max(inputs.min_dims, a)
+                require_parser_min_dims!(inputs, a)
             end
         end
         for (perm, tails) in s_permutations
             for a in @view perm[:, 1]
-                inputs.min_dims = max(inputs.min_dims, a)
+                require_parser_min_dims!(inputs, a)
             end
         end
 
@@ -2192,7 +2192,7 @@ function parse_markovjunior_rewrite_rule_md(inputs::MacroParserInputs, loc, expr
         #TODO: Find symmetric axes (watch out for Lookup cells that reference one side!) and eliminate redundant explicit+tail-symmetrt options
 
         # The dimensionality of each block rule puts a floor on the dimensionality of the grid itself.
-        inputs.min_dims = max(inputs.min_dims, ndims(lhs))
+        require_parser_min_dims!(inputs, ndims(lhs))
 
         return RewriteRule_MD(
             collect(

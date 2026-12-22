@@ -213,8 +213,43 @@ end
 
 const AlgoCommsChannel = Channel{Union{Int, Symbol, CellGrid}}
 
-mutable struct AlgoState{MinCompileTimeTickPriority}
+
+"
+A specific grid/grid-view with associated metadata.
+The running algorithm keeps a stack of these, and the topmost element is what Ops should operate on.
+"
+mutable struct GridFrame
     grid::CellGrid
+
+    # If false, this frame is a view into an earlier one.
+    owns_memory::Bool
+    # Whether Ops may replace/resize this grid (by calling `markov_opalgo_new_grid()`).
+    # Always false if `owns_memory` is false.
+    can_reallocate::Bool
+
+    # Uniquely identifies this grid-allocation within the whole run.
+    id::Int
+
+    # How many cells of `grid` are actually being worked on.
+    # Usually it's the whole thing, but some ops (`@within_regions`) work on a masked subset.
+    area::Int
+    # When temporarily working in a sub-region of the grid, this stores the min pixel of that region.
+    # Usually we're operating on the whole grid and this is set to the origin (all 1's).
+    # Note that this is on top of the `grid` itself potentially being a view; from our POV a grid is a grid.
+    region_min::Tuple{Vararg{Int}}
+
+    # The state of every bias which is active on this grid, in order.
+    # Sometimes Ops need to refresh their type-stable tuple from this very unstable list.
+    bias_states::Vector{Any}
+end
+
+"The running algorithm state, holding an RNG, stack of `GridFrame`, and other stuff"
+mutable struct AlgoState{MinCompileTimeTickPriority}
+    # The last element is the current grid, also available as `algo_state.grid`.
+    grid_stack::Vector{GridFrame}
+    # The most recent `GridFrame.id` to be handed out.
+    last_grid_id::Int
+
     rng::PRNG
     allocator::AbstractMarkovAllocator
 
@@ -223,7 +258,7 @@ mutable struct AlgoState{MinCompileTimeTickPriority}
     run_seed::Int
     # Custom data for the whole run (see docs/add_ons.md).
     # It's never reset, even when the grid is reallocated or a scoped Op swaps in a view;
-    #   grid-dependent data should check `grid_generation` and `grid_view_id`.
+    #   grid-dependent data should check `GridFrame.id`.
     data_store::Dict{Symbol, Any}
 
     channel::AlgoCommsChannel
@@ -232,29 +267,29 @@ mutable struct AlgoState{MinCompileTimeTickPriority}
     #    see https://github.com/JuliaLang/julia/issues/62598)
 
     ticking::MarkovTickSettings{MinCompileTimeTickPriority}
-
-    # The state of every active bias, in the same order as the inherited-bias tuples.
-    bias_state_stack::Vector{Any}
-
-    # Incremented every time the grid is reallocated (which may also replace bias states).
-    grid_generation::Int
-    # How many scoped Ops (like `@within_box`) deep we currently are.
-    # As long as it's >0, the grid is a slice of a larger array (which also means it can't be resized).
-    scope_depth::Int
-    # Unique identifier for the grid view currently being used within a larger grid.
-    # A value of 0 means the whole original grid is being modified.
-    # You can uniquely identify an algorithm scope with (grid_generation, grid_view_id).
-    grid_view_id::Int
-
-    next_grid_view_id::Int
-
-    # How many cells of the current grid are actually being worked on.
-    # Usually it's the whole grid, but some ops (`@within_regions`) work on a subset of that.
-    grid_area::Int
-    # When working in a sub-region of the current grid, this stores the min pixel of that region.
-    # Usually we're operating on the whole grid and this is set to the origin (all 1's).
-    region_min::Tuple{Vararg{Int}}
 end
+"Sets up the start of a run, on a grid which the run will own"
+function AlgoState(initial_grid::CellGrid, rng::PRNG, allocator::AbstractMarkovAllocator,
+                   run_seed::Int, data_store::Dict{Symbol, Any},
+                   channel::AlgoCommsChannel, ticking::MarkovTickSettings)
+    first_id = 1
+    first_frame = GridFrame(initial_grid, true, true, first_id,
+                            length(initial_grid), ntuple(i -> 1, ndims(initial_grid)),
+                            Any[ ])
+    return AlgoState([ first_frame ], first_id,
+                     rng, allocator, run_seed, data_store, channel, ticking)
+end
+
+# `algo_state.grid` is a shortcut for the current grid.
+@inline Base.getproperty(s::AlgoState, name::Symbol) = if name === :grid
+    markov_opalgo_grid_frame(s).grid
+else
+    getfield(s, name)
+end
+Base.propertynames(::AlgoState) = (:grid, fieldnames(AlgoState)...)
+
+"Gets the current grid along with its related data"
+@inline markov_opalgo_grid_frame(s::AlgoState)::GridFrame = getfield(s, :grid_stack)[end]
 
 
 ######################
@@ -282,9 +317,9 @@ end
 "
 Gathers the common calculation inputs for the given grid.
 
-`size` defaults to the grid's resolution, `area` to `AlgoState.grid_area`
+`size` defaults to the grid's resolution, `area` to `GridFrame.area`
   (or to the product of `size`, if that was overridden), `ndims` to the length of `size`,
-  and `region_min` to `AlgoState.region_min`.
+  and `region_min` to `GridFrame.region_min`.
 "
 function AlgoCalcContext(algo::MarkovAlgorithm, algo_state::AlgoState, grid::TGrid
                         ;
@@ -297,7 +332,7 @@ function AlgoCalcContext(algo::MarkovAlgorithm, algo_state::AlgoState, grid::TGr
     final_area::Int = if exists(area)
         area
     elseif isnothing(size)
-        algo_state.grid_area
+        markov_opalgo_grid_frame(algo_state).area
     else
         prod(final_size)
     end
@@ -305,7 +340,7 @@ function AlgoCalcContext(algo::MarkovAlgorithm, algo_state::AlgoState, grid::TGr
     final_region_min::NTuple{N, Int} = if exists(region_min)
         convert(NTuple{N, Int}, region_min)
     else
-        algo_state.region_min::NTuple{N, Int}
+        markov_opalgo_grid_frame(algo_state).region_min::NTuple{N, Int}
     end
     return AlgoCalcContext{N, TGrid}(algo_state.rng, grid,
                                     final_size, final_area, final_ndims,
@@ -485,7 +520,7 @@ Returns the new grid, a.k.a. `state.grid`,
   as well as the new bias states (which may have different types!).
 
 The `bias_states` input is only passed for type-stability
-  and must match the bias states stored in `AlgoState`.
+  and must match the bias states stored in the current `GridFrame`.
 "
 function markov_opalgo_new_grid(new_state_setup_fn,
                                 algo::MarkovAlgorithm, state::AlgoState,
@@ -493,13 +528,15 @@ function markov_opalgo_new_grid(new_state_setup_fn,
                                 biases::NTuple{NBiases, AbstractMarkovBias},
                                 bias_states::NTuple{NBiases, Any}
                                )::Tuple{CellGrid{NGrid}, NTuple{NBiases, Any}} where {NGrid, NBiases}
-    if state.scope_depth > 0
-        error("The grid can't be reallocated inside a scoped Op (`@within_box`, `@within_region`, etc)! ",
+    frame = markov_opalgo_grid_frame(state)
+    if !frame.can_reallocate
+        error("The current grid can't be reallocated, probably because it's a view from a scoped Op ",
+                "(`@within_box`, `@within_regions`, etc)! ",
                 "This is normally caught at parse-time using `markov_op_reallocates_grid()`, ",
                 "so there may be a bug with the current Op.")
     end
-    @markovjunior_assert(length(state.bias_state_stack) == NBiases &&
-                           all(i -> state.bias_state_stack[i] === bias_states[i], 1:NBiases),
+    @markovjunior_assert(length(frame.bias_states) == NBiases &&
+                           all(i -> frame.bias_states[i] === bias_states[i], 1:NBiases),
                          "You must pass all inherited biases to markov_opalgo_new_grid()")
 
     # Dispatch on the grid and allocator type:
@@ -513,15 +550,16 @@ function markov_opalgo_new_grid(new_state_setup_fn,
             rethrow()
         end
 
-        state.grid = new_grid
-        state.grid_area = length(new_grid)
-        state.region_min = ntuple(i -> 1, Val(NGrid))
-        state.grid_generation += 1
+        state.last_grid_id += 1
+        frame.grid = new_grid
+        frame.id = state.last_grid_id
+        frame.area = length(new_grid)
+        frame.region_min = ntuple(i -> 1, Val(NGrid))
         try
             # Replace each bias's state as soon as it's ready, so cleanup always sees the live one.
             foreach(1:NBiases) do i
-                state.bias_state_stack[i] = markov_bias_new_grid(biases[i], bias_states[i],
-                                                                 algo, state, old_grid)
+                frame.bias_states[i] = markov_bias_new_grid(biases[i], bias_states[i],
+                                                            algo, state, old_grid)
             end
 
             markov_opalgo_tick(state, TAG_NEW_GRID)
@@ -529,13 +567,13 @@ function markov_opalgo_new_grid(new_state_setup_fn,
         finally
             markov_allocator_release_array(alloc, old_grid)
         end
-    end)(state.grid, state.allocator)
+    end)(frame.grid, state.allocator)
 end
 
 
 "
-Sets up the algorithm state to run on a view within the original grid,
-  executes your lambda, then restores the full grid.
+Pushes a view of the current grid onto the grid stack,
+  executes your lambda, then pops it off again.
 Manages the biases properly, and ends by returning your lambda's return value.
 Your lambda signature must be
   `(inner_biases::NTuple{N, AbstractMarkovBias}, inner_bias_states::NTuple{N, Any}) -> OpChangedGrid`.
@@ -547,7 +585,7 @@ The outer bias states are left alone while your lambda runs,
   then updated all at once with the area's changes (if it reports any).
 If the inner logic inherits the biases, they get separate states which only see the view,
   and which are cleaned up afterwards.
-Either way, nothing replaces bias states while inside the scope, so `grid_generation` stays the same.
+Either way, nothing replaces bias states while inside the scope.
 
 You may also provide callbacks to prepare and restore data within the grid slice,
   in a way that the outer biases can't see, e.g. to mask out certain pixels from the scoped run.
@@ -560,9 +598,9 @@ This is enforced already, but you should implement `markov_op_reallocates_grid()
 Note that `restore_view` is called even if the inner Ops throw,
   though the exception is rethrown afterward.
 
-`n_cells` is how many of the view's cells are actually being worked on (see `AlgoState.grid_area`),
+`n_cells` is how many of the view's cells are actually being worked on (see `GridFrame.area`),
   if it's not all of them (e.g. a `@within_regions` region, whose bounding box also holds dummy cells).
-`region_min` is where that region's bounding box starts, *within the view* (see `AlgoState.region_min`).
+`region_min` is where that region's bounding box starts, *within the view* (see `GridFrame.region_min`).
 "
 function markov_opalgo_on_subgrid(to_do,
                                   algo::MarkovAlgorithm, algo_state::AlgoState,
@@ -578,18 +616,17 @@ function markov_opalgo_on_subgrid(to_do,
                                  ) where {N}
     @markovjunior_assert(vsize(sub_grid) == size(area),
                          "sub_grid size is ", vsize(sub_grid), " but reported box is ", area)
-    @markovjunior_assert(length(algo_state.bias_state_stack) == length(outer_biases),
-                         "Bias stack has ", length(algo_state.bias_state_stack),
-                           " states, but there are ", length(outer_biases), " outer biases")
-    outer_grid = algo_state.grid
+    n_outer_states = length(markov_opalgo_grid_frame(algo_state).bias_states)
+    @markovjunior_assert(n_outer_states == length(outer_biases),
+                         "Current grid has ", n_outer_states, " bias states, ",
+                           "but there are ", length(outer_biases), " outer biases")
     alloc = algo_state.allocator
 
-    # Hide the outer bias states, so the inner Ops get their own stack.
-    # The outer states are never replaced by the scope, only updated afterwards;
-    #    so `grid_generation` doesn't change and nested scopes are invisible to the Ops running them.
-    hidden_states::Vector{Any} = markov_allocator_acquire_array(alloc, (), Any)
-    append!(hidden_states, algo_state.bias_state_stack)
-    empty!(algo_state.bias_state_stack)
+    # Set up the view's frame, which has its own list of bias states.
+    algo_state.last_grid_id += 1
+    inner_frame = GridFrame(sub_grid, false, false, algo_state.last_grid_id,
+                            n_cells, region_min,
+                            markov_allocator_acquire_array(alloc, (), Any))
 
     # Remember the scope's original pixels, so the outer biases can be updated afterwards.
     previous_pixels = if isempty(outer_biases)
@@ -600,23 +637,14 @@ function markov_opalgo_on_subgrid(to_do,
         a
     end
 
-    outer_view_id = algo_state.grid_view_id
-    outer_grid_area = algo_state.grid_area
-    outer_region_min = algo_state.region_min
     try
-        algo_state.grid = sub_grid
-        algo_state.scope_depth += 1
-        algo_state.next_grid_view_id += 1
-        algo_state.grid_view_id = algo_state.next_grid_view_id
-        algo_state.grid_area = n_cells
-        algo_state.region_min = region_min
-
+        push!(algo_state.grid_stack, inner_frame)
         result::OpChangedGrid = try
             prepare_view()
             if inherit_biases
                 # The outer biases get separate states which only see the view.
                 inner_bias_states = map(b -> markov_bias_initialize(b, algo, algo_state), outer_biases)
-                append!(algo_state.bias_state_stack, inner_bias_states)
+                append!(inner_frame.bias_states, inner_bias_states)
                 to_do(outer_biases, inner_bias_states)
             else
                 to_do((), ())
@@ -625,20 +653,13 @@ function markov_opalgo_on_subgrid(to_do,
             # Clean up any inner states while they can still see the view.
             # Inner Ops' own biases have already been popped off the stack by now.
             if inherit_biases
-                for (bias, inner_state) in zip(outer_biases, algo_state.bias_state_stack)
+                for (bias, inner_state) in zip(outer_biases, inner_frame.bias_states)
                     markov_bias_cleanup(bias, inner_state, algo, algo_state)
                 end
             end
             restore_view()
 
-            algo_state.scope_depth -= 1
-            algo_state.grid_view_id = outer_view_id
-            algo_state.grid_area = outer_grid_area
-            algo_state.region_min = outer_region_min
-            algo_state.grid = outer_grid
-
-            empty!(algo_state.bias_state_stack)
-            append!(algo_state.bias_state_stack, hidden_states)
+            pop!(algo_state.grid_stack)
         end
 
         if exists(previous_pixels) && (result === true)
@@ -648,7 +669,7 @@ function markov_opalgo_on_subgrid(to_do,
         end
         return result
     finally
-        markov_allocator_release_array(alloc, hidden_states)
+        markov_allocator_release_array(alloc, inner_frame.bias_states)
         exists(previous_pixels) && markov_allocator_release_array(alloc, previous_pixels)
     end
 end
@@ -715,8 +736,7 @@ function markov_algo_run(algo::MarkovAlgorithm,
             end
             algo_state = AlgoState(initial_grid, rng, allocator,
                                    rand(rng, 0:typemax(Int)), data_store,
-                                   ch, ticking,
-                                   Any[ ], 0, 0, 0, 0, length(initial_grid), ntuple(i -> 1, ndims(initial_grid)))
+                                   ch, ticking)
 
             try
                 @logic_logln "Starting algorithm of size " size(algo_state.grid)

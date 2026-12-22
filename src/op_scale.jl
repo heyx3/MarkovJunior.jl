@@ -54,7 +54,7 @@ function parse_markovjunior_scale_ops_factors(inputs::MacroParserInputs, loc, ex
     end
 
     # Each named axis puts a floor on the grid's dimensionality.
-    inputs.min_dims = max(inputs.min_dims, length(elements))
+    require_parser_min_dims!(inputs, length(elements))
 
     return ScaleOpsFactors(convert(Vector{Int}, elements), extend_last)
 end
@@ -97,7 +97,7 @@ Each block's dimensionality ends at its last non-extruded axis,
 function scale_ops_block_dims!(inputs::MacroParserInputs, blocks)::Int
     block_dims(block) = something(findlast(>(1), size(block)), 1)
     n_dims = maximum(block_dims, blocks; init=1)
-    inputs.min_dims = max(inputs.min_dims, n_dims)
+    require_parser_min_dims!(inputs, n_dims)
     return n_dims
 end
 

@@ -60,22 +60,20 @@ That includes when the grid is reallocated (e.g. `@upscale`),
 So if your data is closely tied to the grid it was made for,
   check when it still applies:
 
-* `algo_state.grid_generation` starts at 0 and increments with each new grid allocation.
-  It does *not* change when temporarily zooming in on one slice, such as `@within_box`.
-* `algo_state.grid_view_id` is 0 for the whole grid, and gets a new value each time an Op zooms in on a slice.
-  When the slice is finished, it goes back to the value it had before (either 0 or an outer slice's ID).
-  Two slices never share an ID even if they cover the same area.
+* `markov_opalgo_grid_frame(algo_state)` describes the current grid, and its `id` is unique within the algorithm run.
+* The ID changes when the grid is reallocated.
+* Each time an Op zooms in on a slice, that slice gets a new ID, even if it covers the same area as an earlier one.
+  When the slice is finished, the outer grid is current again and still has its old ID.
 
-The pair `(grid_generation, grid_view_id)` uniquely identifies one scope within the algorithm run.
 For example, a cache which is specific to each grid or slice could be managed like this:
 
 ````julia
 cache_per_scope = get!(
-    () -> Dict{Tuple{Int, Int}, MyCache}(),
+    () -> Dict{Int, MyCache}(),
     algo_state.data_store, :my_cache
-)::Dict{Tuple{Int, Int}, MyCache}
-current_scope = (algo_state.grid_generation, algo_state.grid_view_id)
-current_cache = get!(() -> build_my_cache(algo_state.grid), cache_per_scope, current_scope)
+)::Dict{Int, MyCache}
+grid_id = MJ.markov_opalgo_grid_frame(algo_state).id
+current_cache = get!(() -> build_my_cache(algo_state.grid), cache_per_scope, grid_id)
 ````
 
 ## Allocators
@@ -265,7 +263,7 @@ MJ.markov_op_reallocates_grid(op::MyCustomOp) = true # It calls `markov_opalgo_n
 
 If your Op runs other Ops within part of the grid, look at `markov_opalgo_on_subgrid()` and `@within_box`.
 If your Op runs other Ops which might reallocate the grid, bias states may be replaced while they run;
-  watch `algo_state.grid_generation` and re-read them with `markov_opbias_current_states()` when it changes,
+  watch `markov_opalgo_grid_frame(algo_state).id` and re-read them with `markov_opbias_current_states()` when it changes,
   like `@sequence` does.
 Scoped Ops never replace the outer bias states, so Ops running inside one don't need to worry about it.
 

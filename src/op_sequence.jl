@@ -34,7 +34,8 @@ function markov_algo_run(sequence::MarkovOpSequence{NSelfBiases},
                                          inherited_biases, inherited_bias_states
                                         ) do all_biases, all_bias_states
         repetitions_left = _repetitions_left
-        known_grid_generation::Int = algo_state.grid_generation
+        grid_frame = markov_opalgo_grid_frame(algo_state)
+        known_grid_id::Int = grid_frame.id
 
         # Run the loop.
         @logic_logln("Starting sequence with threshold `", repetitions_left, "`")
@@ -58,8 +59,8 @@ function markov_algo_run(sequence::MarkovOpSequence{NSelfBiases},
                     all_biases, all_bias_states
                 )
                 # If the grid was reallocated, bias states need to be re-cached.
-                if algo_state.grid_generation != known_grid_generation
-                    known_grid_generation = algo_state.grid_generation
+                if grid_frame.id != known_grid_id
+                    known_grid_id = grid_frame.id
                     all_bias_states = markov_opbias_current_states(algo_state)
                 end
 

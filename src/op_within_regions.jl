@@ -364,7 +364,7 @@ function parse_markovjunior_op(::Val{Symbol("@within_regions")}, inputs::MacroPa
                 if axis < 1
                     raise_parse_error(loc, inputs, "Expected an axis like `x`, `y`, `z`, `w`, or a number; got `", a, "`")
                 end
-                inputs.min_dims = max(inputs.min_dims, axis)
+                require_parser_min_dims!(inputs, axis)
                 axis
             end
             if !allunique(spread_axes)
@@ -385,12 +385,7 @@ function parse_markovjunior_op(::Val{Symbol("@within_regions")}, inputs::MacroPa
     function parse_rules(outer_biases)
         rules = WithinRegionsRule[ ]
 
-        # Without inherited biases, the inner Ops shouldn't be validated against the outer biases.
-        outer_bias_stack = inputs.bias_stack
-        if !inherit_biases
-            inputs.bias_stack = Stack{Vector{AbstractMarkovBias}}(16)
-        end
-        try
+        with_parser_inner_grid(inputs, loc, inherit_biases) do
             rule_lines = is_inline_rule(args[rule_expr_i]) ?
                 Any[ args[rule_expr_i] ] :
                 args[rule_expr_i].args
@@ -446,8 +441,6 @@ function parse_markovjunior_op(::Val{Symbol("@within_regions")}, inputs::MacroPa
                     push!(rules, WithinRegionsRule(color_set, mask_color, only(ops)))
                 end
             end
-        finally
-            inputs.bias_stack = outer_bias_stack
         end
         if isempty(rules)
             raise_parse_error(loc, inputs, "`@within_regions` needs at least one rule")

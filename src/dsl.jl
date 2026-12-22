@@ -1,15 +1,29 @@
 ####################
 #  DSL interface
 
+"
+This is the parser equivalent of `GridFrame` --
+  a specific grid/view that current Ops are running on.
+"
+mutable struct ParserGridFrame
+    # The exact dimensionality of the grid, if known.
+    fixed_dims::Optional{Int}
+    # The smallest dimensionality which works for every Op parsed so far.
+    # Raise it with `require_parser_min_dims!()`.
+    min_dims::Int
+
+    # The biases which are active on this grid, with one layer for each Op that has a bias section.
+    bias_stack::Stack{Vector{AbstractMarkovBias}}
+end
+
 mutable struct MacroParserInputs
     # Data given by the macro at the top level:
     initial_fill::Char
-    fixed_dims::Optional{Int}
 
     # Data that operations can write into during parsing:
-    min_dims::Int
+    # The grid that the current Op will run on is the last element (see `current_parser_grid()`).
+    grid_stack::Vector{ParserGridFrame}
     op_stack_trace::Stack{Any}
-    bias_stack::Stack{Vector{AbstractMarkovBias}}
     # The `@calc` definitions visible at the current point in the source, in chronological order.
     # See `with_calc_inner_stack()`.
     calc_stack::Vector{Pair{Symbol, CalcMacro}}
@@ -52,7 +66,7 @@ Called once for every group of biases, for every type of bias in that group.
 The intent is to allow new biases to add constraints on how they are used
   (e.g. throw error if more than one of themselves).
 
-This new group is implicitly stored as `flatten(reverse(inputs.bias_stack))`,
+This new group is implicitly stored as `flatten(reverse(current_parser_grid(inputs).bias_stack))`,
   with each layer of `bias_stack` being an inherited set of biases (from nested sequences that each have a bias section).
 Note that you must not modify the bias groups; only validate their contents!
 "
@@ -101,7 +115,8 @@ function markov_algo_parse(_macro_args; calc_overrides = ())::MarkovAlgorithm
     end
 
     # Grab the main sequence.
-    inputs = MacroParserInputs(initial_fill, dims, get_something(dims, 1), Stack{Any}(16), Stack{Vector{AbstractMarkovBias}}(16),
+    root_grid = ParserGridFrame(dims, get_something(dims, 1), Stack{Vector{AbstractMarkovBias}}(16))
+    inputs = MacroParserInputs(initial_fill, [ root_grid ], Stack{Any}(16),
                                collect(Pair{Symbol, CalcMacro}, calc_overrides),
                                Dict{Symbol, CalcMacro}(calc_overrides))
     push!(inputs.op_stack_trace, "Main Sequence")
@@ -132,15 +147,11 @@ function markov_algo_parse(_macro_args; calc_overrides = ())::MarkovAlgorithm
 
     # Finish up.
     @bp_check isempty(macro_args) "Unexpected arguments: $macro_args"
-    if exists(inputs.fixed_dims)
-        if inputs.fixed_dims < inputs.min_dims
-            error("The dimensionality is fixed at ", inputs.fixed_dims, "D, ",
-                    "but the operations require at least ", inputs.min_dims, "D")
-        else
-            inputs.min_dims = inputs.fixed_dims
-        end
+    if exists(root_grid.fixed_dims) && (root_grid.fixed_dims < root_grid.min_dims)
+        error("The dimensionality is fixed at ", root_grid.fixed_dims, "D, ",
+                "but the operations require at least ", root_grid.min_dims, "D")
     end
-    return MarkovAlgorithm(initial_fill, inputs.fixed_dims, inputs.min_dims,
+    return MarkovAlgorithm(initial_fill, root_grid.fixed_dims, root_grid.min_dims,
                            main_sequence,
                            pragmas_chronological, pragmas_map,
                            Dict{Symbol, Any}())
@@ -226,6 +237,58 @@ function with_calc_inner_stack(to_do, inputs::MacroParserInputs)
     finally
         resize!(inputs.calc_stack, outer_stack_length)
     end
+end
+
+"Gets the parser's info about the grid that the current Op will run on"
+current_parser_grid(inputs::MacroParserInputs)::ParserGridFrame = inputs.grid_stack[end]
+
+"Notes that the current grid must have at least the given number of dimensions"
+function require_parser_min_dims!(inputs::MacroParserInputs, n_dims::Integer)
+    grid = current_parser_grid(inputs)
+    grid.min_dims = max(grid.min_dims, n_dims)
+    return nothing
+end
+
+"
+Runs your lambda to parse stuff (Ops) to run on a different grid than the current one:
+  a view of it, or an entirely new grid.
+
+`inherit_biases` controls whether the inner Ops can see the outer biases.
+
+By default the inner grid has the same dimensionality as the current one,
+  so anything the inner Ops require of it is also required of the current grid.
+If you provide `fixed_dims` then the inner grid has exactly that many dimensions,
+  and it's a parse error for the inner Ops to require more.
+"
+function with_parser_inner_grid(to_do, inputs::MacroParserInputs, loc,
+                                inherit_biases::Bool,
+                                fixed_dims::Optional{Int} = nothing)
+    outer_grid = current_parser_grid(inputs)
+    inner_biases = inherit_biases ?
+        outer_grid.bias_stack :
+        Stack{Vector{AbstractMarkovBias}}(16)
+    inner_grid = if isnothing(fixed_dims)
+        ParserGridFrame(outer_grid.fixed_dims, outer_grid.min_dims, inner_biases)
+    else
+        ParserGridFrame(fixed_dims, fixed_dims, inner_biases)
+    end
+
+    push!(inputs.grid_stack, inner_grid)
+    result = try
+        to_do()
+    finally
+        pop!(inputs.grid_stack)
+    end
+
+    if isnothing(fixed_dims)
+        require_parser_min_dims!(inputs, inner_grid.min_dims)
+    elseif inner_grid.min_dims > fixed_dims
+        raise_parse_error(loc, inputs,
+                          "The inner grid is ", fixed_dims, "D, ",
+                            "but its operations require at least ", inner_grid.min_dims, "D")
+    end
+
+    return result
 end
 
 "
@@ -314,7 +377,7 @@ end
 
 "
 Processes a bias statement/block-of-statements,
-  pushing them onto the top of `inputs.bias_stack` and validating the result
+  pushing them onto the top of the current grid's `bias_stack` and validating the result
   before returning it.
 
 Make sure to pop this off the stack once you're done parsing your op!
@@ -347,8 +410,9 @@ function push_parsed_markovjunior_bias_statement(inputs::MacroParserInputs, loca
 
     # Validate the result.
     if !isempty(output)
-        push!(inputs.bias_stack, output)
-        for T in unique(typeof.(Iterators.flatten(inputs.bias_stack)))
+        bias_stack = current_parser_grid(inputs).bias_stack
+        push!(bias_stack, output)
+        for T in unique(typeof.(Iterators.flatten(bias_stack)))
             markov_bias_validate(T, inputs)
         end
     end
@@ -369,7 +433,7 @@ function with_parsed_markovjunior_bias_statement(to_do, inputs::MacroParserInput
         return to_do(biases)
     finally
         if !isempty(biases)
-            pop!(inputs.bias_stack)
+            pop!(current_parser_grid(inputs).bias_stack)
         end
     end
 end
