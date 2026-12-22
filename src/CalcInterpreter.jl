@@ -28,9 +28,15 @@ Supported syntax:
     the value of the last stop that `t` reaches (`t >= stop`), or `first_value` if it reaches none.
   Stops should be in increasing order. Only the chosen value is evaluated.
   `snap_gradient` is reserved for this and isn't a normal function.
+* `weighted_average(weight => value, ...)`, always a `Float64`; the weights mustn't add up to 0.
+  `weighted_average` is reserved for this and isn't a normal function.
 * Random intervals `a:b`, which pick a random value from `a` to `b` (inclusive) every time they're evaluated.
   Two `Int`s pick an `Int`, while any other pair of numbers picks a `Float64` (so `0.5:2` is a `Float64` interval).
   `false:true` flips a coin, and `Bool`s can't be mixed with numbers. The ends may come in either order.
+* `weighted_random(weight => value, ...)`, which picks one value at random, each with a chance proportional to its weight.
+  Every weight is evaluated in order, then one number is drawn from the RNG, then only the picked value is evaluated.
+  Weights must be finite and 0 or more (`Bool`s count as 1 and 0), and can't all be 0.
+  `weighted_random` is reserved for this and isn't a normal function.
 * Curved random intervals `curve(a:b, p)`, which lean toward `a` when `p > 1` and toward `b` when `p < 1`.
   A uniform `t` from 0 to 1 is raised to the power `p`, then mapped from `a` to `b`
     (for `Int` and `Bool` intervals, into equal-sized bins starting from `a`).
@@ -75,7 +81,13 @@ Base.showerror(io::IO, e::CalcError) = print(io, "CalcError: ", e.msg)
 
 calc_error(msg...) = throw(CalcError(string(msg...)))
 
-"Converts a Julia number into a `CalcValue`, or throws a `CalcError`"
+"
+Converts a Julia number into a `CalcValue`, or throws a `CalcError`.
+
+The `context` describes where the value came from, for the error message:
+  a `String`, or a `(kind, name)` tuple like `(\"input\", :t)`.
+Prefer the tuple on hot paths, as it's only turned into a `String` if an error actually happens.
+"
 to_calc_value(x::Bool, context = nothing)::CalcValue = x
 to_calc_value(x::Integer, context = nothing)::CalcValue = if typemin(Int) <= x <= typemax(Int)
     convert(Int, x)
@@ -89,11 +101,12 @@ to_calc_value(x, context = nothing)::CalcValue = calc_error(
 )
 
 context_suffix(::Nothing) = ""
+context_suffix((kind, name)::Tuple{String, Any}) = string(", from ", kind, " `", name, "`")
 context_suffix(context) = string(", from ", context)
 
 "Converts a Julia array or tuple into a vector of `CalcValue`, or throws a `CalcError`"
 to_calc_array(x::Union{AbstractVector, Tuple}, name::Symbol)::Vector{CalcValue} =
-    CalcValue[ to_calc_value(element, "array `$name`") for element in x ]
+    CalcValue[ to_calc_value(element, ("array", name)) for element in x ]
 to_calc_array(x, name::Symbol) = calc_error("Input `", name, "` should be a 1D array or tuple; got a ", typeof(x))
 
 
@@ -141,7 +154,7 @@ function call_calc_function(func::CalcFunction, name::Symbol, context, args::Cal
             rethrow()
         end
     end
-    return to_calc_value(result, "function `$name`")
+    return to_calc_value(result, ("function", name))
 end
 
 lerp(a, b, t) = a + ((b - a) * t)
@@ -149,6 +162,127 @@ inv_lerp(a, b, x) = (x - a) / (b - a)
 "`log(x)`, or `log(b, x)` for a logarithm with base `b`, like Base"
 det_log_any_base(x) = det_log(x)
 det_log_any_base(b, x) = det_log(x) / det_log(b)
+"
+The mean of the arguments, always a `Float64`.
+Like `+`, it adds from left to right (so it's deterministic), promoting as it goes.
+"
+calc_average(x...)::Float64 = +(x...) / length(x)
+"The largest argument minus the smallest one"
+calc_spread(x...) = max(x...) - min(x...)
+
+"
+Wraps a function of `Float64`s, so it can be called with any `CalcValue`s, converting each one first
+  (which only changes results for `Int`s too large for a `Float64` to hold exactly).
+`CalcPrecompiled` emits each argument's conversion separately, before the call:
+  so the call gets one concrete type of tuple, rather than many arguments whose types may only be known
+  as a `Union`, or a tuple mixing types (which Julia can't handle without allocating, past a few elements).
+"
+struct FloatArgs{F} <: Function
+    f::F
+end
+(w::FloatArgs)(x...) = w.f(map(float_arg, x)...)
+float_arg(v)::Float64 = convert(Float64, v)
+
+"The median of the arguments, exactly like an array's `_median()`, without allocating"
+function calc_median(x::Float64...)::Float64
+    if any(isnan, x)
+        return NaN
+    end
+    n = length(x)
+    if isodd(n)
+        return kth_smallest(x, (n + 1) ÷ 2)
+    else
+        return Statistics.middle(kth_smallest(x, n ÷ 2), kth_smallest(x, (n ÷ 2) + 1))
+    end
+end
+"
+The `k`th smallest of the values, ordered by `isless` (like sorting them),
+  in O(N^2) time but without allocating
+"
+function kth_smallest(x::NTuple{N, Float64}, k::Int)::Float64 where {N}
+    # Plain loops, as closures here were measured to allocate for some tuple lengths.
+    for candidate in x
+        n_less = 0
+        n_less_or_equal = 0
+        for other in x
+            n_less += isless(other, candidate)
+            n_less_or_equal += !isless(candidate, other)
+        end
+        if n_less < k <= n_less_or_equal
+            return candidate
+        end
+    end
+    error("Unreachable: no value has rank ", k, " in ", x)
+end
+"The corrected (n-1) standard deviation of the arguments, adding from left to right"
+calc_std(x::Float64...)::Float64 = sequential_std(x)
+"The index of the first smallest argument (like an array's `_min_axis()`)"
+calc_argmin(x::Float64...)::Int = argmin(x)
+"The index of the first largest argument (like an array's `_max_axis()`)"
+calc_argmax(x::Float64...)::Int = argmax(x)
+"
+The square root of the sum of squares (e.g. the length of a vector).
+Unlike Base's `hypot` it doesn't rescale to avoid overflow, so that it's simple and deterministic.
+"
+function calc_hypot(x::Float64...)::Float64
+    # A plain loop, as splatting the squares into `+` was measured to allocate past a few arguments.
+    total = 0.0
+    for v in x
+        total += v * v
+    end
+    return sqrt(total)
+end
+
+"
+`smoothmin(k, x...)` is like `min`, but values closer together than `k` blend smoothly instead of meeting at a crease,
+  pulling the result below the true minimum (by up to `k/4` for two values).
+Values further apart than `k` aren't affected, and `k = 0` is a plain `min`.
+It's the quadratic polynomial smooth-min, folded from left to right. `smoothmax` is the mirror image.
+"
+calc_smoothmin(k::Float64, x::Float64...)::Float64 = let k = check_smooth_k(k)
+    foldl((a, b) -> smooth_min_2(k, a, b), x)
+end
+calc_smoothmax(k::Float64, x::Float64...)::Float64 = let k = check_smooth_k(k)
+    foldl((a, b) -> -smooth_min_2(k, -a, -b), x)
+end
+function check_smooth_k(k::Float64)::Float64
+    if !(k >= 0)
+        throw(DomainError(k, "the smoothing distance `k` must be 0 or more"))
+    end
+    return k
+end
+function smooth_min_2(k::Float64, a::Float64, b::Float64)::Float64
+    if iszero(k)
+        return min(a, b)
+    end
+    h = max(k - abs(a - b), 0.0) / k
+    return min(a, b) - (h * h * k * 0.25)
+end
+
+"An argument of `count()`, `any()`, or `all()`, which must be a `Bool`"
+expect_bool_arg(v) = (v isa Bool) ? v : throw(ArgumentError("expected only `true` or `false`; got `$v`"))
+"How many arguments are `true`; every argument is checked, as none are skipped"
+calc_count(x...)::Int = count(expect_bool_arg, x)
+calc_any(x...)::Bool = calc_count(x...) > 0
+calc_all(x...)::Bool = calc_count(x...) == length(x)
+
+"
+Implements `weighted_average(w1 => v1, w2 => v2, ...)`, given the weights and values alternating.
+Adds from left to right. The weights mustn't add up to 0.
+"
+function calc_weighted_average(weights_and_values::Float64...)::Float64
+    weighted_sum = 0.0
+    total_weight = 0.0
+    for i in 1:2:length(weights_and_values)
+        weight = weights_and_values[i]
+        weighted_sum += weight * weights_and_values[i + 1]
+        total_weight += weight
+    end
+    if iszero(total_weight)
+        throw(ArgumentError("the weights add up to 0"))
+    end
+    return weighted_sum / total_weight
+end
 
 const BUILTIN_FUNCTIONS = Dict{Symbol, CalcFunction}(
     # Arithmetic:
@@ -171,6 +305,19 @@ const BUILTIN_FUNCTIONS = Dict{Symbol, CalcFunction}(
     :clamp => CalcFunction(clamp, 3),
     :lerp => CalcFunction(lerp, 3),
     :inv_lerp => CalcFunction(inv_lerp, 3),
+    # Julia's variadic `+` and `*` already go from left to right (so they're deterministic), promoting as they go.
+    # Note that one `Bool` sums to an `Int`, like in Julia.
+    :sum => CalcFunction(+, 1, VARIADIC),
+    :prod => CalcFunction(*, 1, VARIADIC),
+    :average => CalcFunction(calc_average, 1, VARIADIC),
+    :median => CalcFunction(FloatArgs(calc_median), 1, VARIADIC),
+    :std => CalcFunction(FloatArgs(calc_std), 2, VARIADIC),
+    :spread => CalcFunction(calc_spread, 1, VARIADIC),
+    :argmin => CalcFunction(FloatArgs(calc_argmin), 1, VARIADIC),
+    :argmax => CalcFunction(FloatArgs(calc_argmax), 1, VARIADIC),
+    :hypot => CalcFunction(FloatArgs(calc_hypot), 1, VARIADIC),
+    :smoothmin => CalcFunction(FloatArgs(calc_smoothmin), 2, VARIADIC),
+    :smoothmax => CalcFunction(FloatArgs(calc_smoothmax), 2, VARIADIC),
 
     # Rounding and conversion:
     :floor => CalcFunction(floor, 1),
@@ -215,6 +362,10 @@ const BUILTIN_FUNCTIONS = Dict{Symbol, CalcFunction}(
 
     # Logic and comparison:
     :! => CalcFunction(!, 1),
+    # Unlike `&&` and `||`, these evaluate every argument.
+    :count => CalcFunction(calc_count, 1, VARIADIC),
+    :any => CalcFunction(calc_any, 1, VARIADIC),
+    :all => CalcFunction(calc_all, 1, VARIADIC),
     :(==) => CalcFunction(==, 2),
     :!= => CalcFunction(!=, 2),
     :≠ => CalcFunction(!=, 2),
@@ -234,8 +385,29 @@ const BUILTIN_ROUNDING_TO_INT = Dict{Symbol, CalcFunction}(
     :trunc => CalcFunction(x -> trunc(Int, x), 1)
 )
 
+"
+Built-in variadic functions which fold a binary function from left to right, mapped to that binary function
+  (`average` is the fold of `+`, divided by the number of arguments).
+
+`CalcPrecompiled` emits these as nested binary calls, with identical results:
+  a single call with several Union-typed arguments (e.g. from an `if` whose branches give `Int` and `Float64`)
+  has too many combinations of types for Julia to split, so it falls back to slow dynamic dispatch.
+"
+const BUILTIN_LEFT_FOLDS = Dict{Symbol, Any}(
+    :+ => +, :* => *, :min => min, :max => max,
+    :sum => +, :prod => *, :average => +
+)
+
+"
+Built-in functions behind reserved syntax, called with arguments the compiler rearranges
+  (e.g. `weighted_average(w1 => v1, w2 => v2)` calls its function with `(w1, v1, w2, v2)`)
+"
+const BUILTIN_SYNTAX_FUNCTIONS = Dict{Symbol, CalcFunction}(
+    :weighted_average => CalcFunction(FloatArgs(calc_weighted_average), 2, VARIADIC)
+)
+
 "Function-call syntax with special meaning, which users can't define"
-const RESERVED_FUNCTION_NAMES = Set{Symbol}([ :curve, :switch, :snap_gradient ])
+const RESERVED_FUNCTION_NAMES = Set{Symbol}([ :curve, :switch, :snap_gradient, :weighted_average, :weighted_random ])
 
 const BUILTIN_CONSTANTS = Dict{Symbol, CalcValue}(
     :pi => Float64(pi),
@@ -484,6 +656,14 @@ struct CalcNodeCurvedInterval <: CalcNode
     end_a::CalcNode
     end_b::CalcNode
     power::CalcNode
+end
+"
+Picks one result at random, weighted by the weights (see `weighted_random()` in the calculator language).
+Every weight is evaluated, then one number is drawn from the RNG, then only the chosen result is evaluated.
+"
+struct CalcNodeWeightedRandom <: CalcNode
+    weights::Vector{CalcNode}
+    results::Vector{CalcNode}
 end
 "A parameter of a user function, read from its slot (see `CalcNodeUserCall`)"
 struct CalcNodeParam <: CalcNode
@@ -780,6 +960,50 @@ function compile_call(compiler::CalcCompiler, expr::Expr)
         end
     end
 
+    # `weighted_average(w => v, ...)`, which calls its function with the weights and values alternating:
+    if fn_name == :weighted_average
+        is_pair(arg) = @capture(arg, _ => _)
+        if isempty(raw_args) || !all(is_pair, raw_args)
+            calc_error("Expected `weighted_average(weight => value, ...)`, got `", expr, "`")
+        end
+        arg_nodes = CalcNode[ ]
+        for arg in raw_args
+            weightExpr = valueExpr = nothing
+            @capture(arg, weightExpr_ => valueExpr_)
+            push!(arg_nodes, compile_node(compiler, weightExpr), compile_node(compiler, valueExpr))
+        end
+        return try_fold(CalcNodeCall(fn_name, BUILTIN_SYNTAX_FUNCTIONS[fn_name], arg_nodes), expr)
+    end
+
+    # `weighted_random(w => v, ...)`, which only evaluates the value it picks:
+    if fn_name == :weighted_random
+        if isempty(raw_args) || !all(arg -> @capture(arg, _ => _), raw_args)
+            calc_error("Expected `weighted_random(weight => value, ...)`, got `", expr, "`")
+        end
+        weight_nodes = CalcNode[ ]
+        result_nodes = CalcNode[ ]
+        for arg in raw_args
+            weightExpr = resultExpr = nothing
+            @capture(arg, weightExpr_ => resultExpr_)
+            weight_node = compile_node(compiler, weightExpr)
+            # A constant weight is checked now, and a constant 0 can never be picked, so its case is dropped.
+            if (weight_node isa CalcNodeConst) && iszero(check_random_weight(weight_node.value))
+                continue
+            end
+            push!(weight_nodes, weight_node)
+            push!(result_nodes, compile_node(compiler, resultExpr))
+        end
+
+        if isempty(weight_nodes)
+            calc_error("Every weight in `", expr, "` is 0")
+        elseif (length(weight_nodes) == 1) && (weight_nodes[1] isa CalcNodeConst)
+            # Only one case can be picked, so there's nothing random about it.
+            return result_nodes[1]
+        else
+            return CalcNodeWeightedRandom(weight_nodes, result_nodes)
+        end
+    end
+
     # Rounding to Int, e.g. `floor(Int, x)`:
     if haskey(BUILTIN_ROUNDING_TO_INT, fn_name) && (length(raw_args) == 2) && (raw_args[1] == :Int) &&
        (compiler.env.functions[fn_name] === BUILTIN_FUNCTIONS[fn_name])
@@ -925,7 +1149,7 @@ function evaluate_unchecked(program::CalcProgram, rng::AbstractRNG, inputs::Name
     end
     state = CalcEvalState(
         rng, context,
-        CalcValue[ to_calc_value(get_given(name), "input `$name`") for name in program.input_names ],
+        CalcValue[ to_calc_value(get_given(name), ("input", name)) for name in program.input_names ],
         Vector{CalcValue}[ to_calc_array(get_given(name), name) for name in program.array_names ],
         Vector{CalcValue}(undef, program.n_param_slots)
     )
@@ -961,7 +1185,7 @@ function array_query(array, query, fn_name::Symbol)::CalcValue
     if isempty(array)
         calc_error("`", fn_name, "()` can't be used on an empty array")
     end
-    return to_calc_value(query(array), "function `$fn_name`")
+    return to_calc_value(query(array), ("function", fn_name))
 end
 # While folding constants there's no state, and so no context.
 eval_context(::Nothing) = nothing
@@ -1051,6 +1275,50 @@ function sample_curved_interval(end_a::CalcValue, end_b::CalcValue, power::CalcV
     check_interval_types(end_a, end_b)
     power_f = check_curve_power(power)
     return sample_curved(end_a, end_b, det_pow(rand(rng, Float64), power_f))
+end
+
+function eval_node(node::CalcNodeWeightedRandom, state::CalcEvalState)::CalcValue
+    weights = Float64[ check_random_weight(eval_node(weight, state)) for weight in node.weights ]
+    return eval_node(node.results[pick_weighted(weights, state.rng)], state)
+end
+"Checks a weight of `weighted_random()`, returning it as a `Float64`"
+function check_random_weight(weight::CalcValue)::Float64
+    weight_f = convert(Float64, weight)
+    if !(isfinite(weight_f) && (weight_f >= 0))
+        calc_error("A weight in `weighted_random()` must be a finite number, 0 or more; got `", weight, "`")
+    end
+    return weight_f
+end
+"
+Picks the index of one of the (already checked) weights at random, with one draw from the RNG,
+  shared by the interpreter and `CalcPrecompiled`.
+The draw is scaled by the total weight, then the cases' weights are added up from left to right until they pass it;
+  if float error lets the draw reach the total, the last case with a positive weight is picked.
+"
+function pick_weighted(weights::Union{AbstractVector{Float64}, NTuple{N, Float64} where N}, rng::AbstractRNG)::Int
+    total = 0.0
+    for weight in weights
+        total += weight
+    end
+    if !(total > 0)
+        calc_error("The weights in `weighted_random()` add up to 0")
+    elseif !isfinite(total)
+        calc_error("The weights in `weighted_random()` add up to more than a Float64 can hold")
+    end
+
+    threshold = rand(rng, Float64) * total
+    running_total = 0.0
+    last_picked_i = 0
+    for (i, weight) in enumerate(weights)
+        if weight > 0
+            running_total += weight
+            last_picked_i = i
+            if threshold < running_total
+                return i
+            end
+        end
+    end
+    return last_picked_i
 end
 
 eval_node(node::CalcNodeParam, state::CalcEvalState)::CalcValue = state.param_values_by_slot[node.slot]
@@ -1155,12 +1423,14 @@ end
 #   (:array_element, array_name, fn_name, axis)
 #   (:array_query, array_name, fn_name, query_suffix)
 #   (:call, fn, args...), where `fn` is one of the below.
-#       (:builtin, name), (:builtin_int, name) for `BUILTIN_ROUNDING_TO_INT`, or (:injected, funcs_index, name)
+#       (:builtin, name), (:builtin_int, name) for `BUILTIN_ROUNDING_TO_INT`,
+#       (:builtin_syntax, name) for `BUILTIN_SYNTAX_FUNCTIONS`, or (:injected, funcs_index, name)
 #       (or `:injected_with_context` instead of `:injected`, for a function which needs the context).
 #   (:comparison, (args...), (fns...))
 #   (:and, lhs, rhs), (:or, lhs, rhs), (:if, condition, if_true, if_false)
 #   (:switch, value, (keys...), (results...), default, match_fn)
 #   (:interval, a, b), (:curve, a, b, power)
+#   (:weighted_random, (weights...), (results...))
 #   (:param, slot)
 #   (:user_call, (args...), (param_slots...), body), with the body inlined at every call.
 
@@ -1169,6 +1439,8 @@ function encode_fn(encoder::PrecompiledEncoder, name::Symbol, func::CalcFunction
         return (:builtin, name)
     elseif haskey(BUILTIN_ROUNDING_TO_INT, name) && (BUILTIN_ROUNDING_TO_INT[name] === func)
         return (:builtin_int, name)
+    elseif haskey(BUILTIN_SYNTAX_FUNCTIONS, name) && (BUILTIN_SYNTAX_FUNCTIONS[name] === func)
+        return (:builtin_syntax, name)
     else
         func_i = findfirst(other_f -> (other_f === func.f), encoder.funcs)
         if isnothing(func_i)
@@ -1218,6 +1490,8 @@ encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeInt
     (:interval, encode_args(encoder, program, (node.end_a, node.end_b))...)
 encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeCurvedInterval)::Tuple =
     (:curve, encode_args(encoder, program, (node.end_a, node.end_b, node.power))...)
+encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeWeightedRandom)::Tuple =
+    (:weighted_random, encode_args(encoder, program, node.weights), encode_args(encoder, program, node.results))
 encode_node(::PrecompiledEncoder, ::CalcProgram, node::CalcNodeParam)::Tuple = (:param, node.slot)
 encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeUserCall)::Tuple = (
     :user_call,
@@ -1251,16 +1525,45 @@ tree_fields(@nospecialize(tree), first_i::Int = 1)::Vector{Any} =
 
 function emit_fn_call(@nospecialize(fn_tree), arg_exprs::Vector{Any})::Expr
     kind = tree_field(fn_tree, 1)::Symbol
+
+    # Built-in folds become nested binary calls (see `BUILTIN_LEFT_FOLDS`).
+    if (kind === :builtin) && (length(arg_exprs) > 2) && haskey(BUILTIN_LEFT_FOLDS, tree_field(fn_tree, 2)::Symbol)
+        name = tree_field(fn_tree, 2)::Symbol
+        op = BUILTIN_LEFT_FOLDS[name]
+        folded = foldl((lhs, rhs) -> :( $op($lhs, $rhs) ), arg_exprs)
+        if name === :average
+            folded = :( $(/)($folded, $(length(arg_exprs))) )
+        end
+        return :( $to_calc_value($folded, $(string("function `", name, "`"))) )
+    end
+    # `spread` becomes a nested `max` minus a nested `min`, with each argument evaluated once.
+    if (kind === :builtin) && (tree_field(fn_tree, 2)::Symbol === :spread) && (length(arg_exprs) > 1)
+        arg_locals = Symbol[ gensym("spread_arg") for _ in arg_exprs ]
+        nested(op) = foldl((lhs, rhs) -> :( $op($lhs, $rhs) ), arg_locals)
+        return Expr(:let,
+            Expr(:block, (:( $arg_local = $arg ) for (arg_local, arg) in zip(arg_locals, arg_exprs))...),
+            :( $to_calc_value($(-)($(nested(max)), $(nested(min))), "function `spread`") )
+        )
+    end
+
     (f_expr, name) = if kind === :builtin
         name = tree_field(fn_tree, 2)::Symbol
         (BUILTIN_FUNCTIONS[name].f, name)
     elseif kind === :builtin_int
         name = tree_field(fn_tree, 2)::Symbol
         (BUILTIN_ROUNDING_TO_INT[name].f, name)
+    elseif kind === :builtin_syntax
+        name = tree_field(fn_tree, 2)::Symbol
+        (BUILTIN_SYNTAX_FUNCTIONS[name].f, name)
     elseif kind in (:injected, :injected_with_context)
         (:( precompiled.funcs[$(tree_field(fn_tree, 2)::Int)] ), tree_field(fn_tree, 3)::Symbol)
     else
         error("Unhandled function kind: ", kind)
+    end
+    # Convert a `FloatArgs` function's arguments one at a time, then call the function it wraps.
+    if f_expr isa FloatArgs
+        arg_exprs = Any[ :( $float_arg($arg) ) for arg in arg_exprs ]
+        f_expr = f_expr.f
     end
     if kind === :injected_with_context
         arg_exprs = Any[ :context, arg_exprs... ]
@@ -1335,6 +1638,20 @@ function emit_node(@nospecialize(tree), scope::PrecompiledScope)::Any
         return :( $sample_interval($(child(2)), $(child(3)), rng) )
     elseif kind === :curve
         return :( $sample_curved_interval($(child(2)), $(child(3)), $(child(4)), rng) )
+    elseif kind === :weighted_random
+        # Like the interpreter, every weight is evaluated in order, then the RNG is used once,
+        #   then only the picked result is evaluated.
+        weight_exprs = Any[ :( $check_random_weight($(emit_node(weight_tree, scope))) )
+                            for weight_tree in tree_fields(tree_field(tree, 2)) ]
+        result_exprs = Any[ emit_node(result_tree, scope) for result_tree in tree_fields(tree_field(tree, 3)) ]
+        picked_i = gensym("picked_i")
+        chain = result_exprs[end]
+        for case_i in (length(result_exprs) - 1):-1:1
+            chain = :( ($picked_i == $case_i) ? $(result_exprs[case_i]) : $chain )
+        end
+        return :( let $picked_i = $pick_weighted(($(weight_exprs...), ), rng)
+                      $chain
+                  end )
     elseif kind === :param
         return scope.params[tree_field(tree, 2)::Int]
     elseif kind === :user_call
@@ -1504,6 +1821,13 @@ call_error_handler(on_error, calculation, msg::String)::CalcValue = to_calc_valu
         :( curve(false:true, 2) ? curve(0.0:float(x), 0.5) : x ),
         :( switch(x, 1 => a(1), a_len() => 0.5:1.5, x + 1) ),
         :( snap_gradient(x / a_max(), 0, 0.25 => 1, 0.5 => x) ),
+        :( average(x, a(1), k, 0.5:1.5) - (sum(x, k, a_len(), 1:2) * prod(x, a_min(), 0.5)) ),
+        :( median(x, a(1), 2) + std(x, k, 1.5) + spread(x, a_max(), k) + hypot(x, a(1), 0.5) +
+           smoothmin(0.5, x, a(1), 2) - smoothmax(1, x, 0.5:1.5) +
+           weighted_average(x => 1, 2 => a(1), 0.5 => k) ),
+        :( weighted_random(x => a(1), (x > 1) => 0.5:1.5, 2 => k, 0 => 1) ),
+        :( (argmin(x, a(1), k) == argmax(x, 0.5)) && all(x > 1, a_len() > 2) ? count(x > 2, true, a(1) > 0) :
+           Int(any(false:true, x < 0)) ),
         :( if false:true
                lerp(0.0, a_prod(), inv_lerp(1, a_len(), x))
            else

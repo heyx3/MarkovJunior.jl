@@ -23,17 +23,33 @@ You could also think of it as defining an *animation*,
   - [`@calc`](#calc)
   - [`@event`](#event)
   - [`@rewrite`](#rewrite)
+    - [Examples](#examples)
+    - [Syntax](#syntax)
+    - [Details](#details)
   - [`@fill`](#fill)
+    - [Examples](#examples-1)
+    - [Syntax](#syntax-1)
   - [`@math`](#math)
   - [`@sequence`](#sequence)
+    - [Examples](#examples-2)
+    - [Syntax](#syntax-2)
   - [`@within_box`](#within_box)
+    - [Examples](#examples-3)
+    - [Details](#details-1)
   - [`@within_regions`](#within_regions)
+    - [Examples](#examples-4)
+    - [Syntax](#syntax-3)
     - [Args](#args)
     - [Color sets](#color-sets)
     - [Non-square regions](#non-square-regions)
   - [`@split`](#split)
+    - [Examples](#examples-5)
   - [`@upscale`](#upscale)
+    - [Examples](#examples-6)
+    - [Syntax](#syntax-4)
   - [`@downscale`](#downscale)
+    - [Examples](#examples-7)
+    - [Syntax](#syntax-5)
   - [`@convolve`](#convolve)
   - [`@not_animated`](#not_animated)
 
@@ -258,17 +274,38 @@ Mutable events are not cosmetic -- if a mutable event is the first Op of a `@seq
 ## `@rewrite`
 
 The primary operation in this algorithm is `@rewrite`, which executes one or more "rewrite rules"
-  until no more rule applications are possible or some threshold is reached.
+  until none are possible or some threshold is reached.
 The rules are applied in a uniform-random order,
   though you can use weights and Biases to change that.
+
+### Examples
+
+* [*MazeRandomWalk*](../scenes/MazeRandomWalk.jl) and [*MazeShortPaths*](../scenes/MazeShortPaths.jl)
+  generate mazes through a few simple rewrite rules.
+  One way to generate 2D scenes is by starting with a maze and then tweaking it.
+* [*LoopErasedWalk*](../scenes/LoopErasedWalk.jl) generates an endless random walk which backtracks upon intersecting itself.
+  This is a simplistic way to generate random paths between two pixels.
+* [*PureNoise*](../scenes/PureNoise.jl) generates a noisy grid using simple masked rewrites.
+* [*Backrooms*](../scenes/Backrooms.jl) generates an interesting floor-plan,
+  easily tiled out to infinity with some small tweaks, almost entirely through `@rewrite`.
+  This is the basis for one of the Unreal 5 demos built on this library.
+* [*Cave*](../scenes/Cave.jl) generates a cool 2D scene entirely through rewrite rules, starting from a single seed pixel.
+* [*Tower3D.jl*](../scenes/Tower3D.jl) creates an office building mostly through rewrite rules,
+  eschewing some other Ops that would have simplified the process,
+  to demonstrate how higher-level structure can be built entirely through rewrites.
+* [*Terrain.jl*](../scenes/Terrain.jl) builds a simple biome map using advanced rewrite rules --
+  repeated sequences, the [`field()` bias](dsl_biases.md#bias-field),
+  and [block rewrites](dsl_rewrite.md#multidimensional-matches).
+
+### Syntax
 
 The official syntax for this operation is `@rewrite [threshold] rules [bias]`;
   the rules can be a single rule or a `begin ... end` block of them;
   the syntax for one such rule is `source => dest [modifiers...]`.
-We'll go into detail on everything, but here is a quick cheat sheet of **all** the features:
+We'll go into detail further below, but here is a quick cheat sheet of **all** the features:
 
 ````julia
-@rewrite  (size_average()/2 : area/50) #= <-- a Threshold range for how many times to run =#     begin
+@rewrite  ((size_average()/2):(area/50)) #= <-- a randomized Threshold (how many times to run) =#     begin
     # Rules go here.
     # If you only have one, you don't need to wrap it in this `begin end` block!
 
@@ -359,14 +396,40 @@ end begin
 end
 ````
 
+### Details
+
 For all the details, [see the companion doc](dsl_rewrite.md).
 
 For info on the Biases you can attach to rewrite rules, [see the companion doc](dsl_biases.md).
 
 ## `@fill`
 
-To make a deterministic modification to a grid, you can use
-  `@fill 'C' [S(A=N, B=M)] [rule] [mask]`.
+Fills the grid with a particular color, optionally only affecting certain pixels
+  or a certain box within the grid.
+
+````julia
+# Place a white seed pixel at the center of the scene.
+@fill 'w' uv(center=0.5, size=texel)
+
+# Draw a brown ground at the bottom of a 3D scene.
+@fill 'N' uv(min=0, max=(1, 1, 0))
+
+# Replace all Blue or Yellow pixels with Red.
+@fill 'R' +BY
+# Randomly replace one-fourth of all non-white pixels with black.
+@fill 'b' -w  %0.25
+````
+
+### Examples
+
+This is a very basic and ubiquitous Op;
+  many scenes will use `@fill` to place a single "seed" pixel at the center of the scene,
+  or to define a ground floor at the bottom of the scene.
+For example, see [*Cave*](../scenes/Cave.jl).
+
+### Syntax
+
+**`@fill 'C' [S(A=N, B=M)] [rule] [mask]`**
 
 This operation will fill a single color within a specific region of the grid.
 If the region (`S(...)` above) isn't provided, it defaults to the entire grid.
@@ -418,6 +481,9 @@ If that leaves the box empty (for example `size=0`), nothing happens.
 ## `@math`
 
 To fill or modify the grid based on a [calculator expression](#calculations), use `@math output_expr`.
+
+A good sample scene for this Op is [*NoiseField*](../scenes/NoiseField.jl),
+  which mixes Perlin Noise to create a cool fire-like gradient.
 
 ````julia
 # Replace the grid with white.
@@ -477,6 +543,9 @@ Along with those built-in variables and functions, you have access to the follow
 
 ## `@sequence`
 
+The op `@sequence [threshold] begin ... end` describes a chronological sequence of actions,
+  optionally done more than once.
+
 ````julia
 @sequence (size_average()/10) begin
     # Redden 20% of the pixels in the top-left corner of the grid.
@@ -488,8 +557,13 @@ Along with those built-in variables and functions, you have access to the follow
 end path(G<-R<-w) # Add a pathing bias
 ````
 
-The op `@sequence [threshold] begin ... end` describes a chronological sequence of actions,
-  similar to the algorithm itself but with Thresholding options.
+### Examples
+
+`@sequence` is a ubiquitous and fairly simple Op.
+Technically the entire `@markovjunior` algorithm is enclosed in a `@sequence begin ... end`!
+
+### Syntax
+
 The `threshold` is identical to [the Threshold for `@rewrite` statements](#threshold),
   determining how many times to run, but with an extra option:
  `repeat` makes the sequence repeat until its first non-cosmetic inner operation
@@ -519,6 +593,13 @@ The op `@within_box [inherit_biases] S(A=N, B=M) begin ... end` runs a sequence 
   on one box-shaped part of the grid, as if that part were the entire grid.
 The box is written exactly like [the box for `@fill`](#fill).
 
+### Examples
+
+[*RegionalRules](../scenes/RegionalRules.jl) generates a cool cave scene,
+  then builds a maze within a smaller central region of the cave.
+
+### Details
+
 Inner operations can't see or modify anything outside the box,
   and everything relative to the grid's size is now relative to the box:
   `uv` boxes, thresholds like `area/10`, and so on.
@@ -533,6 +614,12 @@ Add `inherit_biases` to apply the outside biases within the box too; separate co
 The inner operations may not reallocate the grid, so `@upscale` and `@downscale` aren't allowed in there.
 
 ## `@within_regions`
+
+The op `@within_regions [args] rules [bias]`
+  splits the grid into separate connected regions by color,
+  then runs some operations on each one.
+Regions must connect orthogonally (diagonals are ignored).
+Operations within a region may not reallocate the grid.
 
 ````julia
 @within_regions 10 begin
@@ -561,11 +648,12 @@ end field(-O) # Biases, listed at the end, decide which regions are chosen first
               # Important since it can only pick 10!
 ````
 
-The op `@within_regions [args] rules [bias]`
-  splits the grid into separate connected regions by color,
-  then runs some operations on each one.
-Regions must connect orthogonally (diagonals are ignored).
-Operations within a region may not reallocate the grid.
+### Examples
+
+[*VariedRooms*](../scenes/VariedRooms.jl) throws out some rooms colored Red, Green, or Blue,
+  then applies different logic to detail each kind.
+
+### Syntax
 
 Each region rule is formatted as a color set (e.g. `RGB`), then an arrow `=>`,
   then an operation to run within that region.
@@ -715,6 +803,12 @@ end
 
 For details, [see the companion doc](dsl_split.md).
 
+### Examples
+
+* Simple fractals are generated with a small `@split`, in [*SierpinskiCarpet](../scenes/SierpinskiCarpet.jl)
+  and [*MengerSponge*](../scenes/MengerSponge.jl).
+* A more complex building complex is generated with one big `@split` in [*SiblingOffices*](../scenes/SiblingOffices.jl).
+
 ## `@upscale`
 
 ````julia
@@ -739,6 +833,15 @@ end
 
 This increases the size of the grid by stretching each pixel a certain number of times along each axis.
 You may also add rewrite rules that replace specific pixel colors with specific patterns.
+
+### Examples
+
+* [*VariedRooms*](../scenes/VariedRooms.jl) throws out some rooms colored Red, Green, or Blue,
+  then upscales the grid in order to detail each room.
+* [*GrowAPlanet*](../scenes/GrowAPlanet.jl) builds floating islands
+  by successive upscales, adding new detail at each level.
+
+### Syntax
 
 The basic syntax is `@upscale (factors...) [rewrite rules]`.
 Factors are the stretch amounts along each axis, for example `(2, 2)`.
@@ -775,6 +878,18 @@ And if you rewrote the block to use the YZ axes (`[ R;{BG} ;;; G;M ]`),
   it'd use that block at every X coordinate.
 
 ## `@downscale`
+
+This Op decreases the size of the grid by splitting it into regular blocks,
+  and shrinking each block to a single pixel.
+By default the shrunken pixel chooses a random color from its block,
+  but you may add rewrite rules to catch certain patterns and map to a specific color.
+
+### Examples
+
+[*MinimapGenerator*](../scenes/MinimapGenerator.jl) builds a little terrain scene,
+  emits it to the user with an [`@event`](#event), then downscales it into a mini-map.
+
+### Syntax
 
 ````julia
 # Simply replace each 2x2 block of pixels with a single pixel,
@@ -813,11 +928,6 @@ end
   common
 end
 ````
-
-This decreases the size of the grid by splitting it into regular blocks of pixels,
-  and shrinking each block to a single pixel.
-By default the shrunken pixel chooses a random color from its block,
-  but you may add rewrite rules to catch certain patterns and map to a specific color.
 
 The basic syntax is `@downscale (factors...) [rewrite rules]`.
 The rules can be nothing, a single rule, or a `begin ... end` block of rules,

@@ -52,17 +52,20 @@ Note that Julia editors like VSCode have shorthand for odd symbols, like `\div` 
 |---|---|
 | Arithmetic | `+ - * / ^`, `÷` (or `div`), `%` (or `rem`), `mod`, `fld`, `cld`, `abs`, `sign`, `min`, `max`, `clamp(x, lo, hi)` |
 | Constants | `pi` (or `π`), `ℯ` (or `exp(1)` give or take float error), `Inf`, `true`, `false` |
+| Aggregates | These take any number of arguments and combine them into one: `min`, `max`, `sum`, `prod`, `average`, `median`, `std` (standard deviation; needs at least 2), `spread` (`max - min`), `hypot` (the square root of the sum of squares, e.g. a distance), and `argmin`/`argmax` (the position of the first smallest/largest argument, starting from 1). Some of these functions always output a float value: `average`, `median`, `std`, and `hypot`. For processing an array variable (like the grid resolution `size`), use its [query functions](#arrays) instead. |
+| Weighted average | `weighted_average(w1 => v1, w2 => v2, ...)` randomly returns one of the values, using the keys for weighting. It always returns a `Float64`. The weights must not add up to 0. |
+| Blending | `smoothmin(k, a, b, ...)` and `smoothmax(k, a, b, ...)` are like `min` and `max`, but values within `k` of each other will blend smoothly instead of meeting at a sharp crease (handy for combining noise or distance fields). Values further apart than `k` are unaffected, and `k = 0` acts like a plain `min`/`max`. Always `Float64`. More than two values are blended one at a time from left to right (`smoothmin(k, a, b, c)` is `smoothmin(k, smoothmin(k, a, b), c)`), so when several values are close together their pull adds up, and their order can make a small difference. |
 | Interpolation | `lerp(a, b, t)`, `inv_lerp(a, b, x)` |
 | Rounding | `floor`, `ceil`, `round`, `trunc` (Put `Int` as the first argument to also cast -- `floor(Int, x)`) |
 | Conversion | `Int`, `Float64`, `float`, `iseven`, `isodd` |
 | Powers and logs | `sqrt` (or `√`), `exp`, `exp2`, `log` (or `log(base, x)`), `log2`, `log10` |
 | Trigonometry | `sin`, `cos`, `tan` (in degrees), and `sinT(t)`/`cosT(t)` which take a number of full turns, so they repeat every 1 (handy with time or a `lerp` `t`) |
-| Logic | `!`, `&&`, `\|\|`, `a ? b : c` (or `if`/`else`), and comparisons `== != < <= > >=` (also `≠ ≤ ≥`). These can be chained like `0 < x <= 10`. |
+| Logic | `!`, `&&`, `\|\|`, `a ? b : c` (or `if`/`else`), and comparisons `== != < <= > >=` (also `≠ ≤ ≥`). These can be chained like `0 < x <= 10`. `count(a, b, ...)` gives how many arguments are `true`, and `any(a, b, ...)`/`all(a, b, ...)` check whether any/all of them are; unlike `&&` and `\|\|` they evaluate every argument, which must all be `Bool`. |
 | Switch | `switch(value, key => result, ..., default)` gives the result of the first key equal to `value`, or `default` if none are. Keys can be any expression, not just constants. Only the matching result is evaluated |
 | Gradient | `snap_gradient(t, first_value, stop1 => value1, ...)`: Returns the last value for which `t` is >= its key. If `t` is smaller than all keys, it returns the `first_value` instead. This is often used to make a gradient of output colors, like `snap_gradient(pos(x)/size(x), 'b', 0.2 => 'g', 0.8 => 'w')` is black below 0.2, gray from 0.2 to 0.8, and white from 0.8 up. |
 | Bitwise | `&`, `\|`, `xor` (or `⊻`), `~`, `<<`, `>>`, `>>>`, on `Int`s (or on `Bool`s, as logic without short-circuiting) |
-| Randomness | `a:b`, `curve(a:b, p)` (p>1 pushes towards `a`; p<1 pushes towards `b`) |
-| Noise | `perlin(seed, x, ...)`: Perlin noise from 0 to 1 (averaging 0.5), in as many dimensions as you give coordinates. Recommend literally passing `seed` as the seed -- it's a constant across the entire run -- but you may pass any integer. |
+| Randomness | `a:b` is a uniform-random range (continuous float, unless both sides are integers in which case it's an integer range); `curve(a:b, p)` applies an exponent `p` to the distribution (p>1 pushes towards `a`; p<1 pushes towards `b`); `weighted_random(w1 => v1, w2 => v2, ...)` picks a random value given keyed weights >=0 which sum to >0. |
+| Noise | `perlin(seed, x, ...)`: Perlin noise from 0 to 1 (averaging 0.5), in as many dimensions as you give coordinates. I recommend literally passing `seed` as the seed -- it's a constant int across one algorithm run -- but you may pass any integer you want. |
 | MarkovJunior data | [See below](#markovjunior-built-ins). |
 
 The trigonometry functions are accurate for any angle, and exact at every quarter turn

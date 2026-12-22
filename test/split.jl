@@ -168,10 +168,36 @@ let run_cells(grammar, initial) = str(run_on(
     @bp_check(run_cells("ROOT => slice(x, T{2}, T{4})\n T(region_min(x) == 3) => A\n T(region_min(x) != 3) => B" * ABC,
                         "bbbbbb") == "GGRRRR")
 end
-# Zero weights are never picked.
+# Zero weights are fallbacks, only picked when no other rule applies.
 @bp_check(run_1D("ROOT *0 => A\n ROOT => B" * ABC, 3) == "GGG")
 @bp_check(run_1D("ROOT *(depth) => A\n ROOT => B" * ABC, 3) == "GGG")
 @bp_check(run_1D("ROOT(size(x) > 1) *0 => A\n ROOT => B" * ABC, 3) == "GGG")
+@bp_check(run_1D("ROOT *0 => A" * ABC, 3) == "RRR")
+@bp_check(run_1D("ROOT *(depth) => A" * ABC, 3) == "RRR")
+@bp_check(run_1D("ROOT *0 => A\n ROOT(size(x) > 5) => B" * ABC, 3) == "RRR")
+@bp_check(run_1D("ROOT *0 => A\n ROOT => inset(2, B, B)" * ABC, 3) == "RRR") # The other rule fails
+# Infinite weights are mandatory, always picked when they apply.
+@bp_check(run_1D("ROOT *Inf => A\n ROOT => B" * ABC, 3) == "RRR")
+@bp_check(run_1D("ROOT *(1 / depth) => A\n ROOT => B" * ABC, 3) == "RRR")
+@bp_check(run_1D("ROOT(size(x) > 5) *Inf => A\n ROOT => B" * ABC, 3) == "GGG")
+@bp_check(run_1D("ROOT *Inf => inset(2, A, A)\n ROOT => B" * ABC, 3) == "GGG") # The mandatory rule fails
+# `/Inf` is another way to write a fallback, and `/0` a mandatory.
+# Neither is ever beaten by a finite weight, however extreme.
+let n = 400
+    for (rules, expected) in (("T *0 => A\n T /1e100 => B", 'G'),
+                              ("T /Inf => A\n T /1e100 => B", 'G'),
+                              ("T *1e100 => A\n T *Inf => B", 'G'),
+                              ("T *1e100 => A\n T /0 => B", 'G'))
+        s = run_1D("ROOT => repeat(x, T{1})\n " * rules * ABC, n)
+        @bp_check(s == string(expected)^n, rules, ": ", s)
+    end
+    # Rules with the same priority share it evenly.
+    for rules in ("T *Inf => A\n T /0 => B", "T *0 => A\n T /Inf => B")
+        s = run_1D("ROOT => repeat(x, T{1})\n " * rules * ABC, n)
+        frac = count(==('R'), s) / n
+        @bp_check(abs(frac - 0.5) < 0.1, rules, ": ", frac)
+    end
+end
 # Weights on Op rules need no parentheses, even for multi-line Ops.
 @bp_check(run_1D("ROOT *0 => @fill 'R'\n ROOT => B" * ABC, 3) == "GGG")
 @bp_check(run_1D("ROOT *0 => @sequence begin\n @fill 'R'\n end\n ROOT => B" * ABC, 3) == "GGG")
@@ -264,6 +290,38 @@ grid = run_2D("ROOT => inset([[1, 2]], C, W)" * INSET, 5, 6)
 @bp_check(cells_of(grid, 'N') == Set((x, y) for x in (1, 4, 5), y in 1:6), grid)
 grid = run_2D("ROOT => inset([1, [0, 2]], C, W)" * INSET, 5, 6)
 @bp_check(cells_of(grid, 'Y') == Set((x, y) for x in 2:4, y in 1:4), grid)
+# Amounts get `len`, the region's length along the axis being inset.
+# A single amount that mentions it is evaluated separately for each axis.
+grid = run_2D("ROOT => inset(len/3, C, W)" * INSET, 6, 9)
+@bp_check(cells_of(grid, 'Y') == Set((x, y) for x in 3:4, y in 4:6), grid)
+grid = run_2D("ROOT => inset([len/3, 1], C, W)" * INSET, 6, 9)
+@bp_check(cells_of(grid, 'Y') == Set((x, y) for x in 3:4, y in 2:8), grid)
+grid = run_2D("ROOT => inset([[1, len/2]], C, W)" * INSET, 6, 9)
+@bp_check(cells_of(grid, 'Y') == Set((x, y) for x in 2:3, y in 1:9), grid)
+grid = run_2D("ROOT => inset([0, [len/9, len/3]], C, W)" * INSET, 6, 9)
+@bp_check(cells_of(grid, 'Y') == Set((x, y) for x in 1:6, y in 2:6), grid)
+# A single random amount is evaluated once and shared by every axis,
+#   unless it's wrapped in `each(...)`.
+# Either way, both sides of an axis get the same amount.
+for (amount, is_each) in (("1:3", false), ("each(1:3)", true))
+    insets = Set{Int}()
+    n_differing_axes = 0
+    for seed in 1:20
+        grid = run_on(
+            markov_algo_parse("@markovjunior 2 begin\n @split begin\n ROOT => inset($amount, C, W)" * INSET * "\n end\nend"),
+            fill(c('b'), 9, 9);
+            seed=seed
+        )
+        core = cells_of(grid, 'Y')
+        (inset_x, inset_y) = (minimum(first.(core)), minimum(last.(core))) .- 1
+        @bp_check((9 - maximum(first.(core)), 9 - maximum(last.(core))) == (inset_x, inset_y),
+                  amount, " seed ", seed, ": ", grid)
+        push!(insets, inset_x, inset_y)
+        (inset_x != inset_y) && (n_differing_axes += 1)
+    end
+    @bp_check(length(insets) > 1, amount, ": ", insets) # Make sure the randomness was actually exercised
+    @bp_check(is_each ? (n_differing_axes > 0) : (n_differing_axes == 0), amount, ": ", n_differing_axes)
+end
 # Faces can be covered by other symbols.
 grid = run_2D("ROOT => inset(1, C, W, -y => F, y => _)\n F => 'R'" * INSET, 5, 6)
 @bp_check(cells_of(grid, 'N') == Set((x, y) for x in (1, 5), y in 1:6), grid)
@@ -550,6 +608,14 @@ err = @capture_err (result[] = run_1D("ROOT => slice(ndims + 1, A)" * ABC, 4))
 err = @capture_err (result[] = run_1D("ROOT => slice(x, A{size(3)}, B)" * ABC, 4))
 @bp_check(result[] == "GGGG", result[])
 @bp_check(n_logged(err) > 0, "Nothing was logged")
+# A computed rule weight that's out of range is clamped into it, so it can't beat `Inf`.
+err = @capture_err (result[] = run_1D("ROOT *(depth + 1e200) => A\n ROOT *Inf => B" * ABC, 4))
+@bp_check(result[] == "GGGG", result[])
+@bp_check(n_logged(err) > 0, "Nothing was logged")
+# A negative computed rule weight means the rule is skipped, not used as a fallback.
+err = @capture_err (result[] = run_1D("ROOT *(depth - 1) => A\n ROOT *0 => B" * ABC, 4))
+@bp_check(result[] == "GGGG", result[])
+@bp_check(n_logged(err) > 0, "Nothing was logged")
 
 
 ##############
@@ -609,6 +675,8 @@ check_grammar_parse_fails("ROOT => repeat(x, A{min=1})\n A => 'R'")
 check_grammar_parse_fails("ROOT => inset(1, A, A, A)\n A => 'R'")
 check_grammar_parse_fails("ROOT => inset([[1, 2, 3]], A, A)\n A => 'R'")
 check_grammar_parse_fails("ROOT => inset(1, A, A, 0 => A)\n A => 'R'")
+check_grammar_parse_fails("ROOT => inset(each(1, 2), A, A)\n A => 'R'")
+check_grammar_parse_fails("ROOT => inset(each([1, 2]), A, A)\n A => 'R'")
 check_grammar_parse_fails("ROOT => place(uv(min=0, size=1), A)\n A => 'R'")
 check_grammar_parse_fails("ROOT => place(A, A, A)\n A => 'R'")
 check_grammar_parse_fails("ROOT => place(foo(min=0, size=1), A, A)\n A => 'R'")
@@ -630,6 +698,10 @@ check_grammar_parse_fails("ROOT(a, b) => 'R'")
 # Weights only go on the left side.
 check_grammar_parse_fails("ROOT => 'R' *2")
 check_grammar_parse_fails("ROOT => slice(x, A, A) /2\n A => 'R'")
+# Constant weights can't be extreme enough to compete with the priorities of 0 and `Inf`.
+check_grammar_parse_fails("ROOT *1e101 => 'R'")
+check_grammar_parse_fails("ROOT /1e101 => 'R'")
+check_grammar_parse_fails("ROOT *(-1) => 'R'")
 check_grammar_parse_fails("A => 'R'")
 check_parse_fails("@markovjunior begin\n @split begin\n end\nend")
 check_parse_fails("@markovjunior begin\n @split inherit_biases\nend")

@@ -11,6 +11,8 @@ Specific Ops allow you to provide biases, usually at the end of their syntax,
 
 > *This is our answer to the original MarkovJunior's `<field>` node.*
 
+A simple example scene for this bias is [*Fields*](../scenes/Fields.jl).
+
 A bias of `field(A)` will first compute a **pathing field** outward from all `A` cells,
   storing integer distance from the nearest `A`.
 Then all rewrites are biased to stay as low as possible in this field, close to the original `A` cells.

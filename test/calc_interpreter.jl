@@ -138,6 +138,134 @@ check_calc(:(Int(4.0)), 4)
 check_calc(:(float(4)), 4.0)
 check_calc(:(min(5, 2, 8)), 2)
 check_calc(:(max(5, 2.5)), 5.0)
+# Aggregates of any number of arguments, promoting like Julia.
+check_calc(:(sum(4)), 4)
+check_calc(:(sum(1, 2, 3, 4, 5)), 15)
+check_calc(:(sum(1, 2.5)), 3.5)
+check_calc(:(sum(true, true, true)), 3)
+check_calc(:(sum(area, scale, k, 1)), ENV_GRID, 8.5; area = 4, scale = 0.5)
+check_calc(:(prod(2, 3, 4)), 24)
+check_calc(:(prod(2, 0.5)), 1.0)
+check_calc(:(prod(true, false)), false)
+check_calc(:(prod(area, scale, k, 2)), ENV_GRID, 12.0; area = 4, scale = 0.5)
+check_calc(:(average(3)), 3.0)
+check_calc(:(average(1, 2)), 1.5)
+check_calc(:(average(1, 2, 3, 4)), 2.5)
+check_calc(:(average(true, false, false, false)), 0.25)
+check_calc(:(average(area, scale, k, 0.5)), ENV_GRID, 2.0; area = 4, scale = 0.5)
+# They add from left to right, so float error is deterministic.
+check_calc(:(sum(1e16, -1e16, 1.0)), 1.0)
+check_calc(:(sum(1.0, 1e16, -1e16)), 0.0)
+check_calc(:(average(1.0, 1e16, -1e16)), 0.0)
+for f in (:sum, :prod, :average)
+    check_calc_fails(Expr(:call, f))
+end
+# Precompiled code nests variadic built-ins into binary calls, which must match the interpreter
+#   (`check_calc()` compares them), including with Union-typed arguments.
+check_calc(:(area + scale + true + k), ENV_GRID, 8.5; area = 4, scale = 0.5)
+check_calc(:(area * scale * k * true), ENV_GRID, 6.0; area = 4, scale = 0.5)
+check_calc(:(min(area, k, scale)), ENV_GRID, 0.5; area = 4, scale = 0.5)
+check_calc(:(max(area, k, scale)), ENV_GRID, 4.0; area = 4, scale = 0.5)
+check_calc(:(max(area, k, true)), ENV_GRID, 4; area = 4, scale = 0.5)
+check_calc(:(sum(area > 2 ? area : scale, area > 5 ? area : scale, true)), ENV_GRID, 5.5; area = 4, scale = 0.5)
+check_calc(:(prod(area > 2 ? area : scale, area > 5 ? area : scale, k)), ENV_GRID, 6.0; area = 4, scale = 0.5)
+check_calc(:(average(area > 2 ? area : scale, area > 5 ? area : scale, true)), ENV_GRID, 5.5 / 3;
+           area = 4, scale = 0.5)
+check_calc(:(sum(scale, area * 1e16, area * -1e16)), ENV_GRID, 0.0; area = 4, scale = 0.5)
+check_calc(:(average(scale, area * 1e16, area * -1e16)), ENV_GRID, 0.0; area = 4, scale = 0.5)
+# Statistics of any number of arguments.
+check_calc(:(median(3, 1, 2)), 2.0)
+check_calc(:(median(1, 2.5)), 1.75)
+check_calc(:(median(true, false)), 0.5)
+check_calc(:(median(area, scale, k)), ENV_GRID, 3.0; area = 4, scale = 0.5)
+check_calc(:(std(2, 4, 4, 4, 5, 5, 7, 9)), sqrt(32 / 7))
+check_calc(:(std(1, 1)), 0.0)
+check_calc(:(std(area, k)), ENV_GRID, sqrt(0.5); area = 4, scale = 0.5)
+check_calc_fails(:(std(1)))
+check_calc(:(spread(3, -1, 2)), 4)
+check_calc(:(spread(1, 2.5)), 1.5)
+check_calc(:(spread(5)), 0)
+check_calc(:(spread(area, scale, k)), ENV_GRID, 3.5; area = 4, scale = 0.5)
+check_calc(:(argmin(3, 1, 2, 1)), 2) # The first one wins
+check_calc(:(argmax(1, 5.0, 5)), 2)
+check_calc(:(argmax(scale, area, k)), ENV_GRID, 2; area = 4, scale = 0.5)
+check_calc(:(hypot(3, 4)), 5.0)
+check_calc(:(hypot(-2)), 2.0)
+check_calc(:(hypot(1, 2, 2)), 3.0)
+check_calc(:(hypot(4_000_000_000, 3_000_000_000)), 5e9) # Squares which would overflow an Int
+check_calc(:(hypot(area, k)), ENV_GRID, 5.0; area = 4, scale = 0.5)
+# Smooth min/max.
+check_calc(:(smoothmin(1, 0, 5)), 0.0) # Far apart
+check_calc(:(smoothmin(0, 2, 1)), 1.0)
+check_calc(:(smoothmin(2, 1, 1)), 0.5) # Pulled down by k/4
+check_calc(:(smoothmax(2, 1, 1)), 1.5)
+check_calc(:(smoothmax(1, 3)), 3.0)
+check_calc(:(smoothmin(2, area, k)), ENV_GRID, 2.875; area = 4, scale = 0.5)
+check_calc(:(smoothmax(2, area, k, scale)), ENV_GRID, 4.125; area = 4, scale = 0.5)
+check_calc_fails(:(smoothmin(-1, 1, 2)))
+check_calc_fails(:(smoothmin(1)))
+# Logical aggregates, which need Bools.
+check_calc(:(count(true, false, true)), 2)
+check_calc(:(any(false, false)), false)
+check_calc(:(any(false, true)), true)
+check_calc(:(all(true, true)), true)
+check_calc(:(all(true, false)), false)
+check_calc(:(count(area > 2, scale > 2, k > 2)), ENV_GRID, 2; area = 4, scale = 0.5)
+check_calc_fails(:(any(true, 1)))
+check_calc_fails(:(count(area)), ENV_GRID; area = 4, scale = 0.5)
+# Weighted average, with pair syntax.
+check_calc(:(weighted_average(1 => 10, 3 => 20)), 17.5)
+check_calc(:(weighted_average(2 => 5)), 5.0)
+check_calc(:(weighted_average(area => scale, scale => area)), ENV_GRID, 4 / 4.5; area = 4, scale = 0.5)
+check_calc_fails(:(weighted_average(1 => 2, -1 => 3)))
+check_calc_fails(:(weighted_average(area => 2, (0 - area) => 3)), ENV_GRID; area = 4, scale = 0.5)
+check_calc_fails(:(weighted_average(1, 2)))
+check_calc_fails(:(weighted_average()))
+# Precompiled code converts these functions' arguments to Float64 one at a time,
+#   and nests `spread` into binary calls; both must match the interpreter.
+check_calc(:(median(area, scale, k, 1)), ENV_GRID, 2.0; area = 4, scale = 0.5)
+check_calc(:(median(area, scale, k, 1, 2, 3, 4, 5, 6, 7)), ENV_GRID, 3.5; area = 4, scale = 0.5)
+check_calc(:(median(area, 0 / 0, 1)), ENV_GRID, NaN; area = 4, scale = 0.5)
+for grid_size in ((5, 1.5, 3), (2, -0.0, 0.0, 8), (true, 3, 3, 1.5))
+    median_expr = Expr(:call, :median, (:( grid_size($i) ) for i in 1:length(grid_size))...)
+    check_calc(median_expr, ENV_GRID, calc(:( grid_size_median() ), ENV_GRID; grid_size = grid_size);
+               grid_size = grid_size)
+end
+check_calc(:(spread(area > 2 ? area : scale, scale, k)), ENV_GRID, 3.5; area = 4, scale = 0.5)
+check_calc(:(spread(area, true, k, scale, 2, 1, area, k, 3, 2)), ENV_GRID, 3.5; area = 4, scale = 0.5)
+check_calc(:(hypot(area > 2 ? area : scale, k)), ENV_GRID, 5.0; area = 4, scale = 0.5)
+check_calc(:(std(area > 2 ? area : scale, k)), ENV_GRID, sqrt(0.5); area = 4, scale = 0.5)
+check_calc(:(smoothmin(2, area > 2 ? area : scale, k)), ENV_GRID, 2.875; area = 4, scale = 0.5)
+check_calc(:(argmax(scale, area > 2 ? area : scale, k, 1, 2, 3, true, 0, -1, area - 1)), ENV_GRID, 2;
+           area = 4, scale = 0.5)
+check_calc(:(weighted_average(area => (area > 2 ? area : scale), 1 => k)), ENV_GRID, 3.8; area = 4, scale = 0.5)
+# Weighted random choice, with pair syntax.
+let program = CI.calc_compile(:( weighted_random(1 => 0, 3 => 1) )),
+    rng = PRNG(0x5678),
+    n_ones = count(_ -> (CI.calc_evaluate(program, rng) == 1), 1:4000)
+#begin
+    @bp_check(abs((n_ones / 4000) - 0.75) < 0.03,
+              "`weighted_random(1 => 0, 3 => 1)` picked 1 with a frequency of ", n_ones / 4000)
+end
+for seed in 1:20
+    # Checks that the precompiled version picks the same values and uses the RNG the same way.
+    result = calc(:( weighted_random(area => 1:3, scale => 10.5, 1 => area) ), ENV_GRID;
+                  rng = PRNG(seed), area = 4, scale = 0.5)
+    @bp_check(result in (1, 2, 3, 10.5, 4), "Unexpected result from `weighted_random`: ", result)
+end
+check_calc(:(weighted_random(area => 7, scale => 7)), ENV_GRID, 7; area = 4, scale = 0.5) # Keeps the value's type
+check_calc(:(weighted_random(0 => 1, 2 => 5)), 5)
+check_calc(:(weighted_random((area > 5) => 1, true => 2)), ENV_GRID, 2; area = 4, scale = 0.5)
+# Only the picked value is evaluated, and a weight of 0 is never picked.
+check_calc(:(weighted_random(area => 7, scale => sqrt(-1.0 * area))), ENV_GRID, 7; area = 4, scale = 0)
+check_calc_fails(:(weighted_random(-1 => 1, 2 => 2)))
+check_calc_fails(:(weighted_random(area => 1, (0 - area) => 2)), ENV_GRID; area = 4, scale = 0.5)
+check_calc_fails(:(weighted_random(0 => 1, false => 2)))
+check_calc_fails(:(weighted_random(scale => 1, scale => 2)), ENV_GRID; area = 4, scale = 0)
+check_calc_fails(:(weighted_random(Inf => 1, 1 => 2)))
+check_calc_fails(:(weighted_random(area * Inf => 1, 1 => 2)), ENV_GRID; area = 4, scale = 0.5)
+check_calc_fails(:(weighted_random(1, 2)))
+check_calc_fails(:(weighted_random()))
 check_calc(:(lerp(10, 20, 0.25)), 12.5)
 check_calc(:(inv_lerp(10, 20, 12.5)), 0.25)
 check_calc(:(exp(0)), 1.0)
@@ -149,7 +277,7 @@ check_calc(:((-2.0) ^ 3), -8.0)
 check_calc(:(2 ^ 10), 1024) # Int powers stay Int
 check_calc(:(log(2, 8)), 3.0)
 # Other trigonometry and friends aren't available (they'd need deterministic implementations).
-for f in (:atan, :sinh, :hypot, :cbrt, :deg2rad)
+for f in (:atan, :sinh, :cbrt, :deg2rad)
     check_calc_fails(Expr(:call, f, 1))
 end
 check_calc_fails(:(log(-1)))

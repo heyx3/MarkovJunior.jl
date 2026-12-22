@@ -33,6 +33,10 @@ The root node of the grid has the special name `ROOT`, and there must be at leas
 Each kind of node can have *several* rule options, which are chosen randomly.
 The random choice can be weighted by adding `*n` or `/n` to the left side of a rule,
   for example `Node *3 => production` makes that production rule 3x as likely as its competitors.
+Infinitely-large weights `*Inf` and `/0` are interpreted as mandatory -- always used if possible.
+Infinitely-small weights `/Inf` and `*0` are interpreted as fallback -- only used if all others are impossible.
+The math for infinite weights can break when other weights are absurdly large, like `*1e300`,
+  so those kinds of weights cause a parsing error.
 
 Rules can be conditional on a "guard", for example `Node(size(x) > 5) => production`
   only applies to areas that are more than 5 pixels wide on the X axis.
@@ -145,6 +149,14 @@ If the shell is too large (the core would be empty), this rule is not available 
 
 The inset `amount` can be one value (used for every axis),
   or a list of amounts per-axis (`[1, 0]` insets along X but not along Y).
+
+If using one amount, you can wrap it in `each(...)` to force it to be re-evaluated for every axis.
+E.g. `inset(1:3, ...)` will pick a random value from 1-3 and then inset every axis by that single amount,
+  while `inset(each(1:3), ...)` will pick a different inset amount between 1 and 3 for each axis.
+
+You can also write one amount using the special per-axis variable `len`; for example
+  `inset(len/3, Core, Shell)` will put Core in the inner third of the region along every axis.
+
 Missing axes implicitly use 0, meaning a 2D inset on a 3D grid does not have shells on the Z faces.
 
 The shell is divided into one node per face, for example a 2D `inset` has up to four shell nodes.

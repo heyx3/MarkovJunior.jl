@@ -230,7 +230,7 @@ Instead of a flat string of characters like `a[bc]d_e[fgh]`, use Julia's multidi
   e d c
 ]
 
-# A 3D block rule, using the usual rewrite tricks:
+# A 3D block rule, using some per-pixel tricks:
 [ a   [ab]    c
   d    e      f ;;;
   g    h      i

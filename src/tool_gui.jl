@@ -1547,7 +1547,24 @@ function gui_main(runner::GuiRunner, delta_seconds::Float32, cam_input::Cam3D_In
             gui_window("ErrorMsg", C_NULL, CImGui.LibCImGui.ImGuiWindowFlags_NoDecoration) do
                 print_wnd_sizes && println("Error Msg wnd:", CImGui.GetWindowSize())
                 gui_with_text_wrap(Inf) do
-                    CImGui.Text(runner.algorithm_error_msg)
+                    CImGui.TextUnformatted(runner.algorithm_error_msg)
+
+                    CImGui.Dummy(20, 0); CImGui.SameLine()
+                    if CImGui.Button("Copy to clipboard")
+                        Bplus.BplusApp.GUI.gui_clipboard_set(
+                            C_NULL,
+                            Base.unsafe_convert(Cstring, runner.algorithm_error_msg)
+                        )
+                    end
+                    #NOTE:  The below alternative makes the text selectable but doesn't layout well.
+                    # CImGui.InputText(
+                    #     "##Errors", runner.algorithm_error_msg,
+                    #     length(runner.algorithm_error_msg)+1,
+                    #     CImGui.LibCImGui.ImGuiInputTextFlags_ReadOnly |
+                    #       CImGui.LibCImGui.ImGuiInputTextFlags_NoUndoRedo |
+                    #       CImGui.LibCImGui.ImGuiInputTextFlags_NoMarkEdited |
+                    #       CImGui.LibCImGui.ImGuiInputTextFlags_Multiline
+                    # )
                 end
             end
         end

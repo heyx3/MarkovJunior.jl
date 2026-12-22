@@ -358,7 +358,7 @@ function algo_calc_evaluate_each(on_result, on_error, inputs_each,
     return calc_evaluate_each(
         on_result, p, inner_context.rng,
         Iterators.map(inputs_each) do inputs
-            return merge(algo_calc_values(inner_context), values(inputs))
+            return merge(algo_calc_values(inner_context), inputs)
         end
         ;
         on_error, context_each

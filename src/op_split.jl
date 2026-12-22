@@ -59,15 +59,23 @@ const CALC_FUNCTIONS = (
     ),
     grid_cell_at = CalcFunction(algo_calc_cell_at, 1, CalcInterpreter.VARIADIC; needs_context = true)
 )
-const CALC_ENV = CalcEnvironment(ALGO_CALC_ENV; functions = CALC_FUNCTIONS, inputs = (:depth, ),
-                                arrays = (:grid_size, ))
-"The calculations for a child's size also get `len`, the length of the parent region along the axis"
-const CALC_SIZE_ENV = CalcEnvironment(ALGO_CALC_ENV; functions = CALC_FUNCTIONS, inputs = (:depth, :len),
-                                     arrays = (:grid_size, ))
+const CALC_ENV = CalcEnvironment(ALGO_CALC_ENV;
+    functions = CALC_FUNCTIONS,
+    inputs = (:depth, ),
+    arrays = (:grid_size, )
+)
+"
+The calculations for a child's size also get `len`, the length of the parent region along the axis.
+`inset()` amounts get it too, as the region's length along the axis being inset.
+"
+const CALC_SIZE_ENV = CalcEnvironment(CALC_ENV;
+    inputs = (:len, )
+)
 
 "`place()` boxes get the same inputs as other `@split` calculations, plus the box inputs for each axis"
-const CALC_BOX_ENV = CalcEnvironment(ALGO_CALC_ENV; functions = CALC_FUNCTIONS,
-                                    inputs = (:depth, CALC_BOX_AXIS_INPUTS...), arrays = (:grid_size, ))
+const CALC_BOX_ENV = CalcEnvironment(CALC_ENV;
+    inputs = tuple(CALC_BOX_AXIS_INPUTS...)
+)
 
 "
 Regions nested deeper than this become errors, painted with `ERROR_COLOR`,
@@ -76,6 +84,21 @@ Regions at the same depth never overlap, so the expansion does at most `grid are
 "
 const MAX_DEPTH = 1000
 const ERROR_COLOR = CELL_CODE_BY_CHAR['M']
+
+"
+Extremal rule weights 0 and `Inf` cause rules to be fallbacks or mandatories, respectively.
+
+Under the hood these become extreme finite weights, which requires every other weight
+  to stay within `RULE_WEIGHT_FINITE_RANGE`.
+
+Note that this works as long as there are less than ~100k rules being considered at once, which is always true.
+The gap between each priority and the finite range (a factor of 1e50) is far bigger than
+  the inverse of the smallest random number used to pick a rule (`nextfloat(0.0f0)`, about 1.4e-45),
+  by 5 orders of magnitude.
+"
+const RULE_WEIGHT_MANDATORY = 1e150
+const RULE_WEIGHT_FALLBACK = 1e-150
+const RULE_WEIGHT_FINITE_RANGE = (1e-100, 1e100)
 
 "
 Several places in `@split` implementation use a uint bit-field of axes.
@@ -193,6 +216,11 @@ struct ProdInset
     # Extra grid axes implicitly have a value of 0.
     amounts::Vector{DefInsetAmount}
     per_axis::Bool
+    # If there is a single inset value broadcasted across every axis,
+    #   this indicates whether to recompute that value per-axis.
+    # This is useful when the value is randomized or dependent on `len`.
+    # Otherwise this is always set to `false`.
+    single_amount_per_axis::Bool
 
     core_symbol_index::Int
     shell_symbol_index::Int
@@ -507,6 +535,31 @@ function eval_amount(p::CalcProgram, ctx::RunRegionExpansion; len::Int = 0)::Flo
     v = convert(Float64, eval_calc(p, ctx, 0; len=len))
     return isfinite(v) ? max(0.0, v) : 0.0
 end
+"
+Evaluates a rule's weight for picking among a symbol's rules,
+  turning 0 and `Inf` into `RULE_WEIGHT_FALLBACK` and `RULE_WEIGHT_MANDATORY`.
+Returns 0 if the rule can't be picked because its weight is invalid.
+"
+function eval_rule_weight(p::CalcProgram, ctx::RunRegionExpansion)::Float64
+    v = eval_calc(p, ctx, NaN)
+    if !isa(v, Real) || isa(v, Bool) || (v < 0)
+        log_error("Rule weight `", p, "` should be a non-negative number; got `", v, "`. Ignoring the rule")
+        return 0.0
+    elseif isnan(v) # Calculation errors are already logged
+        return 0.0
+    elseif iszero(v)
+        return RULE_WEIGHT_FALLBACK
+    elseif isinf(v)
+        return RULE_WEIGHT_MANDATORY
+    end
+
+    clamped = clamp(convert(Float64, v), RULE_WEIGHT_FINITE_RANGE...)
+    if clamped != v
+        log_error("Rule weight `", p, "` gave `", v, "`, outside the allowed range ",
+                    RULE_WEIGHT_FINITE_RANGE, ". Using ", clamped)
+    end
+    return clamped
+end
 "Evaluates an axis index, returning it and whether it's reversed, or `nothing` if it's invalid"
 function eval_axis(p::CalcProgram, ctx::RunRegionExpansion{N},
                    err_prefix::String = " Leaving the `",
@@ -595,7 +648,7 @@ function markov_algo_run(op::MarkovOpSplit,
                             end
                         end
 
-                        weights[rule_i] = is_eligible ? eval_amount(rule.weight, ctx) : 0.0
+                        weights[rule_i] = is_eligible ? eval_rule_weight(rule.weight, ctx) : 0.0
                     end
 
                     # Keep trying candidates until one works (or none are left).
@@ -614,8 +667,12 @@ function markov_algo_run(op::MarkovOpSplit,
                         end
 
                         # Pick a candidate with weighted-randomness.
-                        rule_i = weighted_random_array_element(weights, total_weight,
-                                                               rand(algo_state.rng, Float32))
+                        rule_i = weighted_random_array_element(
+                            weights, total_weight,
+                            # The random t must be >0, or the first rule would always win
+                            #   even if it has zero-weight.
+                            max(rand(algo_state.rng, Float32), nextfloat(zero(Float32)))
+                        )
                         @markovjunior_assert(rule_i >= 1)
 
                         # Try it out.
@@ -1148,32 +1205,34 @@ end
 
 function try_expand!(p::ProdInset, rule_i::Int, ctx::RunRegionExpansion{N})::Bool where {N}
     # Get the inset along each axis, on each side.
-    eval_inset(c::CalcProgram) = convert(Int32, round(Int, eval_amount(c, ctx)))
-    single_amount = p.per_axis ? zero(Int32) : eval_inset(p.amounts[1].min)
+    region_size = run_region_size(ctx.region)
+    eval_inset(c::CalcProgram, axis::Int) = convert(Int32, round(Int,
+        eval_amount(c, ctx; len=convert(Int, region_size[axis]))
+    ))
+    single_amount = (p.per_axis || p.single_amount_per_axis) ? zero(Int32) : eval_inset(p.amounts[1].min, 1)
     min_amounts = CellIdx{N}() do axis
         if !p.per_axis
-            single_amount
+            p.single_amount_per_axis ? eval_inset(p.amounts[1].min, axis) : single_amount
         elseif axis <= length(p.amounts)
-            eval_inset(p.amounts[axis].min)
+            eval_inset(p.amounts[axis].min, axis)
         else
             zero(Int32)
         end
     end
     max_amounts = CellIdx{N}() do axis
         if !p.per_axis
-            single_amount
+            min_amounts[axis]
         elseif axis <= length(p.amounts)
             # Note that a single amount applies to both sides,
             #    and is only evaluated once in case it's random.
             amount = p.amounts[axis]
-            isnothing(amount.max) ? min_amounts[axis] : eval_inset(amount.max)
+            isnothing(amount.max) ? min_amounts[axis] : eval_inset(amount.max, axis)
         else
             zero(Int32)
         end
     end
 
     # The core can't be empty.
-    region_size = run_region_size(ctx.region)
     if any(axis -> (min_amounts[axis] + max_amounts[axis]) >= region_size[axis], 1:N)
         return false
     end
@@ -1308,20 +1367,13 @@ Note that children are not pushed to the stack if their size is 0.
 function push_children!(ctx::RunRegionExpansion{N}, axis::Int, reversed::Bool, get_symbol_index) where {N}
     next_pos::Int32 = reversed ? ctx.region.min[axis] : ctx.region.max[axis]
     for child_i in length(ctx.run_state.child_lengths):-1:1
-        len = ctx.run_state.child_lengths[child_i]
+        len = convert(Int32, ctx.run_state.child_lengths[child_i])
         if len < 1
             continue
         end
 
-        (child_start, child_end) = convert.(Ref(Int32),
-            if reversed
-                (next_pos,
-                 next_pos + len - 1)
-            else
-                (next_pos - len + 1,
-                 next_pos)
-            end
-        )
+        child_start::Int32 = reversed ? next_pos : (next_pos - len + one(Int32))
+        child_end::Int32 = reversed ? (next_pos + len - one(Int32)) : next_pos
         next_pos = reversed ? (child_end + one(Int32)) : (child_start - one(Int32))
 
         child_min = CellIdx{N}() do other_axis
@@ -1838,10 +1890,23 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
             )
         end
 
+        # A single amount may be wrapped in `each(...)` to evaluate it separately per axis.
+        amount_expr = args[1]
+        is_each = @capture(amount_expr, each(eachArgs__))
+        if is_each
+            if (length(eachArgs) != 1) || is_list_expr(eachArgs[1])
+                raise_parse_error(loc, inputs,
+                    "Expected `each(amount)` with a single amount, like `each(1:3)`; got `",
+                    amount_expr, "`"
+                )
+            end
+            amount_expr = eachArgs[1]
+        end
+
         # Parse the inset amounts.
         # Each axis can have one value or a tuple of (min, max).
-        parse_amount(a) = parse_markovjunior_calc(inputs, loc, a, CALC_ENV, "Inset amount")
-        (amounts, per_axis) = parse_per_axis(DefInsetAmount, inputs, loc, args[1]) do a
+        parse_amount(a) = parse_markovjunior_calc(inputs, loc, a, CALC_SIZE_ENV, "Inset amount")
+        (amounts, per_axis) = parse_per_axis(DefInsetAmount, inputs, loc, amount_expr) do a
             if is_list_expr(a)
                 if length(a.args) == 2
                     DefInsetAmount(parse_amount(a.args[1]), parse_amount(a.args[2]))
@@ -1861,6 +1926,7 @@ function parse_production_rule(inputs::MacroParserInputs, loc, expr,
 
         return ProdInset(
             amounts, per_axis,
+            !per_axis && (is_each || calc_mentions(amounts[1].min, (:len, ))),
             parse_symbol(inputs, loc, args[2], symbol_idx_lookup),
             parse_symbol(inputs, loc, args[3], symbol_idx_lookup),
             parse_faces(inputs, loc, args[4:end], symbol_idx_lookup)
@@ -2036,6 +2102,22 @@ function parse_markovjunior_op(::Val{Symbol("@split")}, inputs::MacroParserInput
                     end
 
                     weight = parse_markovjunior_calc(inputs, rule.loc, rule.weight, CALC_ENV, "Weight")
+                    if calc_is_constant(weight)
+                        # Catch huge finite weights, that would break our handling of 0/inf weights.
+                        v = calc_constant_value(weight)
+                        is_valid = isa(v, Real) && !isa(v, Bool) && (
+                            iszero(v) ||
+                            (isinf(v) && (v > 0)) ||
+                            (RULE_WEIGHT_FINITE_RANGE[1] <= v <= RULE_WEIGHT_FINITE_RANGE[2])
+                        )
+                        if !is_valid
+                            raise_parse_error(rule.loc, inputs,
+                                "A rule's weight should be 0, `Inf`, or between ",
+                                RULE_WEIGHT_FINITE_RANGE[1], " and ", RULE_WEIGHT_FINITE_RANGE[2],
+                                "; got `", v, "` from `", rule.weight, "`"
+                            )
+                        end
+                    end
                     production = parse_production_rule(inputs, rule.loc, rule.rhs, symbol_idx_lookup)
                     push!(rules_per_symbol[rule.symbol_idx], DefRule(guard, weight, production))
                 end
