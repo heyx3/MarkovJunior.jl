@@ -768,11 +768,11 @@ The leaf nodes of this tree fill their space with a single color, a block (using
     Doorway => slice(y,
         Door{
             # We define a random range of allowed heights,
-            #   then curve its distribution downward with 'curve(range, 3)'.
-            # The value '3' is an exponent (so 0-1 values would curve upwards);
+            #   then curve its distribution downward with 'curve(range, 0.2)'.
+            # The value '0.2' changes the new median of the distribution from 50% (range center) to 20% (near first edge);
             #   most doors will have the minimum height of 2.
             curve(2 : max(2, size(y)-1),
-                  3)
+                  0.2)
         },
         Solid
     )

@@ -605,7 +605,7 @@ err = @capture_err (result[] = run_1D("ROOT(size(x)) => A\n ROOT => B" * ABC, 4)
 err = @capture_err (result[] = run_1D("ROOT => slice(ndims + 1, A)" * ABC, 4))
 @bp_check(result[] == "bbbb", result[])
 @bp_check(n_logged(err) > 0, "Nothing was logged")
-err = @capture_err (result[] = run_1D("ROOT => slice(x, A{size(3)}, B)" * ABC, 4))
+err = @capture_err (result[] = run_1D("ROOT => slice(x, A{size(0 / 0)}, B)" * ABC, 4))
 @bp_check(result[] == "GGGG", result[])
 @bp_check(n_logged(err) > 0, "Nothing was logged")
 # A computed rule weight that's out of range is clamped into it, so it can't beat `Inf`.
@@ -633,7 +633,7 @@ err = @capture_err (result[] = run_1D("ROOT *(depth - 1) => A\n ROOT *0 => B" * 
 # Every kind of production parses.
 markov_algo_parse("""@markovjunior begin
     @split inherit_biases begin
-        ROOT((size_min() > 3) && (depth < 4)) *(2 * depth) => slice(-(1:2), A{curve(1:3, 2.0)}, _{w=(1 + depth)}, ROOT)
+        ROOT((size_min() > 3) && (depth < 4)) *(2 * depth) => slice(-(1:2), A{curve(1:3, 0.25)}, _{w=(1 + depth)}, ROOT)
         ROOT /3 => inset([1, 2.5], _, A)
         A => repeat(y, ROOT{len / 3})
         A => repeat(-x, ROOT{each(1:3)}, _{1}; leftover=around(A))
@@ -735,7 +735,7 @@ parse_calc(overrides...) = markov_algo_parse(CALC_SRC; calc_overrides = calc_mac
 # A missing function is a parse error, but a broken one may only fail when it runs, which is logged.
 check_parse_fails(replace(CALC_SRC, "@calc stripe() = 2" => ""))
 let result = Ref{String}()
-    err = @capture_err (result[] = run_calc(parse_calc("stripe() = size(9)")))
+    err = @capture_err (result[] = run_calc(parse_calc("stripe() = size(0 / 0)")))
     @bp_check(result[] == "RRRRRYYYYY", result[])
     @bp_check(n_logged(err) > 0, "Nothing was logged")
 end

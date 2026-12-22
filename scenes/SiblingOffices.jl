@@ -17,7 +17,7 @@
 		BuildingCeilingThickness(),
 		BuildingMinRoomHeight()
 	)
-	@calc BuildingStoryHeightVariance() = curve(0:3, 3)
+	@calc BuildingStoryHeightVariance() = curve(0:3, 0.125)
     #
     @calc LobbyWingLengthCutoff() = 5
 

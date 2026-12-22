@@ -16,7 +16,8 @@ Supported syntax:
 * Function calls, either built-in (like `clamp` and `sqrt`) or injected by the user.
   `floor`, `ceil`, `round`, and `trunc` also accept `Int` as their first argument, like in Julia.
 * Named 1D arrays given each time the calculation is evaluated.
-  An array called `a` offers the functions `a(i)`, `a_min()`, `a_max()`, `a_min_axis()`, `a_max_axis()`,
+  An array called `a` offers the functions `a(i)` (flooring a `Float64` `i`, reading a `Bool` `i` as `i ? 2 : 1`, then clamping it into range),
+    `a_min()`, `a_max()`, `a_min_axis()`, `a_max_axis()`,
     `a_sum()`, `a_prod()`, `a_average()`, `a_median()`, and `a_len()`.
 * Comparisons, including chains like `0 < x <= 1`
 * `!`, `&&`, `||`, `a ? b : c`, and `if`/`elseif`/`else` (which must have an `else`)
@@ -33,13 +34,20 @@ Supported syntax:
 * Random intervals `a:b`, which pick a random value from `a` to `b` (inclusive) every time they're evaluated.
   Two `Int`s pick an `Int`, while any other pair of numbers picks a `Float64` (so `0.5:2` is a `Float64` interval).
   `false:true` flips a coin, and `Bool`s can't be mixed with numbers. The ends may come in either order.
+* `power_curve(x, key => value, key => value, ...; floor = F)`, a curve passing through each point
+    (keys in any order), with a power law `F + c * x^p` between neighboring keys and past either end.
+  `floor` is optional (0 by default) and may also be given without the `;`; it's the only keyword argument
+    in the language. `power_curve` is reserved for this and isn't a normal function.
 * `weighted_random(weight => value, ...)`, which picks one value at random, each with a chance proportional to its weight.
   Every weight is evaluated in order, then one number is drawn from the RNG, then only the picked value is evaluated.
   Weights must be finite and 0 or more (`Bool`s count as 1 and 0), and can't all be 0.
   `weighted_random` is reserved for this and isn't a normal function.
-* Curved random intervals `curve(a:b, p)`, which lean toward `a` when `p > 1` and toward `b` when `p < 1`.
-  A uniform `t` from 0 to 1 is raised to the power `p`, then mapped from `a` to `b`
-    (for `Int` and `Bool` intervals, into equal-sized bins starting from `a`).
+* Curved random intervals `curve(a:b, m)`, whose median is the fraction `m` of the way from `a` to `b`
+    (so they lean toward `a` when `m < 0.5`, toward `b` when `m > 0.5`, and are uniform when `m == 0.5`).
+  `m` is clamped to 0-1: 0 always gives exactly `a`, and 1 always gives exactly `b`
+    (still using the RNG once, like any other median, so that later random values aren't shifted).
+  A uniform `t` from 0 to 1 is raised to the power `log(m) / log(0.5)` (whose median is `m`),
+    then mapped from `a` to `b` (for `Int` and `Bool` intervals, into equal-sized bins starting from `a`).
   The first argument must be written as an interval; `curve` is reserved for this and isn't a normal function.
 * User functions (`CalcMacro`), from an ordered list of definitions given when compiling (see `CalcDefs`).
 
@@ -159,6 +167,21 @@ end
 
 lerp(a, b, t) = a + ((b - a) * t)
 inv_lerp(a, b, x) = (x - a) / (b - a)
+"
+The bits of a `Float64` as an `Int`, like `reinterpret(Int, f)`.
+An `Int` is passed through unchanged, while a `Bool` is converted to `Float64` first.
+"
+calc_asint(f::Float64)::Int = reinterpret(Int, f)
+calc_asint(i::Int)::Int = i
+calc_asint(b::Bool)::Int = calc_asint(convert(Float64, b))
+"
+The bits of an `Int` as a `Float64`, like `reinterpret(Float64, i)`.
+A `Float64` is passed through unchanged, while a `Bool` is converted to `Int` first.
+"
+calc_asfloat(i::Int)::Float64 = reinterpret(Float64, i)
+calc_asfloat(f::Float64)::Float64 = f
+calc_asfloat(b::Bool)::Float64 = calc_asfloat(convert(Int, b))
+
 "`log(x)`, or `log(b, x)` for a logarithm with base `b`, like Base"
 det_log_any_base(x) = det_log(x)
 det_log_any_base(b, x) = det_log(x) / det_log(b)
@@ -284,6 +307,101 @@ function calc_weighted_average(weights_and_values::Float64...)::Float64
     return weighted_sum / total_weight
 end
 
+"
+Implements `power_curve(x, k1 => v1, k2 => v2, ...; floor = F)`,
+  given `x`, then `F`, then the keys and values alternating (in any order of keys).
+
+Between each pair of neighboring keys (or past either end, the nearest two keys),
+  it's the power law `F + c * x^p` which passes through both points.
+That's a straight line through them when plotting `log(value - F)` against `log(x)`,
+  so `p` and `c` are its slope and intercept.
+So the curve never crosses `F`, and approaches it as `x` goes to 0 (when moving away from `F` as `x` grows)
+  or as `x` goes to infinity (when moving toward it).
+
+At each key it gives exactly that key's value, so e.g. `floor(Int, ...)` there can't be thrown off by float error.
+"
+# `Vararg{Float64, N}` forces Julia to specialize on the number of points,
+#   which it otherwise doesn't (as they're only passed along), and so allocates.
+function calc_power_curve(x::Float64, floor::Float64, keys_and_values::Vararg{Float64, N})::Float64 where {N}
+    check_power_curve(floor, keys_and_values)
+    if x < 0
+        calc_error("The input of `power_curve()` can't be negative; got `", x, "`")
+    end
+    key(i) = keys_and_values[(2 * i) - 1]
+    value(i) = keys_and_values[2 * i]
+    n_points = length(keys_and_values) ÷ 2
+
+    # Find the nearest key on each side of `x`, without sorting them (which would allocate).
+    below_i = 0
+    above_i = 0
+    for i in 1:n_points
+        if key(i) == x
+            return value(i)
+        elseif key(i) < x
+            if (below_i == 0) || (key(i) > key(below_i))
+                below_i = i
+            end
+        elseif (above_i == 0) || (key(i) < key(above_i))
+            above_i = i
+        end
+    end
+    # Past either end, extend the nearest piece of the curve.
+    # Note that a NaN input is never compared as less than a key, so it ends up here.
+    if below_i == 0
+        below_i = above_i
+        above_i = 0
+        for i in 1:n_points
+            if (key(i) > key(below_i)) && ((above_i == 0) || (key(i) < key(above_i)))
+                above_i = i
+            end
+        end
+    elseif above_i == 0
+        above_i = below_i
+        below_i = 0
+        for i in 1:n_points
+            if (key(i) < key(above_i)) && ((below_i == 0) || (key(i) > key(below_i)))
+                below_i = i
+            end
+        end
+    end
+
+    (key_a, offset_a) = (key(below_i), value(below_i) - floor)
+    (key_b, offset_b) = (key(above_i), value(above_i) - floor)
+    power = det_log(offset_b / offset_a) / det_log(key_b / key_a)
+    if iszero(x) && (power < 0)
+        calc_error("`power_curve()` heads to infinity as its input approaches 0, so it can't be given 0")
+    end
+    return floor + (offset_a * det_pow(x / key_a, power))
+end
+"
+Checks the points and floor of `power_curve()`, given the keys and values alternating.
+Keys must be distinct, finite, and above 0, while values must be finite and all on one side of the floor.
+"
+function check_power_curve(floor::Float64, keys_and_values::NTuple{N, Float64})::Nothing where {N}
+    if !isfinite(floor)
+        calc_error("The floor of `power_curve()` must be finite; got `", floor, "`")
+    end
+    first_offset = keys_and_values[2] - floor
+    for point_i in 1:(N ÷ 2)
+        key = keys_and_values[(2 * point_i) - 1]
+        value = keys_and_values[2 * point_i]
+        if !(isfinite(key) && (key > 0))
+            calc_error("The keys of `power_curve()` must be finite and above 0; got `", key, "`")
+        elseif !isfinite(value)
+            calc_error("The values of `power_curve()` must be finite; got `", value, "`")
+        elseif (value == floor) || (sign(value - floor) != sign(first_offset))
+            calc_error("The values of `power_curve()` must all be on the same side of its floor (`", floor,
+                       "`), as the curve can never cross it; got `", value, "`")
+        end
+        for other_i in 1:(point_i - 1)
+            if keys_and_values[(2 * other_i) - 1] == key
+                calc_error("The key `", key, "` is given more than once in `power_curve()`")
+            end
+        end
+    end
+    return nothing
+end
+
 const BUILTIN_FUNCTIONS = Dict{Symbol, CalcFunction}(
     # Arithmetic:
     :+ => CalcFunction(+, 1, VARIADIC),
@@ -296,6 +414,8 @@ const BUILTIN_FUNCTIONS = Dict{Symbol, CalcFunction}(
     :div => CalcFunction(div, 2),
     :rem => CalcFunction(rem, 2),
     :mod => CalcFunction(mod, 2),
+    # Like `mod`, but from 1 to `n` rather than 0 to `n-1`, for wrapping 1-based coordinates.
+    :mod1 => CalcFunction(mod1, 2),
     :fld => CalcFunction(fld, 2),
     :cld => CalcFunction(cld, 2),
     :abs => CalcFunction(abs, 1),
@@ -325,10 +445,13 @@ const BUILTIN_FUNCTIONS = Dict{Symbol, CalcFunction}(
     :round => CalcFunction(round, 1),
     :trunc => CalcFunction(trunc, 1),
     :Int => CalcFunction(Int, 1),
+    # `Float` is the calculator's own name for `Float64`, which is kept for anyone used to Julia.
+    :Float => CalcFunction(Float64, 1),
     :Float64 => CalcFunction(Float64, 1),
-    :float => CalcFunction(float, 1),
     :iseven => CalcFunction(iseven, 1),
     :isodd => CalcFunction(isodd, 1),
+    :asint => CalcFunction(calc_asint, 1),
+    :asfloat => CalcFunction(calc_asfloat, 1),
 
     # Powers, logarithms, and trigonometry.
     # These come from `DeterministicMath`, as Base's versions can differ between machines in the last bit.
@@ -403,11 +526,14 @@ Built-in functions behind reserved syntax, called with arguments the compiler re
   (e.g. `weighted_average(w1 => v1, w2 => v2)` calls its function with `(w1, v1, w2, v2)`)
 "
 const BUILTIN_SYNTAX_FUNCTIONS = Dict{Symbol, CalcFunction}(
-    :weighted_average => CalcFunction(FloatArgs(calc_weighted_average), 2, VARIADIC)
+    :weighted_average => CalcFunction(FloatArgs(calc_weighted_average), 2, VARIADIC),
+    # Called with the input, then the floor, then the keys and values.
+    :power_curve => CalcFunction(FloatArgs(calc_power_curve), 6, VARIADIC)
 )
 
 "Function-call syntax with special meaning, which users can't define"
-const RESERVED_FUNCTION_NAMES = Set{Symbol}([ :curve, :switch, :snap_gradient, :weighted_average, :weighted_random ])
+const RESERVED_FUNCTION_NAMES = Set{Symbol}([ :curve, :switch, :snap_gradient, :weighted_average, :weighted_random,
+                                              :power_curve ])
 
 const BUILTIN_CONSTANTS = Dict{Symbol, CalcValue}(
     :pi => Float64(pi),
@@ -651,11 +777,11 @@ struct CalcNodeInterval <: CalcNode
     end_a::CalcNode
     end_b::CalcNode
 end
-"A random interval whose uniform sample is raised to some power, leaning toward one end"
+"A random interval leaning toward one end, so its median is the fraction `median` of the way from `a` to `b`"
 struct CalcNodeCurvedInterval <: CalcNode
     end_a::CalcNode
     end_b::CalcNode
-    power::CalcNode
+    median::CalcNode
 end
 "
 Picks one result at random, weighted by the weights (see `weighted_random()` in the calculator language).
@@ -861,8 +987,9 @@ function compile_call(compiler::CalcCompiler, expr::Expr)
     (fn_name, raw_args...) = expr.args
     if !isa(fn_name, Symbol)
         calc_error("Unsupported function call in a calculation: `", expr, "`")
-    elseif any(arg -> Base.isexpr(arg, (:parameters, :kw)), raw_args)
-        calc_error("Keyword arguments aren't supported in a calculation: `", expr, "`")
+    elseif (fn_name != :power_curve) && any(arg -> Base.isexpr(arg, (:parameters, :kw)), raw_args)
+        calc_error("Keyword arguments aren't supported in a calculation (except `power_curve`'s `floor`): `",
+                   expr, "`")
     elseif any(arg -> Base.isexpr(arg, Symbol("...")), raw_args)
         calc_error("Splatting isn't supported in a calculation: `", expr, "`")
     end
@@ -882,16 +1009,16 @@ function compile_call(compiler::CalcCompiler, expr::Expr)
     # Curved random interval:
     if fn_name == :curve
         intervalExpr = nothing
-        powerExpr = nothing
-        if !@capture(expr, curve(intervalExpr_, powerExpr_)) || !@capture(intervalExpr, _:_)
-            calc_error("Expected `curve(a:b, power)`, got `", expr, "`")
+        medianExpr = nothing
+        if !@capture(expr, curve(intervalExpr_, medianExpr_)) || !@capture(intervalExpr, _:_)
+            calc_error("Expected `curve(a:b, median)`, got `", expr, "`")
         end
         interval = compile_node(compiler, intervalExpr)::CalcNodeInterval
-        power = compile_node(compiler, powerExpr)
-        if power isa CalcNodeConst
-            check_curve_power(power.value)
+        median = compile_node(compiler, medianExpr)
+        if median isa CalcNodeConst
+            check_curve_median(median.value)
         end
-        return CalcNodeCurvedInterval(interval.end_a, interval.end_b, power)
+        return CalcNodeCurvedInterval(interval.end_a, interval.end_b, median)
     end
 
     # `switch()` and `snap_gradient()`, which both compare a value to each key in order
@@ -971,6 +1098,51 @@ function compile_call(compiler::CalcCompiler, expr::Expr)
             weightExpr = valueExpr = nothing
             @capture(arg, weightExpr_ => valueExpr_)
             push!(arg_nodes, compile_node(compiler, weightExpr), compile_node(compiler, valueExpr))
+        end
+        return try_fold(CalcNodeCall(fn_name, BUILTIN_SYNTAX_FUNCTIONS[fn_name], arg_nodes), expr)
+    end
+
+    # `power_curve(x, k => v, ...; floor = F)`, which calls its function with `x`, `F`, then the keys and values
+    #   alternating. It's the only call taking a keyword argument, which may come before or after a `;`.
+    if fn_name == :power_curve
+        curve_error() = calc_error("Expected `power_curve(input, key => value, key => value, ...)`, ",
+                                   "optionally with `floor = value`; got `", expr, "`")
+        positional_exprs = Any[ ]
+        floorExpr = nothing
+        for arg in raw_args
+            keyword_exprs = if Base.isexpr(arg, :parameters)
+                arg.args
+            elseif Base.isexpr(arg, :kw)
+                (arg, )
+            else
+                push!(positional_exprs, arg)
+                continue
+            end
+            for keyword_expr in keyword_exprs
+                if !Base.isexpr(keyword_expr, :kw) || (keyword_expr.args[1] != :floor)
+                    calc_error("`power_curve`'s only keyword argument is `floor = value`; got `", keyword_expr,
+                               "` in `", expr, "`")
+                elseif !isnothing(floorExpr)
+                    calc_error("`power_curve` was given `floor` more than once, in `", expr, "`")
+                end
+                floorExpr = keyword_expr.args[2]
+            end
+        end
+        if (length(positional_exprs) < 3) || !all(arg -> @capture(arg, _ => _), positional_exprs[2:end])
+            curve_error()
+        end
+
+        arg_nodes = CalcNode[ compile_node(compiler, positional_exprs[1]),
+                              isnothing(floorExpr) ? CalcNodeConst(0) : compile_node(compiler, floorExpr) ]
+        for point_expr in positional_exprs[2:end]
+            keyExpr = valueExpr = nothing
+            @capture(point_expr, keyExpr_ => valueExpr_)
+            push!(arg_nodes, compile_node(compiler, keyExpr), compile_node(compiler, valueExpr))
+        end
+        # Constant points are checked now.
+        if all(node -> node isa CalcNodeConst, @view arg_nodes[2:end])
+            check_power_curve(float_arg(arg_nodes[2].value),
+                              (Float64[ float_arg(node.value) for node in @view arg_nodes[3:end] ]..., ))
         end
         return try_fold(CalcNodeCall(fn_name, BUILTIN_SYNTAX_FUNCTIONS[fn_name], arg_nodes), expr)
     end
@@ -1173,13 +1345,17 @@ eval_node(node::CalcNodeArrayQuery, state::CalcEvalState)::CalcValue =
     array_query(state.array_values_by_slot[node.slot], node.query, node.name)
 
 # Array access, shared with `CalcPrecompiled`:
+# A `Float64` axis is floored (e.g. `a(2.7)` is `a(2)`), a `Bool` axis is `b ? 2 : 1`,
+#   and any axis is clamped into the array's range.
 function array_element(array, axis::CalcValue, fn_name::Symbol)::CalcValue
-    if !isa(axis, Int)
-        calc_error("`", fn_name, "(axis)` needs an Int axis; got `", axis, "`")
-    elseif !in(axis, 1:length(array))
-        calc_error("`", fn_name, "(", axis, ")` is out of range; the array has ", length(array), " elements")
+    axis_number = (axis isa Bool) ? (axis ? 2 : 1) : axis
+    if isnan(axis_number)
+        calc_error("`", fn_name, "(NaN)` has no element to read")
+    elseif isempty(array)
+        calc_error("`", fn_name, "(", axis, ")` can't read from an empty array")
     end
-    return array[axis]
+    # Clamped before flooring, as a huge (or infinite) Float64 can't become an Int.
+    return array[floor(Int, clamp(axis_number, 1, length(array)))]
 end
 function array_query(array, query, fn_name::Symbol)::CalcValue
     if isempty(array)
@@ -1268,13 +1444,13 @@ end
 function eval_node(node::CalcNodeCurvedInterval, state::CalcEvalState)::CalcValue
     end_a = eval_node(node.end_a, state)
     end_b = eval_node(node.end_b, state)
-    return sample_curved_interval(end_a, end_b, eval_node(node.power, state), state.rng)
+    return sample_curved_interval(end_a, end_b, eval_node(node.median, state), state.rng)
 end
 "Picks a random value from `a` to `b` which leans toward one end (see `curve()` in the calculator language)"
-function sample_curved_interval(end_a::CalcValue, end_b::CalcValue, power::CalcValue, rng::AbstractRNG)::CalcValue
+function sample_curved_interval(end_a::CalcValue, end_b::CalcValue, median::CalcValue, rng::AbstractRNG)::CalcValue
     check_interval_types(end_a, end_b)
-    power_f = check_curve_power(power)
-    return sample_curved(end_a, end_b, det_pow(rand(rng, Float64), power_f))
+    median_f = check_curve_median(median)
+    return sample_curved(end_a, end_b, curve_sample(rand(rng, Float64), median_f))
 end
 
 function eval_node(node::CalcNodeWeightedRandom, state::CalcEvalState)::CalcValue
@@ -1343,15 +1519,40 @@ function eval_node(node::CalcNodeUserCall, state::CalcEvalState)::CalcValue
     end
 end
 
-function check_curve_power(power::CalcValue)::Float64
-    if (power isa Bool) || !(power > 0)
-        calc_error("The power of a curved interval must be a number above 0; got `", power, "`")
+"
+Checks the median of a curved interval (see `curve()` in the calculator language),
+  returning it clamped to 0-1
+"
+function check_curve_median(median::CalcValue)::Float64
+    if (median isa Bool) || isnan(median)
+        calc_error("The median of a curved interval must be a number; got `", median, "`")
     end
-    return convert(Float64, power)
+    return clamp(convert(Float64, median), 0.0, 1.0)
+end
+"
+Curves a uniform sample `u` (from 0 to 1) so that its median becomes `median` (from 0 to 1),
+  by raising it to the power `log(median) / log(0.5)` (as the median of `u^p` is `0.5^p`).
+A median of 0.5 gives a power of exactly 1, so the sample stays uniform,
+  while medians of 0 and 1 give exactly 0 and 1.
+"
+function curve_sample(u::Float64, median::Float64)::Float64
+    if median == 0
+        return 0.0
+    elseif median == 1
+        return 1.0
+    else
+        return det_pow(u, det_log(median) / det_log(0.5))
+    end
 end
 
-"Maps `t` (from 0 to 1) onto the interval, going from `a` toward `b`"
-sample_curved(a::Float64, b::Float64, t::Float64)::Float64 = lerp(a, b, t)
+"Maps `t` (from 0 to 1) onto the interval, going from `a` toward `b`; a `t` of 0 or 1 gives exactly that end"
+sample_curved(a::Float64, b::Float64, t::Float64)::Float64 = if t == 0
+    a
+elseif t == 1
+    b
+else
+    lerp(a, b, t)
+end
 sample_curved(a::CalcNumber, b::CalcNumber, t::Float64)::Float64 =
     sample_curved(convert(Float64, a), convert(Float64, b), t)
 function sample_curved(a::Int, b::Int, t::Float64)::Int
@@ -1429,7 +1630,7 @@ end
 #   (:comparison, (args...), (fns...))
 #   (:and, lhs, rhs), (:or, lhs, rhs), (:if, condition, if_true, if_false)
 #   (:switch, value, (keys...), (results...), default, match_fn)
-#   (:interval, a, b), (:curve, a, b, power)
+#   (:interval, a, b), (:curve, a, b, median)
 #   (:weighted_random, (weights...), (results...))
 #   (:param, slot)
 #   (:user_call, (args...), (param_slots...), body), with the body inlined at every call.
@@ -1489,7 +1690,7 @@ encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeSwi
 encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeInterval)::Tuple =
     (:interval, encode_args(encoder, program, (node.end_a, node.end_b))...)
 encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeCurvedInterval)::Tuple =
-    (:curve, encode_args(encoder, program, (node.end_a, node.end_b, node.power))...)
+    (:curve, encode_args(encoder, program, (node.end_a, node.end_b, node.median))...)
 encode_node(encoder::PrecompiledEncoder, program::CalcProgram, node::CalcNodeWeightedRandom)::Tuple =
     (:weighted_random, encode_args(encoder, program, node.weights), encode_args(encoder, program, node.results))
 encode_node(::PrecompiledEncoder, ::CalcProgram, node::CalcNodeParam)::Tuple = (:param, node.slot)
@@ -1817,8 +2018,8 @@ call_error_handler(on_error, calculation, msg::String)::CalcValue = to_calc_valu
     for src in (
         :( clamp(x * k + a(1), 0, 10) / twice(a_max()) ),
         :( 0 < x <= a_sum() && !(x == a_min_axis()) || a_median() > a_average() ),
-        :( x > 2 ? (1:6) + (0.5:1.5) + curve(9:1, x) : floor(Int, sqrt(x)) ),
-        :( curve(false:true, 2) ? curve(0.0:float(x), 0.5) : x ),
+        :( x > 2 ? (1:6) + (0.5:1.5) + curve(9:1, x / 4) : floor(Int, sqrt(x)) ),
+        :( curve(false:true, 0.25) ? curve(0.0:Float(x), 0.7) : x ),
         :( switch(x, 1 => a(1), a_len() => 0.5:1.5, x + 1) ),
         :( snap_gradient(x / a_max(), 0, 0.25 => 1, 0.5 => x) ),
         :( average(x, a(1), k, 0.5:1.5) - (sum(x, k, a_len(), 1:2) * prod(x, a_min(), 0.5)) ),
@@ -1826,6 +2027,8 @@ call_error_handler(on_error, calculation, msg::String)::CalcValue = to_calc_valu
            smoothmin(0.5, x, a(1), 2) - smoothmax(1, x, 0.5:1.5) +
            weighted_average(x => 1, 2 => a(1), 0.5 => k) ),
         :( weighted_random(x => a(1), (x > 1) => 0.5:1.5, 2 => k, 0 => 1) ),
+        :( asfloat(asint(x) ⊻ 1) + asint(a(1)) + Float(a_len()) + a(mod1(-k, a_len())) + a(x / 2) + a(x > 3) ),
+        :( power_curve(x, 1 => a(1), 4 => 9; floor = 0.5) + power_curve(a_len(), 100 => 3, 2 => k, 10 => 2) ),
         :( (argmin(x, a(1), k) == argmax(x, 0.5)) && all(x > 1, a_len() > 2) ? count(x > 2, true, a(1) > 0) :
            Int(any(false:true, x < 0)) ),
         :( if false:true

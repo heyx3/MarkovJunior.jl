@@ -101,6 +101,12 @@ check_calc(:(~true), false)
 check_calc_fails(:(1.5 & 1))
 check_calc(:(7 % 3), 1)
 check_calc(:(mod(-1, 3)), 2)
+# `mod1` wraps into 1 to n, for 1-based coordinates.
+for (input, expected) in ((-1, 3), (0, 4), (1, 1), (4, 4), (5, 1))
+    check_calc(:(mod1(area, 4)), ENV_GRID, expected; area = input, scale = 0.5)
+end
+check_calc(:(mod1(-0.5, 4)), 3.5)
+check_calc_fails(:(mod1(area, 0)), ENV_GRID; area = 3, scale = 0.5)
 check_calc(:(2^10), 1024)
 check_calc(:(2.0^-1), 0.5)
 check_calc(:(-(1 + 2)), -3)
@@ -135,7 +141,24 @@ check_calc(:(ceil(Int, 2.1)), 3)
 check_calc(:(round(Int, 2.5)), 2)
 check_calc(:(trunc(Int, -2.7)), -2)
 check_calc(:(Int(4.0)), 4)
-check_calc(:(float(4)), 4.0)
+check_calc(:(Float(4)), 4.0)
+check_calc(:(Float(true)), 1.0)
+check_calc(:(Float(area)), ENV_GRID, 7.0; area = 7, scale = 0.5)
+check_calc(:(Float64(4)), 4.0)
+# Reinterpreting bits between Float64 and Int.
+check_calc(:(asint(1.0)), reinterpret(Int, 1.0))
+check_calc(:(asint(-0.0)), typemin(Int))
+check_calc(:(asfloat(4607182418800017408)), 1.0)
+check_calc(:(asfloat(asint(scale))), ENV_GRID, 0.3; area = 4, scale = 0.3)
+check_calc(:(asint(asfloat(area))), ENV_GRID, 12345; area = 12345, scale = 0.5)
+check_calc(:(asint(scale)), ENV_GRID, reinterpret(Int, 0.3); area = 4, scale = 0.3)
+# Values which are already the right type pass through, while Bools are converted first.
+check_calc(:(asint(5)), 5)
+check_calc(:(asint(area)), ENV_GRID, 4; area = 4, scale = 0.3)
+check_calc(:(asfloat(1.5)), 1.5)
+check_calc(:(asfloat(scale)), ENV_GRID, 0.3; area = 4, scale = 0.3)
+check_calc(:(asint(true)), reinterpret(Int, 1.0))
+check_calc(:(asfloat(true)), reinterpret(Float64, 1))
 check_calc(:(min(5, 2, 8)), 2)
 check_calc(:(max(5, 2.5)), 5.0)
 # Aggregates of any number of arguments, promoting like Julia.
@@ -239,6 +262,49 @@ check_calc(:(smoothmin(2, area > 2 ? area : scale, k)), ENV_GRID, 2.875; area = 
 check_calc(:(argmax(scale, area > 2 ? area : scale, k, 1, 2, 3, true, 0, -1, area - 1)), ENV_GRID, 2;
            area = 4, scale = 0.5)
 check_calc(:(weighted_average(area => (area > 2 ? area : scale), 1 => k)), ENV_GRID, 3.8; area = 4, scale = 0.5)
+# Power curves through points, exact at each key.
+check_calc(:(power_curve(area, 1000 => 3, 16000 => 12)), ENV_GRID, 3.0; area = 1000, scale = 0.5)
+check_calc(:(power_curve(area, 1000 => 3, 16000 => 12)), ENV_GRID, 12.0; area = 16000, scale = 0.5)
+check_calc(:(power_curve(area, 1000 => 3, 16000 => 12)), ENV_GRID, 6.0; area = 4000, scale = 0.5)
+check_calc(:(power_curve(area, 16000 => 12, 1000 => 3)), ENV_GRID, 6.0; area = 4000, scale = 0.5) # Any order
+check_calc(:(power_curve(area, 1000 => 3, 16000 => 12)), ENV_GRID, 24.0; area = 64000, scale = 0.5) # Past the end
+check_calc(:(power_curve(area, 1000 => 3, 16000 => 12)), ENV_GRID, 1.5; area = 250, scale = 0.5) # Before the start
+check_calc(:(power_curve(area, 1000 => 3, 16000 => 12)), ENV_GRID, 0.0; area = 0, scale = 0.5)
+check_calc(:(power_curve(area, 1000 => 1, 2000 => 2)), ENV_GRID, 3.0; area = 3000, scale = 0.5) # area / 1000
+check_calc(:(power_curve(area, 1 => -1, 2 => -4)), ENV_GRID, -9.0; area = 3, scale = 0.5)
+check_calc(:(power_curve(area, 1 => 3, 2 => 1.5)), ENV_GRID, 0.75; area = 4, scale = 0.5) # Shrinking toward 0
+check_calc_fails(:(power_curve(area, 1 => 3, 2 => 1.5)), ENV_GRID; area = 0, scale = 0.5) # ...so infinite at 0
+# With more than two points, each piece of the curve fits its two neighboring points.
+for (input, expected) in ((0.5, 0.25), (1.5, 2.25), (2, 4.0), (3, 6.0), (8, 16.0))
+    check_calc(:(power_curve(area, 4 => 8, 1 => 1, 2 => 4)), ENV_GRID, expected; area = input, scale = 0.5)
+end
+# A floor shifts what the curve heads toward, and may come before or after a `;`.
+for src in (:(power_curve(area, 1000 => 3, 16000 => 12, floor = 2)),
+            :(power_curve(area, 1000 => 3, 16000 => 12; floor = 2)),
+            :(power_curve(area, floor = scale * 4, 1000 => 3, 16000 => 12)))
+    check_calc(src, ENV_GRID, 2.0; area = 0, scale = 0.5)
+    check_calc(src, ENV_GRID, 3.0; area = 1000, scale = 0.5)
+    check_calc(src, ENV_GRID, 2 + sqrt(10); area = 4000, scale = 0.5)
+end
+check_calc(:(power_curve(area, 1 => 4, 2 => 2.5, floor = 1)), ENV_GRID, 1.75; area = 4, scale = 0.5)
+# Invalid points.
+check_calc_fails(:(power_curve(area, 0 => 1, 2 => 2)), ENV_GRID; area = 1, scale = 0.5)
+check_calc_fails(:(power_curve(area, 1 => 1, 1 => 2)), ENV_GRID; area = 1, scale = 0.5)
+check_calc_fails(:(power_curve(area, 1 => 1, 2 => -1)), ENV_GRID; area = 1, scale = 0.5)
+check_calc_fails(:(power_curve(area, 1 => 0, 2 => 1)), ENV_GRID; area = 1, scale = 0.5)
+check_calc_fails(:(power_curve(area, 1 => 1, 2 => 3, floor = 2)), ENV_GRID; area = 1, scale = 0.5)
+check_calc_fails(:(power_curve(area, 1 => Inf, 2 => 3)), ENV_GRID; area = 1, scale = 0.5)
+check_calc_fails(:(power_curve(1, area => 1, 2 => 2)), ENV_GRID; area = 2, scale = 0.5)
+check_calc_fails(:(power_curve(1, 1 => area, 2 => 2, floor = scale)), ENV_GRID; area = 0, scale = 0.5)
+check_calc_fails(:(power_curve(area, 1 => 1, 2 => 2)), ENV_GRID; area = -1, scale = 0.5)
+# Invalid syntax.
+check_calc_fails(:(power_curve(area, 1 => 1)), ENV_GRID; area = 1, scale = 0.5)
+check_calc_fails(:(power_curve(area, 1, 2)), ENV_GRID; area = 1, scale = 0.5)
+check_calc_fails(:(power_curve(1 => 1, 2 => 2)))
+check_calc_fails(:(power_curve(area, 1 => 1, 2 => 2, ceil = 3)), ENV_GRID; area = 1, scale = 0.5)
+check_calc_fails(:(power_curve(area, 1 => 1, 2 => 2, floor = 0.5; floor = 0.5)), ENV_GRID; area = 1, scale = 0.5)
+check_calc_fails(:(max(1, 2, floor = 0)))
+
 # Weighted random choice, with pair syntax.
 let program = CI.calc_compile(:( weighted_random(1 => 0, 3 => 1) )),
     rng = PRNG(0x5678),
@@ -380,8 +446,26 @@ for grid_size in ((4, 9, 2, 9), Vec(4, 9, 2, 9))
     check_calc(:(grid_size_len()), ENV_GRID, 4; grid_size = grid_size)
     check_calc(:(grid_size(grid_size_len() - 1)), ENV_GRID, 2; grid_size = grid_size)
 end
-check_calc_fails(:(grid_size(5)), ENV_GRID; grid_size = (1, 2))
-check_calc_fails(:(grid_size(1.0)), ENV_GRID; grid_size = (1, 2))
+# Axes are clamped into range.
+check_calc(:(grid_size(5)), ENV_GRID, 2; grid_size = (1, 2))
+check_calc(:(grid_size(0)), ENV_GRID, 1; grid_size = (1, 2))
+check_calc(:(grid_size(-7)), ENV_GRID, 1; grid_size = (1, 2))
+# Float64 axes are floored, then clamped too.
+check_calc(:(grid_size(1.0)), ENV_GRID, 1; grid_size = (1, 2))
+check_calc(:(grid_size(1.9)), ENV_GRID, 1; grid_size = (1, 2))
+check_calc(:(grid_size(scale * 4)), ENV_GRID, 2; grid_size = (1, 2), scale = 0.5)
+check_calc(:(grid_size(0.9)), ENV_GRID, 1; grid_size = (1, 2))
+check_calc(:(grid_size(3.5)), ENV_GRID, 2; grid_size = (1, 2))
+check_calc(:(grid_size(Inf)), ENV_GRID, 2; grid_size = (1, 2))
+check_calc(:(grid_size(-Inf)), ENV_GRID, 1; grid_size = (1, 2))
+check_calc(:(grid_size(1e300)), ENV_GRID, 2; grid_size = (1, 2))
+check_calc_fails(:(grid_size(0 / 0)), ENV_GRID; grid_size = (1, 2))
+# A Bool axis is `b ? 2 : 1`, so arrays can be indexed by a condition (and it's clamped like any other).
+check_calc(:(grid_size(false)), ENV_GRID, 10; grid_size = (10, 20, 30))
+check_calc(:(grid_size(true)), ENV_GRID, 20; grid_size = (10, 20, 30))
+check_calc(:(grid_size(scale > 0.25)), ENV_GRID, 20; grid_size = (10, 20, 30), scale = 0.5)
+check_calc(:(grid_size(true)), ENV_GRID, 10; grid_size = (10, ))
+check_calc_fails(:(grid_size(1)), ENV_GRID; grid_size = ())
 check_calc_fails(:(grid_size_min()), ENV_GRID; grid_size = ())
 check_calc_fails(:(grid_size_min(1)), ENV_GRID)
 check_calc_fails(:(grid_size), ENV_GRID)
@@ -410,43 +494,70 @@ mixed = [ calc(:(1:2.5); rng = rng) for _ in 1:200 ]
 @bp_check(length(unique(mixed)) > 100, "Mixed intervals should be continuous")
 @bp_check(calc(:(1:area), ENV_GRID; rng = rng, area = 2.5) isa Float64)
 @bp_check(calc(:(area:3), ENV_GRID; rng = rng, area = 3.0) === 3.0)
-@bp_check(calc(:(curve(1:2.0, 2)); rng = rng) isa Float64)
+@bp_check(calc(:(curve(1:2.0, 0.25)); rng = rng) isa Float64)
 # Mixing Bool with numbers fails while compiling if the ends are constant, otherwise while evaluating.
 check_calc_fails(:(false:1))
 check_calc_fails(:(1.5:true))
 check_calc_fails(:(1:area), ENV_GRID; area = true)
-check_calc_fails(:(curve(area:1, 2)), ENV_GRID; area = false)
+check_calc_fails(:(curve(area:1, 0.25)), ENV_GRID; area = false)
 check_calc_fails(:(1:2:5))
 
-# Curved random intervals lean toward the first end when the power is above 1, and the second when below.
+# Curved random intervals have their median the given fraction of the way from the first end to the second.
 mean_of(src; n = 4000, kw...) = let rng = PRNG(0x9876)
     sum(_ -> calc(src, ENV_GRID; rng = rng, kw...), 1:n) / n
 end
-@bp_check(isapprox(mean_of(:(curve(0.0:1.0, 2))), 1/3; atol=0.03), mean_of(:(curve(0.0:1.0, 2))))
-@bp_check(isapprox(mean_of(:(curve(1.0:0.0, 2))), 2/3; atol=0.03), mean_of(:(curve(1.0:0.0, 2))))
-@bp_check(isapprox(mean_of(:(curve(0.0:1.0, 0.5))), 2/3; atol=0.03), mean_of(:(curve(0.0:1.0, 0.5))))
-@bp_check(isapprox(mean_of(:(curve(0.0:1.0, 1))), 1/2; atol=0.03), mean_of(:(curve(0.0:1.0, 1))))
-# Ints use equal bins from the first end, so a power of 1 is uniform.
-ints = [ calc(:(curve(1:10, 3)); rng = rng) for _ in 1:2000 ]
+median_of(src; n = 4000, kw...) = let rng = PRNG(0x9876)
+    sort!([ calc(src, ENV_GRID; rng = rng, kw...) for _ in 1:n ])[n ÷ 2]
+end
+@bp_check(isapprox(median_of(:(curve(0.0:10.0, 0.2))), 2.0; atol=0.3), median_of(:(curve(0.0:10.0, 0.2))))
+@bp_check(isapprox(median_of(:(curve(10.0:0.0, 0.2))), 8.0; atol=0.3), median_of(:(curve(10.0:0.0, 0.2))))
+@bp_check(isapprox(median_of(:(curve(0.0:1.0, 0.8))), 0.8; atol=0.03), median_of(:(curve(0.0:1.0, 0.8))))
+# A median of 0.25 squares the uniform sample.
+@bp_check(isapprox(mean_of(:(curve(0.0:1.0, 0.25))), 1/3; atol=0.03), mean_of(:(curve(0.0:1.0, 0.25))))
+@bp_check(isapprox(mean_of(:(curve(1.0:0.0, 0.25))), 2/3; atol=0.03), mean_of(:(curve(1.0:0.0, 0.25))))
+# A median of 0.5 is exactly a uniform interval, using the RNG the same way.
+@bp_check(calc(:(curve(0.0:1.0, 0.5)); rng = PRNG(0x77)) === calc(:(0.0:1.0); rng = PRNG(0x77)))
+# Ints use equal bins from the first end, so a median of 0.5 is uniform.
+ints = [ calc(:(curve(1:10, 0.125)); rng = rng) for _ in 1:2000 ]
 @bp_check(all(i -> i isa Int && 1 <= i <= 10, ints) && Set(ints) == Set(1:10), Set(ints))
 @bp_check(sum(ints) / length(ints) < 3.5, sum(ints) / length(ints))
-ints = [ calc(:(curve(10:1, 3)); rng = rng) for _ in 1:2000 ]
+ints = [ calc(:(curve(10:1, 0.125)); rng = rng) for _ in 1:2000 ]
 @bp_check(Set(ints) == Set(1:10) && sum(ints) / length(ints) > 7.5, sum(ints) / length(ints))
-@bp_check(isapprox(mean_of(:(curve(1:10, 1))), 5.5; atol=0.2), mean_of(:(curve(1:10, 1))))
-check_calc(:(curve(5:5, 2)), 5)
+@bp_check(isapprox(mean_of(:(curve(1:10, 0.5))), 5.5; atol=0.2), mean_of(:(curve(1:10, 0.5))))
+check_calc(:(curve(5:5, 0.25)), 5)
 check_calc(:(curve(true:true, 0.1)), true)
 # Bools are the two-bin case: `t^2 >= 0.5` happens with probability 1 - sqrt(0.5).
-@bp_check(isapprox(mean_of(:(curve(false:true, 2))), 1 - sqrt(0.5); atol=0.03), mean_of(:(curve(false:true, 2))))
-# The power can come from inputs.
-@bp_check(isapprox(mean_of(:(curve(0.0:1.0, area)); area = 3), 1/4; atol=0.03))
+@bp_check(isapprox(mean_of(:(curve(false:true, 0.25))), 1 - sqrt(0.5); atol=0.03),
+          mean_of(:(curve(false:true, 0.25))))
+# The median can come from inputs.
+@bp_check(isapprox(mean_of(:(curve(0.0:1.0, scale)); scale = 0.125), 1/4; atol=0.03))
+# The median is clamped to 0-1, where 0 always gives exactly `a` and 1 always gives exactly `b`.
+check_calc(:(curve(3:9, 0)), 3)
+check_calc(:(curve(3:9, 1)), 9)
+check_calc(:(curve(3:9, -2)), 3)
+check_calc(:(curve(3:9, 1.5)), 9)
+check_calc(:(curve(9:3, 0)), 9)
+check_calc(:(curve(0.1:0.7, 0)), 0.1)
+check_calc(:(curve(0.1:0.7, 1)), 0.7)
+@bp_check(calc(:(curve(0.1:0.7, 1))) === 0.7) # Exactly, without float error from `lerp`
+check_calc(:(curve(1:2.5, 0)), 1.0) # Still a Float64 interval
+check_calc(:(curve(false:true, 1)), true)
+check_calc(:(curve(1:2, area)), ENV_GRID, 2; area = 1, scale = 0.5)
+check_calc(:(curve(1:2, -scale)), ENV_GRID, 1; area = 1, scale = 0.5)
+# ...but the RNG is still used, so later random values don't depend on whether the median hit an end.
+let rng_end = PRNG(0x31), rng_middle = PRNG(0x31)
+    calc(:(curve(3:9, 0)); rng = rng_end)
+    calc(:(curve(3:9, 0.3)); rng = rng_middle)
+    @bp_check(rand(rng_end, UInt64) == rand(rng_middle, UInt64))
+end
 # Errors.
-check_calc_fails(:(curve(1, 2)))
+check_calc_fails(:(curve(1, 0.5)))
 check_calc_fails(:(curve(1:2)))
-check_calc_fails(:(curve(1:false, 2)))
-check_calc_fails(:(curve(1:2, 0)))
+check_calc_fails(:(curve(1:false, 0.5)))
 check_calc_fails(:(curve(1:2, true)))
-check_calc_fails(:(curve(1:2, -area)), ENV_GRID; area = 1)
-@bp_check(calc(:(curve(1:area, 2)), ENV_GRID; area = 1.5) isa Float64)
+check_calc_fails(:(curve(1:2, 0 / 0)))
+check_calc_fails(:(curve(1:2, scale)), ENV_GRID; area = 1, scale = NaN)
+@bp_check(calc(:(curve(1:area, 0.25)), ENV_GRID; area = 1.5) isa Float64)
 
 # Constant folding.
 @bp_check(CI.calc_is_constant(CI.calc_compile(:(2pi + k * 2), ENV_GRID)))
@@ -661,7 +772,7 @@ check_defs_fail(:( nope(1) ), DEFS)
 check_defs_fail(:( half(1, 2) ), DEFS)
 check_defs_fail(:( broken() ), defs_of("broken() = missing_name"))
 check_defs_fail(:( wants_len() ), defs_of("wants_len() = len")) # Not in this environment
-check_defs_fail(:( bad_axis() ), defs_of("bad_axis() = grid_size(5)"); grid_size = (1, 2)) # Fails when it runs
+check_defs_fail(:( bad_axis() ), defs_of("bad_axis() = grid_size(0 / 0)"); grid_size = (1, 2)) # Fails when it runs
 check_calc_fails(:( half(1) ), ENV_GRID) # No user functions
 # User functions can't share a name with the environment's functions, even unused ones.
 check_defs_fail(:( 1 ), defs_of("grid_size_max() = 1"))

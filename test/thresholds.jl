@@ -63,7 +63,7 @@ end
 
 # Runtime problems are logged, and fall back to 1.
 # (Note that calling an unknown function is a parse error instead.)
-for threshold in ("(size(9))", "(1 / 0)", "(size_prod() > 3)")
+for threshold in ("(size(0 / 0))", "(1 / 0)", "(size_prod() > 3)")
     result = Ref{Int}()
     err = @capture_err (result[] = count_white("@rewrite $threshold b => w"))
     @bp_check(result[] == 1, threshold, " gave ", result[])
