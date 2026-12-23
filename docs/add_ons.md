@@ -251,21 +251,36 @@ end
 > *Practice good exception hygiene: always free your allocated collections,*
 > *and make sure that you don't stop `MarkovJunior.ErrorCancelAlgo` from propagating upward!*
 
-You must also say whether your Op might reallocate the grid.
-Scoped Ops like `@within_box` run their inner Ops on a view of the grid, so they check this while parsing
-  (there's deliberately no default, so a new Op can't accidentally opt in or out):
+### Nested Ops, Grid reallocation, and temp Grids
+
+You must also indicate whether your Op might reallocate the grid.
+This is checked during parsing, so that users don't try to resize the grid within scoped Ops like `@within_box`.
 
 ````julia
-MJ.markov_op_reallocates_grid(op::MyCustomOp) = true # It calls `markov_opalgo_new_grid()`
-# If your Op contains other Ops, ask them too, e.g.
-#   `MJ.markov_op_reallocates_grid(op::MyCustomOp) = any(MJ.markov_op_reallocates_grid, op.inner_ops)`
+MJ.markov_op_reallocates_grid(op::MyCustomOp) = true
+
+# If your Op executes other Ops, make sure to ask them too:
+MJ.markov_op_reallocates_grid(op::MyNestedOp) = any(MJ.markov_op_reallocates_grid, op.inner_ops)
 ````
 
-If your Op runs other Ops within part of the grid, look at `markov_opalgo_on_subgrid()` and `@within_box`.
-If your Op runs other Ops which might reallocate the grid, bias states may be replaced while they run;
-  watch `markov_opalgo_grid_frame(algo_state).id` and re-read them with `markov_opbias_current_states()` when it changes,
-  like `@sequence` does.
-Scoped Ops never replace the outer bias states, so Ops running inside one don't need to worry about it.
+If your Op runs within part of the grid, use `markov_opalgo_on_subgrid()`.
+See `@within_box` for an example.
+These inner Ops will be forbidden from resizing the grid.
+
+If your Op runs one or more separate temporary grids for internal use, call `markov_opalgo_on_temp_grid()`.
+Inner Ops are free to reallocate that temp grid if you permit it.
+To apply the results, write to the original grid at the end of your lambda;
+  then update the outer biases after the call is finished.
+Temp grid usage triggers the special tagged events stored in `MJ.TAG_PUSH_GRID` and `MJ.TAG_POP_GRID`.
+
+Grid resizing triggers the special tagged event stored in `MJ.TAG_NEW_GRID`.
+When this happens, it's possible that bias states have been replaced with entirely new state types.
+If you're implementing an Op that executes inner Ops,
+  watch `markov_opalgo_grid_frame(algo_state).id`.
+Whenever it changes, re-read the states into a new tuple with `markov_opbias_current_states()`.
+See `@sequence` for an example of this.
+
+### Parsing
 
 Lastly, implement parsing.
 
@@ -300,18 +315,17 @@ end
 ````
 
 If your Op uses calculator expressions, compile them while parsing with `parse_markovjunior_calc()`.
+You should also pre-define the calculator environment as a derivative of `MJ.ALGO_CALC_ENV`.
 
 If your Op contains a block of other Ops, parse it with `parse_markovjunior_sequence_main_block()`
   (which also adds an inner scope for `@calc` statements).
 
-Now you can use this new Op in your algorithms!
-
 ## Custom Biases
 
-Biases influence the `@rewrite` Op to prefer some rewrites over others.
+Biases normally influence the `@rewrite` Op to prefer some rewrites over others.
 They can also be added to a `@sequence`,
   causing them to be inherited by every Op within that sequence.
-New custom Ops may choose to use biases as well.
+Some other Ops may respect them as well, especially when generating animations.
 
 The workflow for new Biases is more complicated than new Ops:
 

@@ -27,8 +27,11 @@ There are a few important built-in events, and you can dispatch custom ones at c
 Built-in tags are stored in the following global variables:
 
 * `TAG_ALGO_STARTING` for when the algorithm is about to start running.
-* `TAG_NEW_GRID` for when an Op has reallocated (resized) the output grid.
-This is also raised for the initial grid, immediately before `TAG_ALGO_STARTING`.
+* `TAG_PUSH_GRID` for when a new grid becomes the current one.
+The first is the initial grid, immediately before `TAG_ALGO_STARTING`;
+  after that it means an Op has started working in a temporary grid, separate from the current one.
+* `TAG_NEW_GRID` for when an Op has reallocated (resized) the current grid.
+* `TAG_POP_GRID` for when an Op is done with its temporary grid, and goes back to the previous one.
 * `TAG_ALGO_COMPLETED` for when the algorithm completes successfully and is about to deallocate the grid.
 * `TAG_ALGO_CANCELED` for when you canceled the algorithm and it's about to deallocate the grid.
 

@@ -64,7 +64,8 @@ namespace jmj
 			Success,
 		    //The tick did not run because your parameters were bad.
 		    Error,
-		    //A named event happened.
+		    //A named event happened: either your own `@event`,
+		    //  or a built-in one like 'PushGridEvent' and 'PopGridEvent' (see "jmj_ipc.hpp").
 			TaggedEvent,
 		    //The algorithm has finished.
 		    AlgoCompleted
@@ -124,7 +125,8 @@ namespace jmj
 										  		      std::span<const Pixel_t> initialState = { }) const;
 			//Returns whether it was successful (i.e. if the handle was a real algorithm state).
 			bool CancelAlgorithmRun(Handle_t state) const;
-			//Advances the algorithm by the given number of ticks, or until a custom named event (`@event`) happens.
+			//Advances the algorithm by the given number of ticks, or until a named event happens
+			//  (see 'TickResult::TaggedEvent').
 			//Of course it will also stop if the algorithm completes.
 			//
 			//Returns what happened (and if it was a tagged event, writes its name into your provided string).

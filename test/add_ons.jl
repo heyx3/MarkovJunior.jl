@@ -63,16 +63,16 @@ MJ.parse_markovjunior_bias(::Val{:custom}, inputs::MJ.MacroParserInputs,
         log_info = (" i=", i, flipped ? " (flipped)" : "")
 
         testable_tick_output(x::Union{Int, Symbol}) = x
-        testable_tick_output(::MJ.CellGrid{N}) where {N} = MJ.CellGrid{N}
+        testable_tick_output((grid, event)::Tuple{MJ.CellGrid{N}, Symbol}) where {N} = (MJ.CellGrid{N}, event)
 
         size_1 = (2, 3, 4, 3, 2)
         state_ch_1 = markov_algo_run(test_mj, size_1, test_tick_settings, seeds=(i, 0xaabbcc))
         first_ticks_1 = map(i->markov_algo_next(state_ch_1), 1:2)
         @bp_check(testable_tick_output.(first_ticks_1) == [
-                      MJ.CellGrid{length(size_1)},
+                      (MJ.CellGrid{length(size_1)}, MJ.TAG_PUSH_GRID),
                       MJ.TAG_ALGO_STARTING
                   ], first_ticks_1)
-        grid_1 = first_ticks_1[1]
+        (grid_1, _) = first_ticks_1[1]
         let tt = markov_algo_next(state_ch_1)
             @bp_check(tt == MJ.STANDARD_MIN_COMPILE_TIME_TICK_PRIORITY,
                       typeof(tt), "(", tt, ")")
@@ -93,10 +93,10 @@ MJ.parse_markovjunior_bias(::Val{:custom}, inputs::MJ.MacroParserInputs,
         state_ch_2 = markov_algo_run(test_mj, size_2, test_tick_settings, seeds=(i, 0xafabbcfc))
         first_ticks_2 = map(i->markov_algo_next(state_ch_2), 1:2)
         @bp_check(testable_tick_output.(first_ticks_2) == [
-                      MJ.CellGrid{length(size_2)},
+                      (MJ.CellGrid{length(size_2)}, MJ.TAG_PUSH_GRID),
                       MJ.TAG_ALGO_STARTING
                   ], first_ticks_2)
-        grid_2 = first_ticks_2[1]
+        (grid_2, _) = first_ticks_2[1]
         for i in 1:2
             let tt = markov_algo_next(state_ch_2)
                 @bp_check(tt == MJ.STANDARD_MIN_COMPILE_TIME_TICK_PRIORITY,
@@ -123,10 +123,10 @@ MJ.parse_markovjunior_bias(::Val{:custom}, inputs::MJ.MacroParserInputs,
         state_ch_3 = markov_algo_run(test_mj, size_3, test_tick_settings)
         first_ticks_3 = map(i->markov_algo_next(state_ch_3), 1:2)
         @bp_check(testable_tick_output.(first_ticks_3) == [
-                      MJ.CellGrid{length(size_3)},
+                      (MJ.CellGrid{length(size_3)}, MJ.TAG_PUSH_GRID),
                       MJ.TAG_ALGO_STARTING
                   ], first_ticks_3)
-        grid_3 = first_ticks_3[1]
+        (grid_3, _) = first_ticks_3[1]
         for i in 1:3
             let tt = markov_algo_next(state_ch_3)
                 @bp_check(tt == MJ.STANDARD_MIN_COMPILE_TIME_TICK_PRIORITY,

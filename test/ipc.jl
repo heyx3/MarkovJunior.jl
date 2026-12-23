@@ -1,5 +1,6 @@
 # Start the IPC service and then try to use it.
 # This doubles as a test of the DLL API.
+# Uses `@test_temp_grid` from temp_grid.jl, so it must be included after that file.
 
 #TODO: @suppress_err and then somehow log it when catching exceptions
 
@@ -428,6 +429,39 @@ end
 ipc_advance(3, Val(:tags), true, true, nothing)
 ipc_write_grid(3, zeros(UInt8, 4, 2), false) # Failed due to algorithm being finished
 ipc_destroy(3, true)
+
+# Test that clients are told about temporary grids (but not about plain reallocations).
+ipc_parse_algo("""@markovjunior 2 begin
+    @test_temp_grid can_reallocate (3, 2) begin
+        @upscale (2, 1)
+        @event InTempGrid
+        @fill 'R'
+    end
+    @event Done
+end""", 4, true)
+ipc_start(4, (4, 4), (1, 4.5),  2, false,  true, nothing,  4, true)
+for (tag, grid_size) in [ (MJ.TAG_PUSH_GRID, [ 3, 2 ]),
+                          (:InTempGrid,      [ 6, 2 ]),
+                          (MJ.TAG_POP_GRID,  [ 4, 4 ]),
+                          (:Done,            [ 4, 4 ]) ]
+    ipc_advance(4, Val(:tags), true, false, tag)
+    ipc_grid_size(4, true, grid_size)
+    ipc_write_grid(4, zeros(UInt8, grid_size...), false) # Failed due to read-only event
+    @bp_check(count(==(3), ipc_grid(4, true)) == (tag in (MJ.TAG_POP_GRID, :Done) ? 8 : 0),
+              tag, ": ", ipc_grid(4, true))
+end
+ipc_advance(4, Val(:tags), true, true, nothing)
+ipc_destroy(4, true)
+# Running straight to completion should skip over those events, but still track the grid.
+ipc_start(4, (4, 4), (1, 4.5),  2, false,  true, nothing,  5, true)
+ipc_advance(5, Val(:completed), true, true, nothing)
+ipc_grid_size(5, true, [ 4, 4 ])
+@bp_check(count(==(3), ipc_grid(5, true)) == 8, ipc_grid(5, true))
+ipc_destroy(5, true)
+# Destroying a state in the middle of a temporary grid should work.
+ipc_start(4, (4, 4), (1, 4.5),  2, false,  true, nothing,  6, true)
+ipc_advance(6, Val(:tags), true, false, MJ.TAG_PUSH_GRID)
+ipc_destroy(6, true)
 
 close(channel)
 catch e

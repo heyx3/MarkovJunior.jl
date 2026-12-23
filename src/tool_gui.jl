@@ -191,7 +191,7 @@ mutable struct GuiRunner
 
     algorithm::MarkovAlgorithm
     algorithm_channel::Optional{AlgoCommsChannel}
-    algorithm_grid::CellGrid
+    algorithm_grid_stack::Vector{CellGrid}
     algorithm_grid_initial_size::Tuple{Vararg{Int}}
     algorithm_is_finished::Bool
     algorithm_last_named_event::Symbol
@@ -257,7 +257,7 @@ function GuiRunner(memory::GuiMemory,
         memory,
         0.0f0,
 
-        parsed_algo, nothing, zeros(UInt8, 1, 1), (1, 1), true,
+        parsed_algo, nothing, Vector{CellGrid}(), (1, 1), true,
         Symbol(), 0.0f0,
 
         GuiText(string(memory.event_to_start_at)),
@@ -358,6 +358,24 @@ function Base.close(runner::GuiRunner)
     end
 end
 
+const FALLBACK_GUI_GRID = zeros(UInt8, 1, 1)
+runner_current_grid(r::GuiRunner)::CellGrid = isempty(r.algorithm_grid_stack) ? FALLBACK_GUI_GRID : r.algorithm_grid_stack[end]
+function runner_grid_event!(runner::GuiRunner, new_grid::CellGrid, event::Symbol)
+    if event == TAG_NEW_GRID
+        runner.algorithm_grid_stack[end] = new_grid
+    elseif event == TAG_PUSH_GRID
+        push!(runner.algorithm_grid_stack, new_grid)
+    elseif event == TAG_POP_GRID
+        pop!(runner.algorithm_grid_stack)
+        @markovjunior_assert(
+            runner.algorithm_grid_stack[end] === new_grid,
+            "Popped a grid off the stack and got something other than its predecessor"
+        )
+    else
+        error("Unhandled: ", event)
+    end
+end
+
 function query_available_scenes!(output::Vector{String}, empty_output_first::Bool=true)
     empty_output_first && empty!(output)
     append!(output, (
@@ -399,10 +417,10 @@ function update_gui_runner_texture_2D(runner::GuiRunner)
 
     # Generate the pixel buffer for upload to the GPU.
     #  * Figure out the final 2D slice resolution:
-    resolution_2D = if ndims(runner.algorithm_grid) == 1
-        Vec(length(runner.algorithm_grid), 1)
+    resolution_2D = if ndims(runner_current_grid(runner)) == 1
+        Vec(length(runner_current_grid(runner)), 1)
     else
-        Vec(size(runner.algorithm_grid)[1:2]...)
+        Vec(size(runner_current_grid(runner))[1:2]...)
     end
     #  * Reallocate if necessary:
     if vsize(array) != resolution_2D
@@ -414,11 +432,11 @@ function update_gui_runner_texture_2D(runner::GuiRunner)
     else
         CELL_TYPES[u+1].color
     end
-    N = ndims(runner.algorithm_grid)
+    N = ndims(runner_current_grid(runner))
     if N < 3
-        array .= convert_pixel.(runner.algorithm_grid)
+        array .= convert_pixel.(runner_current_grid(runner))
     else
-        array .= convert_pixel.(@view runner.algorithm_grid[
+        array .= convert_pixel.(@view runner_current_grid(runner)[
             :, :,
             (1 for i in 3:N)...
         ])
@@ -455,7 +473,7 @@ function update_gui_runner_render_3D(runner::GuiRunner, rerender_view::Bool, is_
     end
 
     # Get a 3D view of the grid.
-    grid_slice = runner.algorithm_grid
+    grid_slice = runner_current_grid(runner)
     if ndims(grid_slice) < 3
         grid_slice = reshape(
             grid_slice,
@@ -566,14 +584,16 @@ function reset_gui_runner_algo(runner::GuiRunner,
         MarkovTickSettings(STANDARD_MIN_COMPILE_TIME_TICK_PRIORITY),
         seeds=runner.current_seed
     )
-    while true # Get the initial allocated grid
+    # Get the initial allocated grid.
+    empty!(runner.algorithm_grid_stack)
+    while true
         g = markov_algo_next(runner.algorithm_channel)
-        if g isa CellGrid
-            runner.algorithm_grid = g
+        if g isa Tuple{CellGrid, Symbol}
+            runner_grid_event!(runner, g...)
             break
         end
     end
-    runner.algorithm_grid_initial_size = size(runner.algorithm_grid)
+    runner.algorithm_grid_initial_size = size(runner_current_grid(runner))
     # If requested, insta-complete the algo.
     if allow_run_to_end && runner.memory.prefers_running_to_end
         finish_gui_runner_algo(runner, Ref(false))
@@ -591,8 +611,8 @@ function reset_gui_runner_algo(runner::GuiRunner,
                     runner.algorithm_error_msg = "Algorithm completed without hitting\n  the target event (`$target_event`)!"
                     break
                 end
-            elseif e isa CellGrid
-                runner.algorithm_grid = e
+            elseif e isa Tuple{CellGrid, Symbol}
+                runner_grid_event!(runner, e...)
             end
         end
     end
@@ -600,14 +620,14 @@ function reset_gui_runner_algo(runner::GuiRunner,
     # Configure rendering.
     if runner.rendering[1] isa Val{2}
         (_, array, tex) = runner.rendering
-        if size(runner.algorithm_grid) != size(array)
-            array = let N = ndims(runner.algorithm_grid)
+        if size(runner_current_grid(runner)) != size(array)
+            array = let N = ndims(runner_current_grid(runner))
                 if N == 1
-                    fill(zero(v3f), length(runner.algorithm_grid), 1)
+                    fill(zero(v3f), length(runner_current_grid(runner)), 1)
                 elseif N == 2
-                    fill(zero(v3f), size(runner.algorithm_grid))
+                    fill(zero(v3f), size(runner_current_grid(runner)))
                 else
-                    fill(zero(v3f), size(runner.algorithm_grid)[1:2])
+                    fill(zero(v3f), size(runner_current_grid(runner))[1:2])
                 end
             end
         end
@@ -635,8 +655,9 @@ function step_gui_runner_algo(runner::GuiRunner, n_iterations::Int)
                     elseif next_msg in (TAG_ALGO_COMPLETED, TAG_ALGO_CANCELED)
                         finalize_gui_runner_algo(runner)
                         break
-                    elseif next_msg == TAG_NEW_GRID
-                        runner.algorithm_grid = take!(runner.algorithm_channel)
+                    elseif next_msg in CHANGING_GRID_TAGS
+                        g::CellGrid = take!(runner.algorithm_channel)
+                        runner_grid_event!(runner, g, next_msg)
                     elseif next_msg == TAG_ALGO_STARTING
                         # Ignore this tag.
                     elseif next_msg isa Symbol
@@ -688,7 +709,9 @@ function finish_gui_runner_algo(runner::GuiRunner, grid_has_changed::Ref{Bool})
 end
 function finalize_gui_runner_algo(runner::GuiRunner)
     # Copy the grid out, then let it and the algorithm run deallocate themselves.
-    runner.algorithm_grid = copy(runner.algorithm_grid)
+    for i in 1:length(runner.algorithm_grid_stack)
+        runner.algorithm_grid_stack[i] = copy(runner.algorithm_grid_stack[i])
+    end
 
     if isopen(runner.algorithm_channel)
         put!(runner.algorithm_channel, zero(Int))

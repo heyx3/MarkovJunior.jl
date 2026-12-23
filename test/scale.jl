@@ -285,7 +285,7 @@ for cancel_at_grid in (2, 3, 4)
     n_grids = 0
     while true
         event = markov_algo_next(ch)
-        if event isa MJ.CellGrid
+        if event isa Tuple{MJ.CellGrid, Symbol}
             n_grids += 1
             if n_grids == cancel_at_grid
                 ticking.cancel_algo = true

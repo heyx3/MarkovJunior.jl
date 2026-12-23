@@ -116,19 +116,34 @@ Base.:(==)(a::MarkovAlgorithm, b::MarkovAlgorithm) = (
 
 "The tag that is emitted right after the algorithm starts, allowing you to decide when to actually let it run"
 const TAG_ALGO_STARTING = :ALGORITHM_STARTING
-"The tag that's used whenever an Op replaces the grid (including before the first tick); this tag is always followed by a reference to the new grid"
+"
+The tag for when a new, separate grid (*not* a view of the current one) becomes the current grid.
+The first one is the algorithm's initial grid, before the first tick; after that they're Ops' temporary grids.
+"
+const TAG_PUSH_GRID = :ALGORITHM_PUSHED_GRID
+"The tag for when an Op reallocates the current grid"
 const TAG_NEW_GRID = :ALGORITHM_REPLACED_GRID
+"
+The tag for when an Op is about to release the temp grid from the last `TAG_PUSH_GRID`.
+The algorithm's initial grid is never popped.
+"
+const TAG_POP_GRID = :ALGORITHM_POPPED_GRID
 "The tag for a completed algorithm run"
 const TAG_ALGO_COMPLETED = :ALGORITHM_COMPLETED
 "The tag for a canceled algorithm run"
 const TAG_ALGO_CANCELED = :ALGORITHM_CANCELED
 
+"The tags which are always followed by a reference to a new grid/view"
+const CHANGING_GRID_TAGS = Set{Symbol}([
+    TAG_NEW_GRID,
+    TAG_PUSH_GRID, TAG_POP_GRID
+])
 const BUILTIN_TAGS = Set{Symbol}([
-    TAG_ALGO_STARTING, TAG_NEW_GRID,
+    TAG_ALGO_STARTING, CHANGING_GRID_TAGS...,
     TAG_ALGO_COMPLETED, TAG_ALGO_CANCELED
 ])
 const IMPORTANT_BUILTIN_TAGS = Set{Symbol}([
-    TAG_NEW_GRID,
+    CHANGING_GRID_TAGS...,
     TAG_ALGO_COMPLETED, TAG_ALGO_CANCELED
 ])
 
@@ -157,7 +172,7 @@ Base.showerror(io::IO, ::ErrorCancelAlgo) = error("ErrorCancelAlgo should never 
 
 """
 Which tagged events get skipped instead of being sent to users.
-# The important built-in ones (new grid, and canceled/completed) are never skipped.
+# The important built-in ones (new/pushed/popped grid, and canceled/completed) are never skipped.
 #   * `none_skippable`: all tagged events happen.
 #   * `immutable_skippable`: only mutable events (see `is_mutable_event_tag()`) happen.
 #   * `all_skippable`: no other tagged events happen.
@@ -290,6 +305,14 @@ Base.propertynames(::AlgoState) = (:grid, fieldnames(AlgoState)...)
 
 "Gets the current grid along with its related data"
 @inline markov_opalgo_grid_frame(s::AlgoState)::GridFrame = getfield(s, :grid_stack)[end]
+
+"
+Gets the grid that users should look at.
+This is usually the current grid, but views aren't announced to users,
+  so within a view it's the grid which that view looks into.
+"
+markov_opalgo_users_grid(s::AlgoState)::CellGrid =
+    s.grid_stack[findlast(frame -> frame.owns_memory, s.grid_stack)].grid
 
 
 ######################
@@ -501,8 +524,8 @@ function markov_opalgo_tick(s::AlgoState, tag::Symbol)
         # Other tasks may run on this thread during the handshake (see `with_outside_float_env()`).
         with_outside_float_env() do
             put!(s.channel, tag)
-            if tag == TAG_NEW_GRID
-                put!(s.channel, s.grid)
+            if tag in CHANGING_GRID_TAGS
+                put!(s.channel, markov_opalgo_users_grid(s))
             end
             @bp_check(take!(s.channel) === 0, "You should write 0 in response to every tick")
         end
@@ -530,8 +553,8 @@ function markov_opalgo_new_grid(new_state_setup_fn,
                                )::Tuple{CellGrid{NGrid}, NTuple{NBiases, Any}} where {NGrid, NBiases}
     frame = markov_opalgo_grid_frame(state)
     if !frame.can_reallocate
-        error("The current grid can't be reallocated, probably because it's a view from a scoped Op ",
-                "(`@within_box`, `@within_regions`, etc)! ",
+        error("The current grid can't be reallocated! It's either a view from a scoped Op ",
+                "(`@within_box`, `@within_regions`, etc) or a fixed-size temporary grid. ",
                 "This is normally caught at parse-time using `markov_op_reallocates_grid()`, ",
                 "so there may be a bug with the current Op.")
     end
@@ -570,6 +593,38 @@ function markov_opalgo_new_grid(new_state_setup_fn,
     end)(frame.grid, state.allocator)
 end
 
+
+"
+Pushes the given frame onto the grid stack, executes your lambda, then pops it off again.
+Returns your lambda's output.
+
+The given biases get their own separate states in the new frame, which are cleaned up at the end.
+Your lambda signature must be
+  `(biases::NTuple{N, AbstractMarkovBias}, bias_states::NTuple{N, Any}) -> Any`.
+
+This is the internal implementation of
+  `markov_opalgo_on_subgrid()` and `markov_opalgo_on_temp_grid()`.
+"
+function markov_opalgo_with_grid_frame(to_do,
+                                       algo::MarkovAlgorithm, algo_state::AlgoState,
+                                       frame::GridFrame,
+                                       biases::Tuple{Vararg{AbstractMarkovBias}})
+    push!(algo_state.grid_stack, frame)
+
+    try
+        bias_states = map(b -> markov_bias_initialize(b, algo, algo_state), biases)
+        append!(frame.bias_states, bias_states)
+        return to_do(biases, bias_states)
+    finally
+        # Clean up the bias states while they can still see the inner frame.
+        # Note that any inner biases have already been cleaned up and removed by now.
+        for (bias, bias_state) in zip(biases, frame.bias_states)
+            markov_bias_cleanup(bias, bias_state, algo, algo_state)
+        end
+
+        pop!(algo_state.grid_stack)
+    end
+end
 
 "
 Pushes a view of the current grid onto the grid stack,
@@ -638,28 +693,12 @@ function markov_opalgo_on_subgrid(to_do,
     end
 
     try
-        push!(algo_state.grid_stack, inner_frame)
         result::OpChangedGrid = try
             prepare_view()
-            if inherit_biases
-                # The outer biases get separate states which only see the view.
-                inner_bias_states = map(b -> markov_bias_initialize(b, algo, algo_state), outer_biases)
-                append!(inner_frame.bias_states, inner_bias_states)
-                to_do(outer_biases, inner_bias_states)
-            else
-                to_do((), ())
-            end
+            markov_opalgo_with_grid_frame(to_do, algo, algo_state, inner_frame,
+                                          inherit_biases ? outer_biases : ())
         finally
-            # Clean up any inner states while they can still see the view.
-            # Inner Ops' own biases have already been popped off the stack by now.
-            if inherit_biases
-                for (bias, inner_state) in zip(outer_biases, inner_frame.bias_states)
-                    markov_bias_cleanup(bias, inner_state, algo, algo_state)
-                end
-            end
             restore_view()
-
-            pop!(algo_state.grid_stack)
         end
 
         if exists(previous_pixels) && (result === true)
@@ -671,6 +710,67 @@ function markov_opalgo_on_subgrid(to_do,
     finally
         markov_allocator_release_array(alloc, inner_frame.bias_states)
         exists(previous_pixels) && markov_allocator_release_array(alloc, previous_pixels)
+    end
+end
+
+"
+Pushes a new temporary grid onto the stack, executes your lambda, then pops it off again.
+Returns your lambda's output.
+
+Note that this isn't the same as reallocating the current grid
+  (see `markov_op_reallocates_grid()` and `markov_opalgo_new_grid()`);
+  this temporarily switches focus to an unrelated grid.
+
+The order of operations is:
+
+1. `setup_temp_grid(original_grid, temp_grid)` fills in every pixel of the temporary grid.
+  This is separate from your main lambda so that biases and users never see uninitialized pixels.
+2. The new grid becomes the algorithm's current one, inherited biases are initialized on it,
+  and `TAG_PUSH_GRID` is emitted.
+3. `to_do(inner_biases::NTuple{N, AbstractMarkovBias}, inner_bias_states::NTuple{N, Any})`
+  does whatever it wants while the temporary grid is active.
+  If `inherit_biases` is true, then it gets the outer biases with fresh states that only see the temporary grid.
+  Otherwise it starts with no biases.
+4. `TAG_POP_GRID` is emitted, the previous grid becomes the current one again, and the temporary grid is released.
+5. This function exits; assuming the original grid has been changed by you, remember to update biases!
+
+If `can_reallocate` is true then Ops within your lambda may reallocate the temporary grid.
+In that case watch out for `algo_state.grid` and the bias states being replaced
+  (see `markov_opbias_current_states()`).
+The easiest way to handle biases through grid resizing is to run your inner Ops as a `MarkovOpSequence`.
+"
+function markov_opalgo_on_temp_grid(to_do,
+                                    algo::MarkovAlgorithm, algo_state::AlgoState,
+                                    temp_size::Union{NTuple{NTemp, Integer}, Vec{NTemp, <:Integer}},
+                                    can_reallocate::Bool,
+                                    inherit_biases::Bool,
+                                    outer_biases::Tuple{Vararg{AbstractMarkovBias}},
+                                    setup_temp_grid
+                                   ) where {NTemp}
+    initial_temp_grid::CellGrid{NTemp} = markov_allocator_acquire_array(algo_state.allocator, Tuple(temp_size), UInt8)
+    algo_state.last_grid_id += 1
+    temp_frame = GridFrame(initial_temp_grid, true, can_reallocate, algo_state.last_grid_id,
+                           length(initial_temp_grid), ntuple(i -> 1, Val(NTemp)),
+                           markov_allocator_acquire_array(algo_state.allocator, (), Any))
+    try
+        setup_temp_grid(algo_state.grid, initial_temp_grid)
+
+        try
+            return markov_opalgo_with_grid_frame(algo, algo_state, temp_frame,
+                                                 inherit_biases ? outer_biases : ()
+                                                ) do inner_biases, inner_bias_states
+                markov_opalgo_tick(algo_state, TAG_PUSH_GRID)
+                return to_do(inner_biases, inner_bias_states)
+            end
+        finally
+            # Even if the algorithm is being canceled,
+            #   users must stop looking at the temporary grid before it's released.
+            markov_opalgo_tick(algo_state, TAG_POP_GRID)
+        end
+    finally
+        # Note that inner Ops may have replaced the initial grid.
+        markov_allocator_release_array(algo_state.allocator, temp_frame.bias_states)
+        markov_allocator_release_array(algo_state.allocator, temp_frame.grid)
     end
 end
 
@@ -691,7 +791,9 @@ You can use high-level tick helpers with `markov_algo_next()` and `markov_algo_c
 1. `put!(channel, zero(Int))` to advance the algorithm
 2. `take!(channel)` to get the next event
 3. Event is either an integer for the Priority of the tick that just happened, or a `Symbol` tagged event.
-    * If the event is `TAG_NEW_GRID`, read the new grid with `take!(channel)::CellGrid`.
+    * If the event is `TAG_PUSH_GRID` (always the first event), `TAG_NEW_GRID`, or `TAG_POP_GRID`,
+read the next grid being worked on with `take!(channel)::CellGrid`.
+In the case of `TAG_POP_GRID`, this is the grid that was previously active when `TAG_PUSH_GRID` happened.
     * If the event is `TAG_ALGO_COMPLETED` or `TAG_ALGO_CANCELED`,
 save the most recent grid data somewhere and then write `zero(Int)` to clean up the algorithm.
 4. Go back to 1 to dispatch the next 'tick'.
@@ -741,7 +843,7 @@ function markov_algo_run(algo::MarkovAlgorithm,
             try
                 @logic_logln "Starting algorithm of size " size(algo_state.grid)
                 with_outside_float_env(() -> @bp_check(take!(ch) === 0))
-                markov_opalgo_tick(algo_state, TAG_NEW_GRID)
+                markov_opalgo_tick(algo_state, TAG_PUSH_GRID)
                 markov_opalgo_tick(algo_state, TAG_ALGO_STARTING)
 
                 @logic_tab_in()
@@ -775,18 +877,20 @@ Runs one 'step' of the algorithm, and returns what that step was:
 
 * The priority of the tick that just completed
 * The tagged event that just happened
-* The newly-allocated grid, on a `TAG_NEW_GRID` event
+* The new grid that just appeared, paired with the event that caused it
+  (`TAG_PUSH_GRID`, `TAG_NEW_GRID`, `TAG_POP_GRID`).
+  The very first step is always the initial grid with `TAG_PUSH_GRID`.
 
 If the output is `TAG_ALGO_COMPLETED` or `TAG_ALGO_CANCELED`,
   you should call `markov_algo_cleanup()` to close out the algorithm run.
 "
-function markov_algo_next(channel::AlgoCommsChannel)::Union{Int, Symbol, CellGrid}
+function markov_algo_next(channel::AlgoCommsChannel)::Union{Int, Symbol, Tuple{CellGrid, Symbol}}
     put!(channel, zero(Int))
     msg = take!(channel)
     if msg isa Int
         return msg
-    elseif msg == TAG_NEW_GRID
-        return take!(channel)::CellGrid
+    elseif msg in CHANGING_GRID_TAGS
+        return (take!(channel)::CellGrid, msg)
     elseif msg isa Symbol
         return msg
     else
@@ -810,8 +914,8 @@ Returns the output of your lambda.
 Optionally uses another lambda for processing each tick and tagged event,
    of the form `(tick::Union{Int, Symbol}, current_grid::CellGrid) -> nothing`.
 
-If you've already partially run this algorithm, you should supply the most recent allocated grid,
-   or else the grid passed to your lambdas will be `Nothing` until the next grid reallocation.
+If you've already partially run this algorithm, you should supply the most recent grid it gave you,
+   or else the grid passed to your lambdas will be `Nothing` until the next time it changes.
 
 If you for some reason cancel the algorithm yourself while this function is executing,
    it will invoke your lambda with `nothing` for the grid instance.
@@ -829,7 +933,7 @@ function markov_algo_complete(process_final_state,
             if next_msg isa Int
                 process_ticks(next_msg, current_grid)
             elseif next_msg isa Symbol
-                if next_msg == TAG_NEW_GRID
+                if next_msg in CHANGING_GRID_TAGS
                     current_grid = take!(ch)
                 elseif next_msg in (TAG_ALGO_COMPLETED, TAG_ALGO_CANCELED)
                     result = process_final_state(current_grid)

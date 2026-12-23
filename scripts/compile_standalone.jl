@@ -280,6 +280,12 @@ if MODE in (:exe, :data)
         //Tagged events whose name starts with this char let you write to the grid while paused.
         #define JMJ_IPC_MUTABLE_EVENT_PREFIX '$(MJ.MUTABLE_EVENT_TAG_PREFIX)'
 
+        //Built-in tagged events for when the algorithm starts/stops working in a temporary sub-grid.
+        //During this state, downloading the grid data produces that temp grid
+        //   rather than the original/final one.
+        #define JMJ_IPC_PUSH_GRID_EVENT "$(MJ.TAG_PUSH_GRID)"
+        #define JMJ_IPC_POP_GRID_EVENT "$(MJ.TAG_POP_GRID)"
+
         #endif
         """)
     end
@@ -308,6 +314,12 @@ if MODE in (:exe, :data)
 
             //Tagged events whose name starts with this char let you write to the grid while paused.
             inline constexpr char8_t MutableEventPrefix = u8'$(MJ.MUTABLE_EVENT_TAG_PREFIX)';
+
+            //Built-in tagged events for when the algorithm starts/stops working in a temporary sub-grid.
+            //During this state, downloading the grid data produces that temp grid
+            //   rather than the original/final one.
+            inline constexpr std::u8string_view PushGridEvent = u8"$(MJ.TAG_PUSH_GRID)";
+            inline constexpr std::u8string_view PopGridEvent = u8"$(MJ.TAG_POP_GRID)";
         } }
 
         #endif
@@ -325,7 +337,10 @@ if MODE in (:exe, :data)
             "stdout_start_code": $(MJ.IPC_MAIN_START_CODE),
             "stdout_stop_code": $(MJ.IPC_MAIN_STOP_CODE),
 
-            "mutable_event_prefix": "$(MJ.MUTABLE_EVENT_TAG_PREFIX)"
+            "mutable_event_prefix": "$(MJ.MUTABLE_EVENT_TAG_PREFIX)",
+
+            "push_grid_event": "$(MJ.TAG_PUSH_GRID)",
+            "pop_grid_event": "$(MJ.TAG_POP_GRID)"
         }""")
     end
 

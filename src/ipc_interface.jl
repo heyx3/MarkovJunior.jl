@@ -262,7 +262,7 @@ function ipc_client_loop(client_name, channel, server,
                                     put!(run_channel, zero(Int))
                                     next_tick = take!(run_channel)
                                     @ipc_debug_log "    While looking for initial grid, got " next_tick
-                                    if next_tick == TAG_NEW_GRID
+                                    if next_tick in CHANGING_GRID_TAGS
                                         grid = take!(run_channel)
                                     end
                                 end
@@ -353,8 +353,7 @@ function ipc_client_loop(client_name, channel, server,
                                     end
                                 end
                             elseif next_tick_data isa Symbol
-                                # If the algorithm was just emitting a 'start' tag,
-                                #    ignore it.
+                                # If the algorithm was just emitting a 'start' tag, ignore it.
                                 if next_tick_data != TAG_ALGO_STARTING
                                     # If the algorithm completed, we must finish the tick.
                                     if next_tick_data == TAG_ALGO_COMPLETED
@@ -364,10 +363,14 @@ function ipc_client_loop(client_name, channel, server,
                                         ipc_mark_state_has_ended(state_id)
                                         break
                                     end
-                                    # If the algorithm reallocated the grid, store the new grid.
-                                    if next_tick_data == TAG_NEW_GRID
+                                    # If the algorithm switched to a different grid, store it.
+                                    if next_tick_data in CHANGING_GRID_TAGS
                                         grid = take!(state_channel)
                                         ipc_update_state_grid(state_id, grid)
+                                    end
+                                    # Reallocations aren't reported to the user.
+                                    if next_tick_data == TAG_NEW_GRID
+                                        @ipc_debug_log "    Grid was reallocated"
                                     # If the user wanted any tagged event, then we're done.
                                     elseif tag_cutoff == :all
                                         user_request_finished = true
@@ -382,7 +385,10 @@ function ipc_client_loop(client_name, channel, server,
                             end
                         end
                     end
-                    ipc_set_state_at_mutable_event(state_id, exists(reported_tag) && is_mutable_event_tag(reported_tag))
+                    ipc_set_state_at_mutable_event(
+                        state_id,
+                        exists(reported_tag) && is_mutable_event_tag(reported_tag)
+                    )
 
                     # Report to the user what happened.
                     @ipc_debug_log "    Algo $((algo_finished ? "has finished!" : (exists(reported_tag) ? "hit tagged event '$reported_tag'" : "isn't done yet")))"

@@ -98,9 +98,14 @@ while true
 
     # Otherwise, you can run a single tick at a time.
     result = markov_algo_next(channel)
-    # The first output after algorithm start or grid re-allocation, is a reference to the new grid.
-    if result isa MarkovJunior.CellGrid
-        current_grid = result
+    # Whenever the algorithm switches to a different grid, you get a reference to it
+    #   plus the tagged event that caused it:
+    #   * `TAG_PUSH_GRID` for the initial grid (always the first output),
+    #        and later on if an Op started working in a temporary grid.
+    #   * `TAG_NEW_GRID` if the current grid was reallocated.
+    #   * `TAG_POP_GRID` if an Op is done with its temporary grid, and this is the previous grid again.
+    if result isa Tuple{MarkovJunior.CellGrid, Symbol}
+        (current_grid, event) = result
     # The second output is an "algorithm starting now" tagged event.
     elseif result == MarkovJunior.TAG_ALGO_STARTING
         println("The first Op is about to start...")
@@ -218,9 +223,12 @@ Recommend 1 or 2 for animation rendering, and 3 or 4 for practical use.
    4. Read the result of the tick:
       1. `UInt8` bool for whether the algorithm finished (including if it was already finished by an earlier tick)
       2. If not finished, `UInt8` bool for whether we encountered a tagged event.
-Note that under this protocol, the built-in tagged events are handled internally --
+Note that under this protocol, most built-in tagged events are handled internally --
   you'll never see tags for "algorithm started" or "new grid allocated" or "algorithm completed".
-Only your own events.
+You will only see your own events, plus `ALGORITHM_PUSHED_GRID` and `ALGORITHM_POPPED_GRID`
+  (their names are in the generated headers).
+These happen when an Op starts and stops working in a temporary grid;
+  in between them, any message about the state's grid refers to the temporary one.
       1. If encountered a tagged event, read the tag using the same format as other/error strings (mentioned above).
   Tags starting with `!` are mutable events, during which you may upload grid changes using message 10.
 6. **Download the current state of the algorithm grid** (see below for a message to only query the grid's resolution)

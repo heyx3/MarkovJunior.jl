@@ -303,7 +303,7 @@ function check_markovjunior_scoped_ops(inputs::MacroParserInputs, loc,
     if exists(i)
         raise_parse_error(
             loc, inputs,
-            err_description, " runs nested Ops on a view of the grid, and those Ops cannot reallocate/resize it; ",
+            err_description, " doesn't allow its nested Ops to reallocate/resize the grid; ",
             "inner Op ", i, " (", typeof(ops[i]), ") is illegal here"
         )
     end

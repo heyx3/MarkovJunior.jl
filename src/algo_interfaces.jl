@@ -30,10 +30,11 @@ function markov_algo_run(op::AbstractMarkovOp, algo, algo_state,
 end
 
 "
-Whether the given Op might reallocate the grid (e.g. resize it, see `markov_opalgo_new_grid()`),
+Whether the given Op might reallocate the current grid (e.g. resize it, see `markov_opalgo_new_grid()`),
   either itself or through any Op nested inside it.
+This doesn't include Ops that create their own temporary grid (see `markov_opalgo_on_temp_grid()`).
 
-Scoped Ops (like `@within_box`) use this while parsing to reject inner Ops that reallocate,
+Scoped Ops like `@within_box` use this while parsing to reject inner Ops that reallocate,
   because they run their inner Ops on a view of the grid.
 
 Every Op must implement this; there's deliberately no default.
